@@ -1,0 +1,215 @@
+# omni-cua 用户端端到端（E2E）测试用例集（v1.1 定稿）
+
+> **验收铁律**：所有用例均须从**真实外部调用入口（HTTP+SSE / SDK / MCP）**发起，对接**真实设备（或真实模拟器）+ 真实常驻视频流 + 真实模型端点**，验证**目标设备屏幕与系统状态的真实物理结果**以及**完整 SSE 事件流与性能指标**。严禁通过 Mock 内部函数或手造内部状态对象冒充端到端通过。
+
+---
+
+## 1. 测试覆盖矩阵
+
+| 覆盖维度 | 覆盖范围 |
+| :--- | :--- |
+| **目标平台（5 端全覆盖）** | macOS（含 Retina 2x & 多屏）、Windows（含 150%/200% DPI & 多屏）、Linux（X11 & Wayland）、Android（USB 转发 & 局域网 TCP）、iOS（USB usbmuxd & 局域网 WDA，模拟器/真机） |
+| **核心技术验证** | L1 静止门控与脏矩形提取、L2 Prefix KV Cache 命中率、SSE 流式边吐边执行、`SystemScanner` 环境感知、13 原语纯原子组合、`CoordMapper` 坐标精度、`ActiveState` 防卡键急停 |
+| **模型覆盖（零代码切换）** | 云端 `deepseek-flash`（V4.1-Flash-1214）、云端/本地千问（`qwen3-vl-flash` / `qwen3.8-omni`）、用户自定义 OpenAI-Compatible 模型（BYOM） |
+| **部署模式覆盖** | 默认同进程部署（`LocalDeviceNode`）与跨机远端拆分布署（`RemoteDeviceNode`） |
+
+---
+
+## 2. 端到端测试用例明细（E2E-01 ~ E2E-17）
+
+### 用例组 A：五端核心闭环（系统扫描 + 原生意图直达 + 视频流交互）
+
+#### E2E-01 · macOS：未知浏览器系统探测 + 网页访问与滚屏
+* **目标平台**：macOS（Retina 2x，前置条件：机器仅安装 Safari 或 Arc，不安装 Chrome，任务指令中**不告知**模型具体浏览器名）
+* **用户输入**：`POST /v1/sessions/{id}/tasks`，`goal = "打开这台电脑上的浏览器，访问 https://example.com，然后将页面滚动到底部"`
+* **预期端到端行为**：
+  1. 会话初始化时 `SystemScanner` 扫出系统默认浏览器与真实 `installed_apps` 列表并固化在静态前缀；
+  2. 模型读取设备清单后直接下发 `os_open(Url("https://example.com"))` 或 `os_open(AppId(<真实BundleID>))`；
+  3. 视频流感知页面渲染稳定后，执行原子 `wheel` 滚动至页面底部并输出 `done`。
+* **验收标准（Pass Criteria）**：
+  * 一次精准唤起本机真实存在的浏览器，**0 次**因盲猜 `"Google Chrome"` 导致的 `APP_NOT_FOUND` 报错；
+  * 浏览器最终真实停留在 `https://example.com` 且页面已滚动至底部；
+  * SSE 完整按序输出 `session_ready` → `action_planned` → `action_executed` → `task_completed`。
+
+#### E2E-02 · Windows：150% DPI 缩放下系统扫描 + 中文混合输入与剪贴板校验
+* **目标平台**：Windows 11（显示器缩放设置为 150%，开启中文输入法）
+* **用户输入**：`goal = "打开记事本，输入'你好 omni-cua 测试 123'，然后全选并复制到剪贴板"`
+* **预期端到端行为**：
+  1. `SystemScanner` 识别 150% DPI 与记事本 AUMID/路径；
+  2. `os_open` 拉起记事本并置顶；
+  3. 经由原子组合（`clipboard_set` + `Primary+V` 或 `KEYEVENTF_UNICODE`）注入文本，再执行 `Primary+A`、`Primary+C`。
+* **验收标准（Pass Criteria）**：
+  * 记事本内容与 `"你好 omni-cua 测试 123"` **逐字 100% 一致**，无中文输入法候选框阻塞或乱码丢字；
+  * 150% DPI 缩放下编辑区点击坐标精准命中窗口内部；
+  * 通过原子 `clipboard_get` 读回的系统剪贴板内容与输入文本完全一致。
+
+#### E2E-03 · Linux（X11 & Wayland）：默认浏览器启动 + 表单点击与提交
+* **目标平台**：Linux X11（`MIT-SHM + XTest`）与 Linux Wayland（`Portal+PipeWire + /dev/uinput`）各执行一次
+* **用户输入**：`goal = "打开默认浏览器访问本地测试页 http://127.0.0.1:8080/form，点击页面上第二个按钮，在输入框填入 'linux-ok' 并回车提交"`
+* **预期端到端行为**：`SystemScanner` 解析 `.desktop` 与 `xdg-settings` 默认浏览器，拉起页面后基于常驻视频流完成精准点击、文本输入与回车提交。
+* **验收标准（Pass Criteria）**：
+  * 本地测试页服务端收到合法表单提交且字段值为 `linux-ok`；
+  * 第二按钮点击状态真实触发；
+  * X11 单帧采集延迟 p50 `<8ms`，Wayland `<15ms`。
+
+#### E2E-04 · Android（USB 转发 & 局域网双模式）：`scrcpy` 高速流 + 系统设置中文搜索
+* **目标平台**：Android 真机或模拟器；**分别**传入 USB 转发 `DeviceEndpoint`（`127.0.0.1:27183`）与局域网 `DeviceEndpoint`（`<LAN_IP>:27183`）执行两次
+* **用户输入**：`goal = "打开系统设置，点击顶部搜索框输入'蓝牙'，并点进蓝牙设置页面"`
+* **预期端到端行为**：
+  1. `capture-stream` 直连 `scrcpy` H.264 视频 Socket 实时解帧；
+  2. `SystemScanner` 探测设置包名并通过 `os_open` 拉起；
+  3. 经 `scrcpy` 二进制控制 Socket 完成点击与 `TYPE_SET_CLIPBOARD(paste=true)` 中文瞬间粘贴，并点入搜索结果。
+* **验收标准（Pass Criteria）**：
+  * USB 与局域网两种端点均完整通过；
+  * 单条点击原子回执耗时 **`<30ms`**（确认走的是 `scrcpy` 二进制通道而非慢速 `adb shell input`）；
+  * 手机最终真实停留在系统“蓝牙”设置页面，中文搜索无乱码。
+
+#### E2E-05 · iOS（USB usbmuxd & 局域网 WDA 双模式）：MJPEG 实时流 + 设置页滑动与导航
+* **目标平台**：iOS 真机或 3x Retina 模拟器；**分别**传入 USB 转发 WDA 端点与局域网 WDA 端点执行两次
+* **用户输入**：`goal = "打开系统设置，向下滑动找到'通用'并点进去，然后打开'关于本机'"`
+* **预期端到端行为**：
+  1. 拉取 WDA MJPEG 实时流并从 `SystemScanner` 获取当前逻辑点尺寸（Points）；
+  2. `os_open(AppId("com.apple.Preferences"))` 唤起系统设置；
+  3. 原子组合 `swipe` 平滑滑动，经 `CoordMapper` 换算逻辑点精准点击“通用 → 关于本机”。
+* **验收标准（Pass Criteria）**：
+  * USB 与局域网两种端点均完整通过；
+  * 3x Retina 屏幕上逻辑点换算零偏移，无点击落空；
+  * 最终屏幕真实展示“关于本机”页面内容。
+
+---
+
+### 用例组 B：增量视频流（L1）、Prefix KV Cache（L2）与流式实时性验证
+
+#### E2E-06 · L1 静止门控与局部脏矩形唤醒验证
+* **目标平台**：桌面端（macOS / Windows / Linux 任一）
+* **前置条件**：设备处于静止空白桌面；外部测试脚本在任务启动 **5 秒后**才在屏幕右下角弹出一个 `300×180px` 的“任务就绪”确认对话框。
+* **用户输入**：`goal = "持续观察屏幕，等待'任务就绪'弹窗出现后立即点击弹窗上的'确定'按钮"`
+* **预期端到端行为**：前 5 秒内采集流保持 30fps 运行，L1 瓦片差分判定画面无变化并抑制向模型发送帧；第 5 秒弹窗出现瞬间触发局部 `dirty_rects` 变化，立即唤醒模型完成点击。
+* **验收标准（Pass Criteria）**：
+  * 静止的 5 秒窗口内，发往模型的无效视觉请求次数为 **0**（或不超过 1 次可选心跳）；
+  * SSE `frame_delta` 事件中 `dirty_rects` 精确覆盖右下角弹窗局部区域（`changed_ratio < 0.15`）；
+  * 弹窗出现后被准确点击关闭。
+
+#### E2E-07 · L2 多轮连续操作 Prefix KV Cache 命中率验证
+* **目标平台**：桌面端或移动端，使用 `deepseek-flash`
+* **用户输入**：一个需要连续 **8 步以上**页面导航、填表与确认的多步操作任务（如在本地多页向导应用里完成 4 步注册表单）。
+* **预期端到端行为**：`session-runtime` 严格执行 Append-Only 规则，永不篡改静态前缀与已发送历史帧，仅在末尾追加新变化帧与回执。
+* **验收标准（Pass Criteria）**：
+  * 校验 SSE `usage_update` 中模型官方返回的 `prompt_cache_hit_tokens`；
+  * 第 2 步至最后一步的**平均 Prefix KV Cache 命中率 ≥ 75%**；
+  * 完整完成全部多步表单操作。
+
+#### E2E-08 · SSE 流式边吐边执行与外部实时可观测验证
+* **目标平台**：桌面端（打开空白文本编辑器并已获得焦点）
+* **用户输入**：`goal = "依次输入三行内容：第一行 alpha、第二行 beta、第三行 gamma，每行后按回车"`，外部客户端实时订阅 SSE 并打本地时间戳。
+* **预期端到端行为**：模型流式输出连续动作序列；主干在解析出第一条完整动作（输入 `alpha`）时立即提交 `execute_atoms`，无需等待整段模型输出完毕。
+* **验收标准（Pass Criteria）**：
+  * 第 1 条 `action_executed` 的执行完成时间戳**早于**当轮模型响应流的结束时间戳；
+  * 外部 SSE 订阅端按真实发生顺序实时收到全部 `action_planned` / `action_executed` 事件，非任务结束一次性吐出；
+  * 编辑器最终内容严格为三行 `alpha` / `beta` / `gamma`。
+
+---
+
+### 用例组 C：多屏异构 DPI、旋转自适应与异常降级验证
+
+#### E2E-09 · 多屏异构缩放（含副屏负坐标）九宫格靶心精准点击
+* **目标平台**：macOS（主屏 2x Retina + 左侧副屏 1x，副屏 X 为负坐标）与 Windows（主屏 150% + 副屏 100%）
+* **前置条件**：在主屏与副屏的四角、四边中点与中心各渲染 9 个 `24×24px` 编号靶心按钮（共 18 个），点击即变绿并记录真实落点偏差。
+* **用户输入**：通过原子/任务接口依次点击全部 18 个靶心。
+* **验收标准（Pass Criteria）**：
+  * 主屏与副屏全部 18 个靶心命中率 **100%**；
+  * 点击真实落点与靶心中心像素偏差 **`<5px`**。
+
+#### E2E-10 · 移动端竖屏 ↔ 横屏动态旋转坐标自适应
+* **目标平台**：Android（`scrcpy`）与 iOS（`WDA`）各测一次
+* **前置条件**：打开支持自动旋转的测试 App，在竖屏顶部与横屏右下角分别放置目标按钮。
+* **用户输入**：先点击竖屏顶部按钮；随后触发设备旋转 90° 至横屏，再执行点击横屏右下角按钮与横向滑动。
+* **验收标准（Pass Criteria）**：
+  * 旋转后 `capture-stream` 与 `SystemScanner` 自动同步新的宽高与 `rotation`；
+  * 竖屏点击、横屏点击与横屏滑动均准确命中，无坐标轴错位或越界异常。
+
+#### E2E-11 · 目标应用不存在时的探测与降级自愈
+* **目标平台**：macOS / Windows
+* **用户输入**：`goal = "尝试打开名为 FakeNonExistentApp999 的软件；如果电脑上没装这个软件，就改打开系统计算器并计算 12 + 34"`
+* **预期端到端行为**：模型依据 `DeviceProfile` 或调用 `scan_apps("FakeNonExistentApp999")` / 尝试 `os_open` 收到明确 `APP_NOT_FOUND` 回执后，立即放弃无效重试并拉起系统计算器完成计算。
+* **验收标准（Pass Criteria）**：
+  * 无死循环重复尝试拉起不存在应用；
+  * 回执包含结构化错误码 `APP_NOT_FOUND`（若尝试打开）；
+  * 系统计算器最终屏幕清晰显示结果 **`46`**。
+
+---
+
+### 用例组 D：模型可插拔与云端/本地透明切换验证
+
+#### E2E-12 · DeepSeek / 千问 / BYOM 三模型零代码切换等价性
+* **目标平台**：macOS + Android
+* **测试方式**：针对同一标准任务（*“打开浏览器访问测试页并在搜索框输入 `omni` 点击搜索”*），**仅修改 TOML 配置文件（零代码修改、零重新编译）**，依次跑完 3 组配置：
+  1. 云端 **DeepSeek**：`provider = "deepseek"`, `model = "deepseek-flash"`；
+  2. 云端/本地 **千问**：`provider = "qwen"`, `model = "qwen3-vl-flash"`（及可选 `qwen3.8-omni-flash-realtime`）；
+  3. **用户自定义模型（BYOM）**：`provider = "openai_compatible"`，指向本地私有化 vLLM/SGLang 视觉模型或第三方端点。
+* **验收标准（Pass Criteria）**：
+  * 3 组模型配置均无需改动任何业务代码即可启动并端到端跑通；
+  * 3 组运行产出的 SSE 事件格式、`AtomOp` 结构与最终页面结果完全等价。
+
+---
+
+### 用例组 E：毫秒级急停、停滞熔断与断连快速失败
+
+#### E2E-13 · 任务执行中途毫秒级 `stop()` 急停与键位释放
+* **目标平台**：桌面端（macOS / Windows）与移动端（Android / iOS）
+* **前置条件**：下发一个包含长串文本输入或长距离拖拽的多步任务；监控脚本在收到第 2 条 `action_executed` SSE 事件的瞬间立刻调用 `POST /v1/sessions/{id}/stop`。
+* **验收标准（Pass Criteria）**：
+  * 从发出 `/stop` 到目标设备彻底停止一切输入动作耗时 **`<50ms`**；
+  * 检查设备物理键鼠/触控状态：无卡死的鼠标左键、Shift/Cmd/Ctrl 修饰键，人工立即操作设备完全正常；
+  * SSE 以明确终态事件 `task_cancelled` 干净关闭。
+
+#### E2E-14 · 无响应界面死循环停滞熔断
+* **目标平台**：全平台通用
+* **前置条件**：测试页放置一个点击后不会产生任何界面变化的假“提交”按钮，配置 `max_stagnant_steps = 3`。
+* **用户输入**：`goal = "点击页面上的'提交'按钮，直到进入成功提示页"`
+* **验收标准（Pass Criteria）**：
+  * L1 差分连续检测到 3 轮操作后界面变化率为 0，主动触发熔断退出，不消耗更多 Token；
+  * SSE 返回明确终态 `task_stagnated`（**严禁**误报 `task_completed`）。
+
+#### E2E-15 · Android / iOS 端点断连快速失败（一期无连接层边界校验）
+* **目标平台**：Android（`scrcpy`）与 iOS（`WDA`）
+* **前置条件**：任务运行中途人为拔掉 USB 线或强制关闭局域网 `scrcpy`/WDA 监听端口。
+* **验收标准（Pass Criteria）**：
+  * 组件在 **`≤2s`** 内检测到断连并干净退出任务，SSE 返回明确错误码 `DEVICE_DISCONNECTED`；
+  * 进程无 Panic、无僵尸线程或 Socket 句柄泄漏；端点恢复后新建会话可立即正常工作。
+
+---
+
+### 用例组 F：双模式部署等价性与纯原子自由组合（v1.1 增补）
+
+#### E2E-16 · 同进程部署 vs 跨机远端拆分布署等价性验证
+* **目标平台**：跨机组合（例如：调度端 `SessionBrain` 跑在机器 A，设备端 `DeviceRuntime` 跑在局域网机器 B 或挂载 Android/iOS 手机的宿主机 B）
+* **测试方式**：对同一复杂任务（包含浏览网页、中文输入、平滑拖拽滑块）分别在 **模式 1（默认同进程 `LocalDeviceNode`）** 与 **模式 2（远端 `RemoteDeviceNode`）** 下执行。
+* **验收标准（Pass Criteria）**：
+  * 两种部署模式业务代码与任务入参完全一致，无需改动上层调用方式；
+  * 两种模式下 SSE 输出结构与目标设备最终 UI 状态完全等价；
+  * 远端模式下拖拽滑块（批次透传 `Vec<AtomOp>`）平滑连续，无因网络抖动导致的断触或跳点。
+
+#### E2E-17 · 13 原语纯原子自由组合 + 拖拽中途急停状态恢复验证
+* **目标平台**：桌面端（macOS / Windows）与移动端（Android / iOS）
+* **测试方式**：通过 `POST /v1/sessions/{id}/atoms` 仅提交 13 个 `AtomOp` 的自由组合：
+  1. 桌面端：组合 `KeyDown(Shift)` + 连续 3 次不同坐标点击（多选列表 3 项）+ `KeyUp(Shift)`；组合 `PointerDown(Left)` + 20 步插值 `PointerMove` 将滑块从 20% 拖至 80% + `PointerUp`；
+  2. 移动端：组合 `pointer_id=0` 与 `pointer_id=1` 同步反向移动实现双指放大图片/地图；
+  3. 急停测试：在发出“按住 `Shift` + 按住鼠标左键持续拖动 2 秒”的原子批次到 0.5 秒时，调用 `emergency_stop()`。
+* **验收标准（Pass Criteria）**：
+  * 桌面端准确选中 3 项且滑块停留在 `80% ± 3%`；移动端图片/地图真实发生双指放大；
+  * 急停触发后 `<50ms` 中断拖拽，且 `ActiveState` 自动补发 `PointerUp(Left)` 与 `KeyUp(Shift)`，设备无任何残留按住状态。
+
+---
+
+## 3. 一期通用量化验收基准汇总
+
+| 指标项 | 验收基准 | 对应验证用例 |
+| :--- | :--- | :--- |
+| 桌面端单帧采集延迟（p50） | X11 `<8ms`，macOS / Windows / Wayland `<15ms` | E2E-01 ~ 03 |
+| Android `scrcpy` 单次点击注入回执 | `<30ms`（严格禁止回退到 `adb shell input`） | E2E-04 |
+| 静止画面 L1 无效模型请求抑制 | 静止期 **0 次**无效帧请求 | E2E-06 |
+| 多步连续操作 L2 Prefix KV Cache 命中率 | 第 2 步起平均 **≥ 75%** | E2E-07 |
+| 异构 DPI / 多屏 / 旋转点击坐标误差 | 命中率 **100%**，落点偏差 **`<5px`** | E2E-09, E2E-10 |
+| `emergency_stop()` 急停响应时间 | **`<50ms`** 停止输入且 **0 卡键** | E2E-13, E2E-17 |
+| 移动端断连快速失败时间 | **`≤2s`** 返回 `DEVICE_DISCONNECTED`，无 Panic/泄漏 | E2E-15 |
