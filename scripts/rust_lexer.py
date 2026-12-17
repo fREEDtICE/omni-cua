@@ -17,7 +17,12 @@ _CFG_F, _CFG_U, _CFG_T = 0, 1, 2
 _TWO_CHAR_OPS = frozenset(("::", "->", "=>", "<=", ">=", "==", "!=", "..", "&&", "||"))
 PAIRS = {"(": ")", "[": "]", "{": "}"}
 _STRICT_TEST_PATHS = frozenset(
-    ("test", "core::prelude::v1::test", "std::prelude::v1::test", "tokio::test")
+    ("test", "tokio::test")
+    + tuple(
+        f"{root}::prelude::{ed}::test"
+        for root in ("core", "std")
+        for ed in ("v1", "rust_2015", "rust_2018", "rust_2021", "rust_2024")
+    )
 )
 _CFG_PATHS = frozenset(("cfg", "core::prelude::v1::cfg", "std::prelude::v1::cfg"))
 _CFG_ATTR_PATHS = frozenset(("cfg_attr", "core::prelude::v1::cfg_attr", "std::prelude::v1::cfg_attr"))

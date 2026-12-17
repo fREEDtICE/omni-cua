@@ -1,9 +1,16 @@
-"""Shared token-based Rust structural item, control-flow, and function span extractor.
+"""Top-down item-only Rust structural scanner and function/test span extractor.
 
 Built on `scripts/rust_lexer.py` and consumed by both `scripts/check-anti-cheat.py` and
-`scripts/check-anti-bloat.py`. Keeps type-level `<...>` parsing strictly isolated to `fn` and
-type-item headers (`mod`/`struct`/`enum`/`union`/`trait`/`impl`) so expression `<` operators
-in `if`, `match` guards, `const { ... }` patterns, and call arguments never corrupt boundaries.
+`scripts/check-anti-bloat.py`.
+
+Architectural Fail-Closed Invariant:
+  - Test-only masking (`strict_spans`) walks ONLY Rust item grammar top-down across file scope
+    and production container bodies (`mod { ... }`, `impl { ... }`, `trait { ... }`, `extern { ... }`).
+  - Generic `<...>` parameter lists, function parameter lists `(...)`, struct/enum/union fields,
+    and production function/const bodies are skipped atomically—so `#[cfg(test)]` inside generics,
+    params, expressions, statements, or match arms can NEVER mask or swallow production code.
+  - Auditing (`audit_spans` for soft-skips, `extract_oversized_tests`, `_iter_prod_fns`) still
+    covers all nesting depths so hidden nested `#[test]` or `pub fn` items cannot evade gates.
 """
 
 from __future__ import annotations
@@ -23,11 +30,10 @@ from rust_lexer import (  # noqa: E402
     tokenize_rust,
 )
 
-_FN_MODS = frozenset(("async", "const", "unsafe", "extern"))
-_STRICT_BLOCK_ITEMS = frozenset(("mod", "struct", "enum", "trait", "impl"))
-_SEMI_ITEMS = frozenset(("use", "type", "static", "let"))
-_CTRL_KWS = frozenset(("{", "if", "while", "for", "loop", "match", "unsafe"))
-_POSTFIX_OPS = frozenset((".", "?"))
+_FN_MODS = frozenset(("async", "const", "unsafe", "extern", "safe"))
+_CONTAINERS = frozenset(("mod", "trait", "impl"))
+_DATA_ITEMS = frozenset(("struct", "enum"))
+_SEMI_ITEMS = frozenset(("use", "type", "static"))
 _RUST_STRICT_KWS = frozenset(
     (
         "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
@@ -42,251 +48,244 @@ def _is_ident_name(tok: Tok) -> bool:
     return tok[0] == "ID" and tok[1] not in _RUST_STRICT_KWS
 
 
-def _scan_fn_end(toks: list[Tok], fn_idx: int) -> int:
+def _scan_fn_end(toks: list[Tok], fn_idx: int, limit: int) -> int:
     """Return exclusive end token index of `fn <id>[<...>](...) [-> ...] [where ...] ({ ... } | ;)`."""
-    n, k = len(toks), fn_idx + 2
-    if k < n and toks[k][1] == "<":
-        k = skip_angles(toks, k)
-    if k < n and toks[k][1] == "(":
-        k = skip_pair(toks, k)
-    while k < n:
+    k = fn_idx + 2
+    if k < limit and toks[k][1] == "<":
+        k = min(limit, skip_angles(toks, k))
+    if k < limit and toks[k][1] == "(":
+        k = min(limit, skip_pair(toks, k))
+    while k < limit:
         t = toks[k][1]
         if t == "{":
-            return skip_pair(toks, k)
+            return min(limit, skip_pair(toks, k))
         if t == ";":
             return k + 1
         if t in ("(", "["):
-            k = skip_pair(toks, k)
+            k = min(limit, skip_pair(toks, k))
         elif t == "<":
-            k = skip_angles(toks, k)
+            k = min(limit, skip_angles(toks, k))
         elif t in ("}", ")", "]"):
             return k
         else:
             k += 1
-    return n
+    return limit
 
 
-def _skip_to_tok(toks: list[Tok], k: int, targets: set[str]) -> int:
-    n = len(toks)
-    while k < n:
-        t = toks[k][1]
-        if t in targets:
-            return k
-        if t in PAIRS:
-            k = skip_pair(toks, k)
-        elif t in (";", "}", ")", "]"):
-            return k
-        else:
-            k += 1
-    return n
+def _scan_header_to_body_or_semi(toks: list[Tok], k: int, limit: int) -> tuple[int, int]:
+    """Scan item header skipping `()`, `[]`, `<...>` up to `{ ... }` or `;`.
 
-
-def _skip_cond_to_brace(toks: list[Tok], k: int) -> int:
-    n = len(toks)
-    while k < n:
+    Returns `(body_brace_idx_or_neg1, exclusive_end_idx)`.
+    """
+    while k < limit:
         t = toks[k][1]
         if t == "{":
-            return k
+            return k, min(limit, skip_pair(toks, k))
+        if t == ";":
+            return -1, k + 1
         if t in ("(", "["):
-            k = skip_pair(toks, k)
-        elif t == "let":
-            k = _skip_to_tok(toks, k + 1, {"="})
-            k += int(k < n and toks[k][1] == "=")
-        elif t in (";", "}", ")", "]"):
+            k = min(limit, skip_pair(toks, k))
+        elif t == "<":
+            k = min(limit, skip_angles(toks, k))
+        elif t in ("}", ")", "]"):
+            return -1, k
+        else:
+            k += 1
+    return -1, limit
+
+
+def _scan_to_semi(toks: list[Tok], k: int, limit: int) -> int:
+    while k < limit:
+        t = toks[k][1]
+        if t == ";":
+            return k + 1
+        if t in PAIRS:
+            k = min(limit, skip_pair(toks, k))
+        elif t in ("}", ")", "]"):
             return k
         else:
             k += 1
-    return n
+    return limit
 
 
-def _is_ctrl_start(toks: list[Tok], k: int) -> bool:
-    n = len(toks)
-    if k >= n:
-        return False
-    t = toks[k][1]
-    if t in _CTRL_KWS:
-        return True
-    if t == "const" and k + 1 < n and toks[k + 1][1] == "{":
-        return True
-    if t == "async" and k + 1 < n and (toks[k + 1][1] == "{" or (toks[k + 1][1] == "move" and k + 2 < n and toks[k + 2][1] == "{")):
-        return True
-    return k + 2 < n and t == "'" and _is_ident_name(toks[k + 1]) and toks[k + 2][1] == ":"
-
-
-def _scan_control_expr(toks: list[Tok], k: int) -> int:
-    n = len(toks)
-    if k + 2 < n and toks[k][1] == "'" and _is_ident_name(toks[k + 1]) and toks[k + 2][1] == ":":
-        k += 3
-    if k >= n:
-        return n
-    kw = toks[k][1]
-    if kw in ("unsafe", "async", "const"):
-        k += 1
-        if kw == "async" and k < n and toks[k][1] == "move":
-            k += 1
-        return skip_pair(toks, k) if (k < n and toks[k][1] == "{") else k
-    if kw == "{":
-        return skip_pair(toks, k)
-    if kw == "if":
-        while k < n:
-            k = _skip_cond_to_brace(toks, k + 1)
-            if k < n and toks[k][1] == "{":
-                k = skip_pair(toks, k)
-            if k < n and toks[k][1] == "else":
-                k += 1
-                if k < n and toks[k][1] == "if":
-                    continue
-                if k < n and toks[k][1] == "{":
-                    k = skip_pair(toks, k)
-            break
-        return k
-    if kw in ("while", "for", "loop", "match"):
-        k += 1
-        if kw == "for":
-            k = _skip_to_tok(toks, k, {"in"})
-            k += int(k < n and toks[k][1] == "in")
-        k = _skip_cond_to_brace(toks, k)
-        return skip_pair(toks, k) if (k < n and toks[k][1] == "{") else k
-    return k
-
-
-def _scan_expr_or_arm(toks: list[Tok], j: int) -> int:
-    n, start = len(toks), j
-    while j < n:
-        t = toks[j][1]
-        if t in PAIRS:
-            is_bang_brace = t == "{" and j > start and toks[j - 1][1] == "!"
-            j = skip_pair(toks, j)
-            if is_bang_brace:
-                return j + 1 if (j < n and toks[j][1] == ";") else j
-        elif t == "=>":
+def _try_scan_macro_item(toks: list[Tok], k: int, limit: int) -> int | None:
+    """Match `macro_rules! <id> <delim>[;]` or `[::]path::mac! <delim>[;]` at item level."""
+    j = k + 1 if (k < limit and toks[k][1] == "::") else k
+    if j >= limit or toks[j][0] != "ID":
+        return None
+    while j < limit and toks[j][0] == "ID":
+        j += 1
+        if j < limit and toks[j][1] == "::":
             j += 1
-            rhs_attr = scan_attr_chain(toks, j) if j < n else None
-            if rhs_attr is not None:
-                j = rhs_attr[1]
-            if _is_ctrl_start(toks, j):
-                j = _scan_control_expr(toks, j)
-                if j >= n or toks[j][1] not in _POSTFIX_OPS:
-                    return j + 1 if (j < n and toks[j][1] == ",") else j
-            while j < n:
-                u = toks[j][1]
-                if u in PAIRS:
-                    j = skip_pair(toks, j)
-                elif u == ",":
-                    return j + 1
-                elif u in ("}", ")", "]", ";"):
-                    return j
-                else:
-                    j += 1
-            return j
-        elif t in (",", ";"):
-            return j + 1
-        elif t in ("}", ")", "]"):
-            return j
         else:
-            j += 1
-    return n
+            break
+    if j >= limit or toks[j][1] != "!":
+        return None
+    j += 1
+    if toks[k][1] == "macro_rules" and j < limit and _is_ident_name(toks[j]):
+        j += 1
+    if j >= limit or toks[j][1] not in PAIRS:
+        return None
+    delim = toks[j][1]
+    end = min(limit, skip_pair(toks, j))
+    if delim != "{" and end < limit and toks[end][1] == ";":
+        end += 1
+    return end
 
 
-def _scan_item_end(toks: list[Tok], start: int) -> int:
-    """Return exclusive end token index of the Rust item, statement, control expr, or match arm at `start`."""
-    n, k = len(toks), start
-    while k < n:
+def _parse_item_after_attrs(toks: list[Tok], k: int, limit: int) -> tuple[str, int, int]:
+    """Parse one Rust item starting after outer attributes.
+
+    Returns `(kind: 'fn'|'container'|'item'|'unknown', brace_idx_or_neg1, exclusive_end_idx)`.
+    """
+    while k < limit:
         t = toks[k][1]
         if t == "pub":
             k += 1
-            if k < n and toks[k][1] == "(":
-                k = skip_pair(toks, k)
-        elif t == "default" and k + 1 < n and toks[k + 1][1] in ("fn", "const", "type", "unsafe", "async", "extern", "impl"):
+            if k < limit and toks[k][1] == "(":
+                k = min(limit, skip_pair(toks, k))
+        elif t == "default" and k + 1 < limit and toks[k + 1][1] in ("fn", "const", "type", "unsafe", "async", "extern", "impl"):
             k += 1
-        elif t == "const" and k + 1 < n and toks[k + 1][1] in ("fn", "unsafe", "extern"):
+        elif t == "const" and k + 1 < limit and toks[k + 1][1] in ("fn", "unsafe", "extern"):
             k += 1
-        elif t in ("async", "unsafe") and k + 1 < n and toks[k + 1][1] in ("fn", "unsafe", "extern", "trait", "impl"):
+        elif t in ("async", "unsafe") and k + 1 < limit and toks[k + 1][1] in ("fn", "unsafe", "extern", "trait", "impl"):
             k += 1
-        elif t == "extern" and k + 1 < n and toks[k + 1][1] == "fn":
+        elif t == "safe" and k + 1 < limit and toks[k + 1][1] in ("fn", "static"):
+            k += 1
+        elif t == "extern":
+            nxt = k + 2 if (k + 1 < limit and toks[k + 1][0] == "STR") else k + 1
+            if nxt < limit and toks[nxt][1] == "fn":
+                k = nxt
+            else:
+                break
+        else:
+            break
+    if k >= limit:
+        return "unknown", -1, limit
+
+    kw = toks[k][1]
+    if kw == "fn" and k + 1 < limit and _is_ident_name(toks[k + 1]):
+        return "fn", -1, _scan_fn_end(toks, k, limit)
+
+    is_extern_block = kw == "extern" and (
+        (k + 1 < limit and toks[k + 1][1] == "{")
+        or (k + 2 < limit and toks[k + 1][0] == "STR" and toks[k + 2][1] == "{")
+    )
+    if kw in _CONTAINERS or is_extern_block:
+        brace, end = _scan_header_to_body_or_semi(toks, k + 1, limit)
+        return ("container" if brace != -1 else "item"), brace, end
+
+    is_union = kw == "union" and k + 2 < limit and _is_ident_name(toks[k + 1]) and toks[k + 2][1] in ("<", "{", "where")
+    if kw in _DATA_ITEMS or is_union:
+        _, end = _scan_header_to_body_or_semi(toks, k + 1, limit)
+        return "item", -1, end
+
+    is_const_item = kw == "const" and k + 1 < limit and _is_ident_name(toks[k + 1])
+    if kw in _SEMI_ITEMS or is_const_item or (kw == "extern" and k + 1 < limit and toks[k + 1][1] == "crate"):
+        return "item", -1, _scan_to_semi(toks, k + 1, limit)
+
+    mac_end = _try_scan_macro_item(toks, k, limit)
+    if mac_end is not None:
+        return "item", -1, mac_end
+
+    if toks[k][1] in PAIRS:
+        return "unknown", -1, min(limit, skip_pair(toks, k))
+    return "unknown", -1, k + 1
+
+
+def _walk_items(
+    toks: list[Tok],
+    start: int,
+    limit: int,
+    strict_spans: list[tuple[int, int]],
+    audit_spans: list[tuple[int, int]],
+) -> None:
+    """Recursively walk top-level / `mod` / `impl` / `trait` / `extern` items to collect test spans."""
+    i = start
+    while i < limit:
+        if toks[i][1] == ";":
+            i += 1
+            continue
+        if i + 2 < limit and toks[i][1] == "#" and toks[i + 1][1] == "!" and toks[i + 2][1] == "[":
+            i = min(limit, skip_pair(toks, i + 2))
+            continue
+
+        item_start = i
+        chain = scan_attr_chain(toks, i)
+        if chain is not None:
+            attrs, cur = chain
+            cls = [classify_attr(a) for a in attrs]
+            is_cfg = any(c for c, _, _ in cls)
+            is_uncond_test = any(u for _, u, _ in cls)
+            is_poss_test = any(p for _, _, p in cls)
+        else:
+            cur, is_cfg, is_uncond_test, is_poss_test = i, False, False, False
+
+        if cur >= limit:
+            break
+        kind, brace, end = _parse_item_after_attrs(toks, cur, limit)
+        if end <= i:
+            i += 1
+            continue
+
+        is_strict = kind != "unknown" and (is_cfg or (kind == "fn" and is_uncond_test))
+        if is_strict:
+            span = (toks[item_start][2], toks[end - 1][3])
+            strict_spans.append(span)
+            audit_spans.append(span)
+        else:
+            if kind == "fn" and is_poss_test:
+                audit_spans.append((toks[item_start][2], toks[end - 1][3]))
+            if kind == "container" and brace != -1 and end - 1 > brace + 1:
+                _walk_items(toks, brace + 1, end - 1, strict_spans, audit_spans)
+        i = end
+
+
+def _skip_fn_mods_forward(toks: list[Tok], k: int, limit: int) -> int:
+    if k < limit and toks[k][1] == "pub":
+        k = min(limit, skip_pair(toks, k + 1)) if (k + 1 < limit and toks[k + 1][1] == "(") else k + 1
+    while k < limit:
+        t = toks[k][1]
+        if t == "extern":
+            k += 2 if (k + 1 < limit and toks[k + 1][0] == "STR") else 1
+        elif t in _FN_MODS or t == "default":
             k += 1
         else:
             break
-    if k >= n:
-        return n
-    kw = toks[k][1]
-    if kw == "fn" and k + 1 < n and _is_ident_name(toks[k + 1]):
-        return _scan_fn_end(toks, k)
-    is_union_item = kw == "union" and k + 2 < n and _is_ident_name(toks[k + 1]) and toks[k + 2][1] in ("<", "{", "where")
-    is_macro_item = (
-        kw == "macro_rules"
-        and k + 3 < n
-        and toks[k + 1][1] == "!"
-        and _is_ident_name(toks[k + 2])
-        and toks[k + 3][1] in PAIRS
-    )
-    if kw in _STRICT_BLOCK_ITEMS or is_union_item or is_macro_item or (kw == "extern" and k + 1 < n and toks[k + 1][1] == "{"):
-        while k < n:
-            t = toks[k][1]
-            if t == "{":
-                return skip_pair(toks, k)
-            if t == ";":
-                return k + 1
-            if t in ("(", "["):
-                k = skip_pair(toks, k)
-            elif t == "<":
-                k = skip_angles(toks, k)
-            elif t in ("}", ")", "]"):
-                return k
-            else:
-                k += 1
-        return n
-    is_const_item = kw == "const" and k + 1 < n and _is_ident_name(toks[k + 1])
-    if kw in _SEMI_ITEMS or is_const_item or (kw == "extern" and k + 1 < n and toks[k + 1][1] == "crate"):
-        k = _skip_to_tok(toks, k, {";"})
-        return k + 1 if (k < n and toks[k][1] == ";") else k
-    if _is_ctrl_start(toks, k):
-        end = _scan_control_expr(toks, k)
-        if end < n and toks[end][1] in _POSTFIX_OPS:
-            return _scan_expr_or_arm(toks, end)
-        return end + 1 if (end < n and toks[end][1] == ";") else end
-    return _scan_expr_or_arm(toks, k)
+    return k
 
 
-def find_block_end(clean_lines: list[str], start_idx: int) -> int:
-    """Return 0-based closing line of the Rust item/block starting at `start_idx`."""
-    if start_idx >= len(clean_lines):
-        return max(0, len(clean_lines) - 1)
-    tail = "\n".join(clean_lines[start_idx:])
-    toks = tokenize_rust(tail)
-    if not toks:
-        return start_idx
-    chain = scan_attr_chain(toks, 0)
-    end_idx = _scan_item_end(toks, chain[1] if chain else 0)
-    end_off = toks[end_idx - 1][3] if end_idx > 0 else 0
-    return start_idx + tail.count("\n", 0, max(0, end_off - 1))
-
-
-def _collect_test_spans(masked: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """Return `(strict_test_only_spans, all_test_audit_spans)` as exact char `(start, end)` ranges."""
-    toks = tokenize_rust(masked)
-    strict_spans: list[tuple[int, int]] = []
-    audit_spans: list[tuple[int, int]] = []
+def _iter_possible_test_fns(toks: list[Tok]) -> list[tuple[str, int, int, int]]:
+    """Return `(fn_name, attr_start_off, sig_start_off, end_off)` for all `#[test]` / `#[cfg_attr(..., test)]` fns."""
+    found: list[tuple[str, int, int, int]] = []
     i, n = 0, len(toks)
     while i < n:
         if toks[i][1] == "#":
             chain = scan_attr_chain(toks, i)
             if chain is not None:
                 attrs, cur = chain
-                cls = [classify_attr(a) for a in attrs]
-                is_strict = any(c or u for c, u, _ in cls)
-                is_audit = is_strict or any(p for _, _, p in cls)
-                if is_audit:
-                    end_idx = max(cur, _scan_item_end(toks, cur))
-                    span = (toks[i][2], toks[end_idx - 1][3])
-                    if is_strict:
-                        strict_spans.append(span)
-                    audit_spans.append(span)
-                    i = end_idx
-                    continue
+                if any(classify_attr(a)[2] for a in attrs):
+                    k = _skip_fn_mods_forward(toks, cur, n)
+                    if k + 1 < n and toks[k][1] == "fn" and _is_ident_name(toks[k + 1]):
+                        end_idx = _scan_fn_end(toks, k, n)
+                        found.append((toks[k + 1][1], toks[i][2], toks[cur][2], toks[end_idx - 1][3]))
+                        i = end_idx
+                        continue
                 i = cur
                 continue
         i += 1
+    return found
+
+
+def _collect_test_spans(masked: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return `(strict_item_test_spans, all_test_audit_spans)` as exact char `(start, end)` ranges."""
+    toks = tokenize_rust(masked)
+    strict_spans: list[tuple[int, int]] = []
+    audit_spans: list[tuple[int, int]] = []
+    _walk_items(toks, 0, len(toks), strict_spans, audit_spans)
+    for _, attr_s, _, end_o in _iter_possible_test_fns(toks):
+        if not any(es <= attr_s and end_o <= ee for es, ee in audit_spans):
+            audit_spans.append((attr_s, end_o))
     return strict_spans, audit_spans
 
 
@@ -302,6 +301,20 @@ def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
     return "".join(out)
 
 
+def find_block_end(clean_lines: list[str], start_idx: int) -> int:
+    """Return 0-based closing line of the Rust item starting at `start_idx`."""
+    if start_idx >= len(clean_lines):
+        return max(0, len(clean_lines) - 1)
+    tail = "\n".join(clean_lines[start_idx:])
+    toks = tokenize_rust(tail)
+    if not toks:
+        return start_idx
+    chain = scan_attr_chain(toks, 0)
+    _, _, end_idx = _parse_item_after_attrs(toks, chain[1] if chain else 0, len(toks))
+    end_off = toks[end_idx - 1][3] if end_idx > 0 else 0
+    return start_idx + tail.count("\n", 0, max(0, end_off - 1))
+
+
 def split_prod_and_cfg_test(code: str) -> tuple[str, list[tuple[int, str]]]:
     """Split Rust source into `(prod_only_code, [(start_line, test_block), ...])`."""
     keep = strip_rust_comments(code, mask_literals=False)
@@ -313,31 +326,11 @@ def split_prod_and_cfg_test(code: str) -> tuple[str, list[tuple[int, str]]]:
 def extract_oversized_tests(rel: str, clean_lines: list[str], line_cap: int) -> list[tuple[str, int]]:
     """Return `(rel::fn_name, span_lines)` for every `#[test]` / `#[tokio::test]` / `#[cfg_attr(..., test)]` fn > `line_cap`."""
     masked = "\n".join(clean_lines)
-    toks = tokenize_rust(masked)
     results: list[tuple[str, int]] = []
-    i, n = 0, len(toks)
-    while i < n:
-        if toks[i][1] == "#":
-            chain = scan_attr_chain(toks, i)
-            if chain is not None:
-                attrs, cur = chain
-                if any(classify_attr(a)[2] for a in attrs):
-                    k = cur
-                    if k < n and toks[k][1] == "pub":
-                        k = skip_pair(toks, k + 1) if (k + 1 < n and toks[k + 1][1] == "(") else k + 1
-                    while k < n and toks[k][1] in _FN_MODS:
-                        k += 1
-                    if k + 1 < n and toks[k][1] == "fn" and _is_ident_name(toks[k + 1]):
-                        end_idx = _scan_fn_end(toks, k)
-                        s_off, e_off = toks[cur][2], toks[end_idx - 1][3]
-                        span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
-                        if span > line_cap:
-                            results.append((f"{rel}::{toks[k + 1][1]}", span))
-                        i = end_idx
-                        continue
-                i = cur
-                continue
-        i += 1
+    for name, _, s_off, e_off in _iter_possible_test_fns(tokenize_rust(masked)):
+        span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
+        if span > line_cap:
+            results.append((f"{rel}::{name}", span))
     return results
 
 
@@ -357,11 +350,16 @@ def _iter_prod_fns(masked: str) -> list[tuple[str, bool, int, int, int, int]]:
                 continue
         if toks[i][1] == "fn" and i + 1 < n and _is_ident_name(toks[i + 1]):
             j = i - 1
-            while j >= 0 and toks[j][1] in _FN_MODS:
-                j -= 1
+            while j >= 0:
+                if toks[j][0] == "STR" and j > 0 and toks[j - 1][1] == "extern":
+                    j -= 2
+                elif toks[j][1] in _FN_MODS or toks[j][1] == "default":
+                    j -= 1
+                else:
+                    break
             is_pub = j >= 0 and toks[j][1] == "pub"
             start_tok = j if is_pub else j + 1
-            end_idx = _scan_fn_end(toks, i)
+            end_idx = _scan_fn_end(toks, i, n)
             s_off, e_off = toks[start_tok][2], toks[end_idx - 1][3]
             sl = prod.count("\n", 0, s_off)
             el = prod.count("\n", 0, max(s_off, e_off - 1))

@@ -274,6 +274,8 @@ class AntiBloatGateTests(unittest.TestCase):
                     "        }",
                     "    }",
                     "}",
+                    "pub fn generic_cfg_host<#[cfg(test)] const N: usize>() -> i32 { 1 }",
+                    "pub fn after_generic_cfg_dead() -> i32 { 9 }",
                 ]
             ) + "\n"
             write_file(tmp, "crates/omni-cua-action/src/sneaky.rs", src)
@@ -293,6 +295,7 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::r#match", joined)
             self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::leaked_zero_caller", joined)
             self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::hidden_macro_dead_pub", joined)
+            self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::after_generic_cfg_dead", joined)
 
     def test_zero_caller_pub_fn_catches_reexported_self_recursive_and_cfg_not_test_dead_fns(self) -> None:
         with tempfile.TemporaryDirectory() as td:

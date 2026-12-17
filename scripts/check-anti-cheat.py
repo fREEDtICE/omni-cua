@@ -268,17 +268,23 @@ def run_self_test() -> int:
         "#[r#test]\n#[r#ignore]\nfn raw_ign() {}\n",
         "#[r#cfg_attr(all(), r#ignore)]\n#[test]\nfn raw_cfg_attr_ign() {}\n",
         "pub fn raw_unwrap() -> i32 { Some(1).r#unwrap() }\n",
+        # Redesign-R4 regressions: #[cfg(test)] on const generic params in fn / struct / impl MUST NOT mask production code!
+        "pub fn evil_const_generic<#[cfg(test)] const N: usize>() -> i32 { Some(2).unwrap() }\n",
+        "pub struct S<#[cfg(test)] const N: usize = 1> { pub x: i32 }\npub fn after_s() -> i32 { Some(2).unwrap() }\n",
+        "pub struct K<const N: usize>([u8; N]);\nimpl<#[cfg(test)] const N: usize> K<N> { pub fn bad() -> i32 { Some(2).unwrap() } }\n",
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 
-    # Companion zero-false-positive checks on valid #[cfg(test)] if/else, struct-pattern match arms, bare #[test], leading :: & r#cfg(r#test):
+    # Companion zero-false-positive checks on valid item-level #[cfg(test)], bare #[test], Edition 2024 prelude & r#cfg(r#test):
+    # Statement/expr/match-arm #[cfg(test)] inside production fn bodies is intentionally fail-closed (unit tests belong at item level).
     for r2_ok in (
         "#[cfg(test)]\nfn test_where<T, U>() where T: Clone, U: Copy { let _ = Some(1).unwrap(); }\n",
-        "pub fn ok_if(c: bool) { #[cfg(test)] if c { let _ = Some(1).unwrap(); } else { let _ = Some(2).unwrap(); } }\n",
-        "pub fn ok_pat(p: Pair) -> i32 { match p { #[cfg(test)] Pair { a: 0 } => Some(1).unwrap(), _ => 2 } }\n",
+        "mod inner { #[cfg(test)]\npub fn helper() { let _ = Some(1).unwrap(); } }\n",
+        "#[cfg(test)]\nimpl Foo { pub fn test_only(&self) { let _ = Some(1).unwrap(); } }\n",
         "#[cfg_attr(all(), cfg(test))]\nmod ok_m { #[test]\nfn ok() { let _ = Some(1).unwrap(); } }\n",
         "#[test]\nfn bare_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
         "#[::core::prelude::v1::test]\nfn leading_colon_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+        "#[::core::prelude::rust_2024::test]\nfn ed2024_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
         "#[r#cfg(r#test)]\nmod raw_cfg_ok { fn h() { let _ = Some(1).unwrap(); } }\n",
         "#[cfg_attr(all(), test)]\nfn cfg_attr_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
     ):
