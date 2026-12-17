@@ -329,11 +329,17 @@ class AntiBloatGateTests(unittest.TestCase):
                         "macro_rules! mk_test { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\n",
                         "pub(crate) use mk_test as run_it;\n",
                         "macro_rules! invoke_m { ($m:ident, $n:ident, $b:block) => { $m!($n, $b); }; }\n",
+                        "macro_rules! disp_m { ($m:ident, $bang:tt, $n:ident $b:block) => { $m $bang ($n $b); }; }\n",
+                        "macro_rules! relay_m { ($n:ident $b:block) => { disp_m!(mk_test, !, $n $b); }; }\n",
+                        "macro_rules! make_maker { ($m:ident) => { macro_rules! $m { ($n:ident $b:block) => { #[test] fn $n() $b }; } }; }\n",
+                        "make_maker!(spawn_t);\n",
                         "macro_rules! wrap_test { ($n:ident, $b:block) => { mk_test!($n, $b); }; }\n",
                         "macro_rules! mk_aliased { ($n:ident, $b:block) => { #[my_test] fn $n() $b }; }\n",
                         "mk_test!(big_macro_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "run_it!(big_run_it_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "invoke_m!(mk_test, big_ho_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
+                        "relay_m!(big_relay_test {\n" + ("    let _ = 1;\n" * 205) + "});\n",
+                        "spawn_t!(big_spawn_test {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "wrap_test!(big_wrap_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "mk_aliased!(big_aliased_mac_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "#[tokio::test]\npub fn shadowed_tokio_prod() {\n" + ("    let _ = 1;\n" * 155) + "}\n",
@@ -378,6 +384,8 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::mk_test!", joined)
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::run_it!", joined)
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::invoke_m!", joined)
+            self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::relay_m!", joined)
+            self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::spawn_t!", joined)
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::wrap_test!", joined)
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::mk_aliased!", joined)
             self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/drv.rs::shadowed_tokio_prod", joined)

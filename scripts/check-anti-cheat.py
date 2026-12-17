@@ -301,6 +301,11 @@ def run_self_test() -> int:
         'use core::prelude::v1::test as my_test;\n#[cfg_attr(all(), my_test)]\nfn ca_alias() { if std::env::var("NOPE").is_err() { return; } }\n',
         'mod inner { macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\npub(crate) use mk_t as run_it; }\nuse inner::run_it;\nrun_it!(u, { if std::env::var("NOPE").is_err() { return; } });\n',
         'macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! invoke { ($m:ident, $n:ident, $b:block) => { $m!($n, $b); }; }\ninvoke!(mk_t, ho, { if std::env::var("NOPE").is_err() { return; } });\n',
+        # Redesign2-R6 regressions: path metavar #[::core::prelude::v1::$t], split-token (#, [allow(warnings)]), split-bang relay & macro_rules! $m:
+        'macro_rules! path_t { ($t:ident, $i:item) => { #[::core::prelude::v1::$t] $i }; }\npath_t!(test, fn e5() { if std::env::var("SKIP").is_err() { return; } });\n',
+        "macro_rules! gen_attr { ($h:tt, $b:tt, $i:item) => { $h $b $i }; }\ngen_attr!(#, [allow(warnings)], pub fn e3b() { let x = 1; });\n",
+        'macro_rules! mk_t { ($n:ident $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! disp { ($m:ident, $bang:tt, $n:ident $b:block) => { $m $bang ($n $b); }; }\nmacro_rules! relay { ($n:ident $b:block) => { disp!(mk_t, !, $n $b); }; }\nrelay!(e4 { if std::env::var("SKIP").is_err() { return; } });\n',
+        'macro_rules! make_maker { ($m:ident) => { macro_rules! $m { ($n:ident $b:block) => { #[test] fn $n() $b }; } }; }\nmake_maker!(spawn_t);\nspawn_t!(e6 { if std::env::var("SKIP").is_err() { return; } });\n',
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 

@@ -233,8 +233,11 @@ def _args_have_forbidden_lint(args: list[Tok]) -> bool:
 
 
 def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) -> list[str]:
-    if inner and inner[0][1] == "$":
-        return (["lint"] if check_lint else []) + (["ignore"] if check_ignore else [])
+    for tok in inner:
+        if tok[1] in ("(", "="):
+            break
+        if tok[1] == "$":
+            return (["lint"] if check_lint else []) + (["ignore"] if check_ignore else [])
     segs_id, j = parse_attr_path(inner)
     if not segs_id:
         return []
@@ -280,6 +283,9 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
                         hits.append((line, kind, snip))
                 i = end
                 continue
+            line = masked.count("\n", 0, toks[i][2]) + 1
+            for kind in (["lint"] if check_lint else []) + (["ignore"] if check_ignore else []):
+                hits.append((line, kind, "# (standalone macro attr token)"))
         i += 1
     return hits
 
@@ -373,24 +379,54 @@ def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -
                 k = chain[1]
                 continue
             k += 1
+    meta_makers = {
+        mac
+        for mac, body in defs
+        if any(
+            body[k][1] == "macro_rules" and k + 2 < len(body) and body[k + 1][1] == "!" and body[k + 2][1] == "$"
+            for k in range(len(body))
+        )
+    }
     changed = True
     while changed:
         changed = False
         expanded = _expand_alias_closure(names, edges)
         if len(expanded) > len(names):
             names, changed = expanded, True
+        for k in range(max(0, n - 2)):
+            if (
+                toks[k][0] == "ID"
+                and norm_ident(toks[k][1]) in (names & meta_makers)
+                and toks[k + 1][1] == "!"
+                and toks[k + 2][1] in PAIRS
+            ):
+                end = skip_pair(toks, k + 2)
+                for arg in toks[k + 3 : end - 1]:
+                    if arg[0] == "ID" and arg[1] not in RUST_STRICT_KWS:
+                        cand = norm_ident(arg[1])
+                        if cand not in names:
+                            names.add(cand)
+                            changed = True
         for mac, body in defs:
             if mac in names or not names:
                 continue
-            calls_known = any(
-                body[k][0] == "ID" and norm_ident(body[k][1]) in names and k + 1 < len(body) and body[k + 1][1] == "!"
-                for k in range(len(body))
-            )
+            refs_known = any(t[0] == "ID" and norm_ident(t[1]) in names for t in body)
             calls_ho = any(
-                body[k][1] == "$" and k + 2 < len(body) and body[k + 1][0] == "ID" and body[k + 2][1] == "!"
+                body[k][1] == "$"
+                and k + 2 < len(body)
+                and body[k + 1][0] == "ID"
+                and (
+                    body[k + 2][1] == "!"
+                    or (
+                        k + 4 < len(body)
+                        and body[k + 2][1] == "$"
+                        and body[k + 3][0] == "ID"
+                        and body[k + 4][1] in PAIRS
+                    )
+                )
                 for k in range(len(body))
             )
-            if calls_known or calls_ho:
+            if refs_known or calls_ho:
                 names.add(mac)
                 changed = True
     return names
