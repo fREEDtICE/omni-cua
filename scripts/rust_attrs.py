@@ -218,7 +218,7 @@ def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
         uncond_tst = pv == _CFG_T and tv != _CFG_F and any(classify_attr(s)[1] for s in segs[1:] if s)
         poss_tst = tv != _CFG_F and any(classify_attr(x)[2] for s in segs[1:] if s for x in expand_rep_subs(s))
         return strict_cfg, uncond_tst, poss_tst
-    if segs_id[-1] == "test" and (j == n or (inner[j][1] == "(" and skip_pair(inner, j) == n)):
+    if segs_id[-1] == "test" and (j == n or (inner[j][1] in PAIRS and skip_pair(inner, j) == n)):
         is_anchored = bool(inner) and inner[0][1] == "::"
         return False, (is_anchored and path_str in _STRICT_TEST_PATHS), True
     return False, False, False
@@ -244,11 +244,13 @@ def expand_rep_subs(sub: list[Tok]) -> list[list[Tok]]:
     out, cur, i, n = [], [], 0, len(sub)
     while i < n:
         if sub[i][1] == "$" and i + 1 < n and sub[i + 1][1] == "(":
-            if cur:
-                out.append(cur)
-                cur = []
             end = skip_pair(sub, i + 1)
-            for inner_seg in _split_top_commas(sub[i + 2 : end - 1]):
+            rep_in = sub[i + 2 : end - 1]
+            if cur or not rep_in or rep_in[0][1] in ("(", "[", "{", "=", ","):
+                cur.extend(sub[i:end])
+                i = end
+                continue
+            for inner_seg in _split_top_commas(rep_in):
                 if inner_seg:
                     out.extend(expand_rep_subs(inner_seg))
             i = end + (1 if end < n and sub[end][1] in ("*", "+", "?") else 0)
@@ -282,6 +284,8 @@ def is_dynamic_attr(inner: list[Tok]) -> bool:
             break
         if is_metavar(inner, k):
             return True
+    if _has_top_rep(inner):
+        return True
     ca = cfg_attr_args(inner)
     return ca is not None and (ca[0] or any(is_dynamic_attr(sub) for sub in ca[1]))
 
@@ -297,4 +301,6 @@ from rust_macro_audit import (  # noqa: E402, F401
     find_forbidden_attrs,
     has_hash_test_bracket,
     is_alias_test_attr,
+    is_forwarded_meta_at,
+    macro_lhs_and_forwarded_spans,
 )

@@ -35,9 +35,22 @@ from rust_lexer import (  # noqa: E402
 )
 
 
+_STD_NON_ATTR_MACROS = frozenset(
+    (
+        "assert", "assert_eq", "assert_ne", "cfg", "column", "concat", "dbg", "debug_assert",
+        "debug_assert_eq", "debug_assert_ne", "env", "eprint", "eprintln", "file", "format",
+        "format_args", "include_bytes", "include_str", "line", "matches", "module_path",
+        "option_env", "panic", "print", "println", "stringify", "todo", "unimplemented",
+        "unreachable", "vec", "write", "writeln",
+    )
+)
+
+
 def _args_have_forbidden_lint(args: list[Tok]) -> bool:
     for k, tok in enumerate(args):
         if is_metavar(args, k) and k + 1 < len(args) and args[k + 1][0] == "ID":
+            if k >= 2 and args[k - 1][1] == "=" and norm_ident(args[k - 2][1]) == "reason":
+                continue
             return True
         if tok[0] != "ID":
             continue
@@ -57,12 +70,76 @@ def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool, al
     if not segs_id:
         return []
     n = len(inner)
-    if check_ignore and segs_id[-1] == "ignore":
+    if check_ignore and segs_id[-1] == "ignore" and (len(segs_id) == 1 or segs_id[0] in ("core", "std", "$crate")):
         return ["ignore"]
     if check_lint and segs_id[-1] in ("allow", "expect") and j < n and inner[j][1] == "(":
         if _args_have_forbidden_lint(inner[j + 1 : skip_pair(inner, j) - 1]):
             return ["lint"]
     return []
+
+
+def _lhs_has_tt_param(toks: list[Tok], lhs_ranges: list[tuple[int, int]]) -> bool:
+    for s, e in lhs_ranges:
+        for k in range(s, e - 3):
+            if is_metavar(toks, k) and toks[k + 1][0] == "ID" and toks[k + 2][1] == ":" and toks[k + 3][1] == "tt":
+                return True
+    return False
+
+
+def _lhs_forwarded_meta_names(toks: list[Tok], lhs_ranges: list[tuple[int, int]]) -> set[str]:
+    out: set[str] = set()
+    for s, e in lhs_ranges:
+        for k in range(s, e - 6):
+            if (
+                toks[k][1] == "#"
+                and toks[k + 1][1] == "["
+                and is_metavar(toks, k + 2)
+                and toks[k + 3][0] == "ID"
+                and toks[k + 4][1] == ":"
+                and toks[k + 5][1] == "meta"
+                and toks[k + 6][1] == "]"
+            ):
+                out.add(toks[k + 3][1])
+    return out
+
+
+def _is_forwarded_meta_attr(inner: list[Tok], forwarded: set[str]) -> bool:
+    return bool(forwarded) and len(inner) == 2 and inner[0][1] == "$" and inner[1][1] in forwarded
+
+
+def macro_lhs_and_forwarded_spans(
+    toks: list[Tok],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int, set[str]]]]:
+    """Return `(lhs_tok_idx_ranges, [(rhs_byte_start, rhs_byte_end, arm_forwarded_meta_names), ...])`."""
+    defs = iter_macro_rules_defs(toks)
+    lhs_ranges = [r for _, _, lr, _ in defs for r in lr]
+    arm_fwd = []
+    for _, _, lrs, rhss in defs:
+        for lr, rhs in zip(lrs, rhss):
+            if rhs:
+                fwd = _lhs_forwarded_meta_names(toks, [lr])
+                if fwd:
+                    arm_fwd.append((rhs[0][2], rhs[-1][3], fwd))
+    return lhs_ranges, arm_fwd
+
+
+def is_forwarded_meta_at(inner: list[Tok], off: int, arm_fwd: list[tuple[int, int, set[str]]]) -> bool:
+    if len(inner) != 2 or inner[0][1] != "$":
+        return False
+    return any(s <= off < e and inner[1][1] in fwd for s, e, fwd in arm_fwd)
+
+
+def _preceded_by_metavar_or_rep(rhs: list[Tok], idx: int) -> bool:
+    p = idx - 2 if (idx >= 2 and rhs[idx - 1][1] == "!") else idx - 1
+    if p < 1:
+        return False
+    if rhs[p][0] == "ID" and is_metavar(rhs, p - 1):
+        return True
+    if rhs[p][1] in ("*", "+", "?") and rhs[p - 1][1] == ")":
+        return True
+    if p >= 2 and rhs[p][1] in ("*", "+", "?") and rhs[p - 2][1] == ")":
+        return True
+    return False
 
 
 def _rhs_has_hash_metavar(rhs: list[Tok]) -> bool:
@@ -78,16 +155,35 @@ def _rhs_can_splice_hash(rhs: list[Tok]) -> bool:
     if _rhs_has_hash_metavar(rhs):
         return True
     n = len(rhs)
-    for k in range(n - 1):
-        if is_metavar(rhs, k) and rhs[k + 1][0] == "ID":
+    for k in range(n):
+        if rhs[k][1] == "[" and _preceded_by_metavar_or_rep(rhs, k):
+            return True
+        if k + 1 < n and is_metavar(rhs, k) and rhs[k + 1][0] == "ID":
             nxt = k + 3 if (k + 2 < n and rhs[k + 2][1] == "!") else k + 2
-            if nxt < n and (rhs[nxt][1] == "[" or is_metavar(rhs, nxt)):
+            if nxt < n and is_metavar(rhs, nxt):
                 return True
         if rhs[k][0] == "ID" and k + 2 < n and rhs[k + 1][1] == "!" and rhs[k + 2][1] in PAIRS:
-            end = skip_pair(rhs, k + 2)
-            if any(is_metavar(rhs, t) for t in range(k + 3, end - 1)):
-                return True
+            if norm_ident(rhs[k][1]) not in _STD_NON_ATTR_MACROS:
+                end = skip_pair(rhs, k + 2)
+                if any(is_metavar(rhs, t) for t in range(k + 3, end - 1)):
+                    return True
     return False
+
+
+def _is_safe_ext_hash(args: list[Tok], k: int) -> bool:
+    n = len(args)
+    if k + 1 >= n:
+        return False
+    nxt = args[k + 1]
+    if nxt[0] == "ID":
+        return norm_ident(nxt[1]) not in ("allow", "expect", "ignore", "cfg_attr", "cfg", "test")
+    if nxt[1] == "(":
+        end = skip_pair(args, k + 1)
+        inner = args[k + 2 : end - 1]
+        if any(t[0] == "ID" and norm_ident(t[1]) in ("allow", "expect", "ignore", "cfg_attr", "cfg", "test") for t in inner):
+            return False
+        return end < n and args[end][1] in ("*", "+", "?", ",")
+    return nxt[1].isdigit()
 
 
 def _tok_has_standalone_hash(toks: list[Tok], start: int, end: int) -> bool:
@@ -114,10 +210,14 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
     """Return `(1-based line, kind: 'lint'|'ignore', snippet)` for forbidden outer `#[]` / inner `#![]` & spliced attrs."""
     toks = tokenize_rust(masked)
     defs = iter_macro_rules_defs(toks)
-    lhs_ranges = [r for _, _, lr, _ in defs for r in lr]
+    lhs_ranges, arm_fwd = macro_lhs_and_forwarded_spans(toks)
     local_macros = {name for name, *_ in defs if name}
     splice_macros = _expand_alias_closure(
-        {name for name, _, _, rhss in defs if name and any(_rhs_can_splice_hash(r) for r in rhss)},
+        {
+            name
+            for name, _, lr, rhss in defs
+            if name and _lhs_has_tt_param(toks, lr) and any(_rhs_can_splice_hash(r) for r in rhss)
+        },
         _collect_use_alias_edges(toks),
     )
     both_kinds = (["lint"] if check_lint else []) + (["ignore"] if check_ignore else [])
@@ -136,14 +236,11 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
 
     for _, _, _, rhss in defs:
         for rhs in rhss:
-            m = len(rhs)
-            for k in range(m - 2):
-                if is_metavar(rhs, k) and rhs[k + 1][0] == "ID":
-                    b_idx = k + 3 if (k + 3 < m and rhs[k + 2][1] == "!" and rhs[k + 3][1] == "[") else (k + 2 if rhs[k + 2][1] == "[" else -1)
-                    if b_idx != -1:
-                        kinds = _audit_attr_inner(rhs[b_idx + 1 : skip_pair(rhs, b_idx) - 1], check_lint, check_ignore, allow_dyn=False)
-                        if kinds:
-                            add_hit(rhs[k][2], kinds, "$var [...] (macro attr splice)")
+            for k, tok in enumerate(rhs):
+                if tok[1] == "[" and _preceded_by_metavar_or_rep(rhs, k):
+                    kinds = _audit_attr_inner(rhs[k + 1 : skip_pair(rhs, k) - 1], check_lint, check_ignore, allow_dyn=False)
+                    if kinds:
+                        add_hit(tok[2], kinds, "$var [...] (macro attr splice)")
 
     i, n = 0, len(toks)
     while i < n:
@@ -151,9 +248,11 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
             b_idx = i + 2 if (i + 2 < n and toks[i + 1][1] == "!" and toks[i + 2][1] == "[") else (i + 1 if (i + 1 < n and toks[i + 1][1] == "[") else -1)
             if b_idx != -1:
                 end = skip_pair(toks, b_idx)
-                kinds = _audit_attr_inner(toks[b_idx + 1 : end - 1], check_lint, check_ignore)
-                if kinds:
-                    add_hit(toks[i][2], kinds, " ".join(masked[toks[i][2] : toks[end - 1][3]].split()))
+                inner = toks[b_idx + 1 : end - 1]
+                if not in_lhs(i) and not is_forwarded_meta_at(inner, toks[i][2], arm_fwd):
+                    kinds = _audit_attr_inner(inner, check_lint, check_ignore)
+                    if kinds:
+                        add_hit(toks[i][2], kinds, " ".join(masked[toks[i][2] : toks[end - 1][3]].split()))
                 i = end
                 continue
             if not in_lhs(i) and (
@@ -164,21 +263,19 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
             end = skip_pair(toks, i + 2)
             if _tok_has_standalone_hash(toks, i + 3, end - 1):
                 mac = norm_ident(toks[i][1])
+                is_qualified = i > 0 and toks[i - 1][1] == "::"
                 args = toks[i + 3 : end - 1]
                 for k, tok in enumerate(args):
                     if tok[1] == "[":
                         kinds = _audit_attr_inner(args[k + 1 : skip_pair(args, k) - 1], check_lint, check_ignore)
                         if kinds:
                             add_hit(toks[i][2], kinds, f"{mac}!(# [...] macro attr splice)")
-                if mac in splice_macros:
+                if mac in splice_macros and not is_qualified:
                     add_hit(toks[i][2], both_kinds, f"{mac}!(# macro attr splice)")
-                elif mac not in local_macros:
-                    seps = (",", ")", "]", "}", ";", "=>", ":")
+                elif is_qualified or mac not in local_macros:
                     for k in range(len(args)):
                         if args[k][1] == "#" and not (k + 1 < len(args) and args[k + 1][1] == "[") and not (k + 2 < len(args) and args[k + 1][1] == "!" and args[k + 2][1] == "["):
-                            bare = (k + 1 < len(args) and args[k + 1][1] in seps) or (k + 2 < len(args) and args[k + 1][1] == "!" and args[k + 2][1] in seps)
-                            head = k + 1 < len(args) and args[k + 1][0] == "ID" and norm_ident(args[k + 1][1]) in ("allow", "expect", "ignore", "cfg_attr", "cfg", "test")
-                            if bare or head:
+                            if not _is_safe_ext_hash(args, k):
                                 add_hit(args[k][2], both_kinds, f"{mac}!(# standalone attr token)")
         i += 1
     return hits
@@ -189,6 +286,9 @@ def _collect_use_alias_edges(toks: list[Tok]) -> list[tuple[str, str]]:
     i, n = 0, len(toks)
     while i < n:
         if toks[i][1] == "use":
+            if i + 1 < n and toks[i + 1][1] == "<":
+                i += 1
+                continue
             end = i + 1
             while end < n and toks[end][1] != ";":
                 end = skip_pair(toks, end) if toks[end][1] in PAIRS else end + 1
@@ -234,18 +334,20 @@ def is_alias_test_attr(attr_toks: list[Tok], aliases: set[str]) -> bool:
         if len(parts) < 2 or not parts[0] or _eval_cfg_toks(parts[0], _CFG_T) == _CFG_F:
             return False
         return any(is_alias_test_attr(x, aliases) for sub in parts[1:] if sub for x in expand_rep_subs(sub))
-    return segs[-1] in aliases and (j == n or (attr_toks[j][1] == "(" and skip_pair(attr_toks, j) == n))
+    return segs[-1] in aliases and (j == n or (attr_toks[j][1] in PAIRS and skip_pair(attr_toks, j) == n))
 
 
 def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -> set[str]:
-    """Collect transitive local `macro_rules!` names (incl. `use as`, `# $b`, & `$m!` dispatchers) emitting tests."""
+    """Collect transitive local `macro_rules!` names (incl. `use as`, `# $b`, & meta-makers) emitting tests."""
     al = aliases or set()
     edges = _collect_use_alias_edges(toks)
-    raw_defs = [(m, b, rhss) for m, b, _, rhss in iter_macro_rules_defs(toks) if m]
-    defs = [(m, b) for m, b, _ in raw_defs]
+    all_defs = iter_macro_rules_defs(toks)
+    raw_defs = [(m, b, lrs, rhss) for m, b, lrs, rhss in all_defs if m]
+    defs = [(m, b) for m, b, _, _ in raw_defs]
     names: set[str] = set()
-    for mac, _, rhss in raw_defs:
-        for rhs in rhss:
+    for mac, _, lrs, rhss in raw_defs:
+        for lr, rhs in zip(lrs, rhss):
+            arm_fwd = _lhs_forwarded_meta_names(toks, [lr])
             if _rhs_has_hash_metavar(rhs):
                 names.add(mac)
                 break
@@ -254,32 +356,34 @@ def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -
                 chain = scan_attr_chain(rhs, k) if rhs[k][1] == "#" else None
                 if chain is not None:
                     if any(
-                        classify_attr(a)[2] or is_test_audit_cfg(a) or is_alias_test_attr(a, al) or is_dynamic_attr(a)
+                        not _is_forwarded_meta_attr(a, arm_fwd)
+                        and (classify_attr(a)[2] or is_test_audit_cfg(a) or is_alias_test_attr(a, al) or is_dynamic_attr(a))
                         for a in chain[0]
                     ):
                         names.add(mac)
                         break
                     k = chain[1]
                     continue
-                if is_metavar(rhs, k) and k + 2 < m_len and rhs[k + 1][0] == "ID":
-                    b_idx = k + 3 if (k + 3 < m_len and rhs[k + 2][1] == "!" and rhs[k + 3][1] == "[") else (k + 2 if rhs[k + 2][1] == "[" else -1)
-                    if b_idx != -1:
-                        b_in = rhs[b_idx + 1 : skip_pair(rhs, b_idx) - 1]
-                        if classify_attr(b_in)[2] or is_test_audit_cfg(b_in) or is_alias_test_attr(b_in, al):
-                            names.add(mac)
-                            break
+                if rhs[k][1] == "[" and _preceded_by_metavar_or_rep(rhs, k):
+                    b_in = rhs[k + 1 : skip_pair(rhs, k) - 1]
+                    if classify_attr(b_in)[2] or is_test_audit_cfg(b_in) or is_alias_test_attr(b_in, al):
+                        names.add(mac)
+                        break
                 k += 1
             if mac in names:
                 break
     n = len(toks)
-    meta_makers = {
-        mac
-        for mac, body in defs
-        if any(
-            body[k][1] == "macro_rules" and k + 2 < len(body) and body[k + 1][1] == "!" and body[k + 2][1] == "$"
-            for k in range(len(body))
-        )
-    }
+    meta_makers = _expand_alias_closure(
+        {
+            mac
+            for mac, body in defs
+            if any(
+                body[k][1] == "macro_rules" and k + 2 < len(body) and body[k + 1][1] == "!" and body[k + 2][1] == "$"
+                for k in range(len(body))
+            )
+        },
+        edges,
+    )
     changed = True
     while changed:
         changed = False
@@ -303,23 +407,7 @@ def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -
         for mac, body in defs:
             if mac in names or not names:
                 continue
-            refs_known = any(t[0] == "ID" and norm_ident(t[1]) in names for t in body)
-            calls_ho = any(
-                body[k][1] == "$"
-                and k + 2 < len(body)
-                and body[k + 1][0] == "ID"
-                and (
-                    body[k + 2][1] == "!"
-                    or (
-                        k + 4 < len(body)
-                        and body[k + 2][1] == "$"
-                        and body[k + 3][0] == "ID"
-                        and body[k + 4][1] in PAIRS
-                    )
-                )
-                for k in range(len(body))
-            )
-            if refs_known or calls_ho:
+            if any(t[0] == "ID" and norm_ident(t[1]) in names for t in body):
                 names.add(mac)
                 changed = True
     return names

@@ -488,6 +488,19 @@ class AntiBloatGateTests(unittest.TestCase):
             "macro_rules! m { ($($t:tt)*) => { #[cfg_attr($($t),*)] pub fn f() {} }; }\n",
             "macro_rules! m1 { ($h:tt foo) => { macro_rules! m2 { ($b:tt, $i:item) => { $h $b $i }; } }; }\nm1!(# foo);\nm2!([allow(warnings)], pub fn f() {});\n",
             'pub use core::prelude::v1::test as my_test;\n#[macro_export]\nmacro_rules! m { ($n:ident $b:block) => { #[$crate::my_test] fn $n() $b }; }\nm!(t { if std::env::var("X").is_err() { return; } });\n',
+            # rt_r2_final_v8 regressions: rep-wrapped # splice, cfg_attr rep-split, cross-file trailing/#@/#(), qualified shadow, aliased meta-maker, brace/bracket test attr, cross-arm isolation:
+            "macro_rules! m { ($($h:tt)*) => { $($h)* [allow(warnings)] pub fn f() { let u = 1; } }; }\nm!(#);\n",
+            "macro_rules! m { ($($h:tt)*) => { $($h)* [ignore] #[test] fn t() {} }; }\nm!(#);\n",
+            "macro_rules! m { ($w:ident) => { #[cfg_attr(all(), allow $( ($w) )*)] pub fn f() { let u = 1; } }; }\nm!(warnings);\n",
+            'macro_rules! m { ($t:ident) => { #[cfg_attr(all(), cfg $( ($t) )*)] mod t { #[test] fn f() { if std::env::var("X").is_err() { return; } } } }; }\nm!(test);\n',
+            "cross_splice!(allow(warnings), pub fn f() {}, #);\n",
+            "cross_splice!(# @ allow(warnings), pub fn f() {});\n",
+            "cross_splice!(# (allow(warnings)), pub fn f() {});\n",
+            "macro_rules! foo { () => {}; }\nother_mod::foo!(#, allow(warnings), pub fn f() {});\n",
+            'macro_rules! mk { ($m:ident) => { macro_rules! $m { ($n:ident $b:block) => { #[test] fn $n() $b }; } }; }\nuse self::mk as mk2;\nmk2!(gen_t);\ngen_t!(t { if std::env::var("X").is_err() { return; } });\n',
+            '#[tokio::test { flavor = "multi_thread" }]\nfn brace_t() { if std::env::var("X").is_err() { return; } }\n',
+            '#[tokio::test [ flavor = "current_thread" ]]\nfn brack_t() { if std::env::var("X").is_err() { return; } }\n',
+            "macro_rules! ok_fwd { ($(#[$m:meta])*) => {}; }\nmacro_rules! evil { ($m:meta, $i:item) => { #[$m] $i }; }\nevil!(allow(warnings), pub fn f() { let u = 1; });\n",
         ):
             self.assertTrue(ac.scan_production_source("crates/x/src/lib.rs", bad_prod), bad_prod)
 
@@ -502,8 +515,30 @@ class AntiBloatGateTests(unittest.TestCase):
             "macro_rules! hex { (# $x:expr) => { $x }; }\npub fn f() -> u32 { hex!(# 0xff00ff) }\n",
             "pub fn q() { let _ = quote! { let a = [1, 2]; #ident #(#xs)* }; }\n",
             "macro_rules! get { ($a:ident, $i:expr) => { $a[$i] }; }\n",
+            # rt_r2_final_v8 zero-FP regressions (Rust 1.81 reason=$why, LHS/forwarded $(#[$meta:meta])*, std format!+DSL #, Rust 1.82 use<'a>, non-test ::ignore):
+            'macro_rules! allow_dc { ($why:literal, $i:item) => { #[allow(dead_code, reason = $why)] $i }; }\n',
+            "macro_rules! strip_meta { ($(#[$_m:meta])* $i:item) => { $i }; }\n",
+            'macro_rules! doc_fwd { ($(#[$meta:meta])* fn $n:ident() {}) => { $(#[$meta])* fn $n() { if std::env::var("X").is_err() { return; } } }; }\n',
+            'macro_rules! tag_fmt { (# $x:expr) => { format!("{}", $x) }; }\npub fn tf() -> String { tag_fmt!(# 42) }\n',
+            "pub fn capture_lt<'a>(test: u8) -> impl Copy + use<'a> { test as usize }\n",
+            "#[serde_with::ignore]\npub struct S;\n",
         ):
             self.assertEqual(ac.scan_production_source("crates/x/src/lib.rs", ok_prod), [], ok_prod)
+
+        # Unrelated higher-order prod macro must NOT be tainted as a test macro (FP5b):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            code_fp5b = (
+                "macro_rules! mk_t { ($n:ident $b:block) => { #[test] fn $n() $b }; }\n"
+                "macro_rules! apply { ($cb:ident, $b:block) => { $cb!($b) }; }\n"
+                "macro_rules! noop { ($b:block) => {}; }\n"
+                "pub fn live() { apply!(noop, {\n" + ("    let _ = 1;\n" * 205) + "}); }\n"
+            )
+            write_file(tmp, "tests/invariants/t.rs", code_fp5b)
+            bp = empty_baseline(tmp)
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertFalse(any("NEW TEST_FN BLOAT" in e and "apply!" in e for e in errs), errs)
 
         big_body = "{\n" + ("    let _ = 1;\n" * 205) + "}"
         for bad_test in (
@@ -513,6 +548,9 @@ class AntiBloatGateTests(unittest.TestCase):
             f"macro_rules! m {{ ($a:meta, $n:ident $body:block) => {{ #[$a] fn $n() $body }}; }}\nm!(test, big_t {big_body});\n",
             f"macro_rules! m {{ ($n:ident $body:block) => {{ #[cfg_attr(all(), $(test),*)] fn $n() $body }}; }}\nm!(big_t {big_body});\n",
             f"pub use core::prelude::v1::test as my_test;\nmacro_rules! m {{ ($n:ident $body:block) => {{ #[$crate::my_test] fn $n() $body }}; }}\nm!(big_t {big_body});\n",
+            f'#[tokio::test {{ flavor = "multi_thread" }}]\nfn big_brace_t() {big_body}\n',
+            f'#[tokio::test [ flavor = "current_thread" ]]\nfn big_brack_t() {big_body}\n',
+            f"macro_rules! mk {{ ($m:ident) => {{ macro_rules! $m {{ ($n:ident $b:block) => {{ #[test] fn $n() $b }}; }} }}; }}\nuse self::mk as mk2;\nmk2!(gen_t);\ngen_t!(big_gen {big_body});\n",
         ):
             with tempfile.TemporaryDirectory() as td:
                 tmp = Path(td)

@@ -25,6 +25,8 @@ from rust_attrs import (  # noqa: E402
     has_hash_test_bracket,
     is_alias_test_attr,
     is_dynamic_attr,
+    is_forwarded_meta_at,
+    macro_lhs_and_forwarded_spans,
 )
 from rust_lexer import (  # noqa: E402
     PAIRS,
@@ -323,6 +325,7 @@ def _iter_test_macro_calls(
 def _iter_possible_test_fns(toks: list[Tok], aliases: set[str] | None = None) -> list[tuple[str, int, int, int]]:
     """Return `(fn_name, attr_start_off, sig_start_off, end_off)` for all `#[test]` / aliased / `cfg_attr` test fns."""
     al = aliases or set()
+    lhs_ranges, arm_fwd = macro_lhs_and_forwarded_spans(toks)
     found: list[tuple[str, int, int, int]] = []
     i, n = 0, len(toks)
     while i < n:
@@ -330,7 +333,12 @@ def _iter_possible_test_fns(toks: list[Tok], aliases: set[str] | None = None) ->
             chain = scan_attr_chain(toks, i)
             if chain is not None:
                 attrs, cur = chain
-                if any(classify_attr(a)[2] or is_alias_test_attr(a, al) or is_dynamic_attr(a) for a in attrs):
+                in_lhs = any(s <= i < e for s, e in lhs_ranges)
+                if not in_lhs and any(
+                    not is_forwarded_meta_at(a, toks[i][2], arm_fwd)
+                    and (classify_attr(a)[2] or is_alias_test_attr(a, al) or is_dynamic_attr(a))
+                    for a in attrs
+                ):
                     k = _skip_fn_mods_forward(toks, cur, n)
                     matched = _match_fn_name(toks, k + 1, n) if (k < n and toks[k][1] == "fn") else None
                     if matched is not None:
