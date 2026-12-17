@@ -300,6 +300,7 @@ from rust_macro_audit import (  # noqa: E402, F401
     collect_test_macro_names,
     find_forbidden_attrs,
     has_hash_test_bracket,
+    has_test_attr_in_args,
     is_alias_test_attr,
     is_forwarded_meta_at,
     macro_lhs_and_forwarded_spans,

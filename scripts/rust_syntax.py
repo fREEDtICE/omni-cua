@@ -23,6 +23,7 @@ from rust_attrs import (  # noqa: E402
     collect_test_attr_aliases,
     collect_test_macro_names,
     has_hash_test_bracket,
+    has_test_attr_in_args,
     is_alias_test_attr,
     is_dynamic_attr,
     is_forwarded_meta_at,
@@ -314,6 +315,7 @@ def _iter_test_macro_calls(
                     mac in test_macros
                     or any(t[0] == "ID" and norm_ident(t[1]) in test_macros for t in args)
                     or has_hash_test_bracket(args, aliases)
+                    or has_test_attr_in_args(args, aliases)
                 ):
                     calls.append((mac, toks[i][2], toks[end - 1][3]))
                     i = end

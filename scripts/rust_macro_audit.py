@@ -78,12 +78,17 @@ def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool, al
     return []
 
 
-def _lhs_has_tt_param(toks: list[Tok], lhs_ranges: list[tuple[int, int]]) -> bool:
+def _lhs_tt_names(toks: list[Tok], lhs_ranges: list[tuple[int, int]]) -> set[str]:
+    out: set[str] = set()
     for s, e in lhs_ranges:
         for k in range(s, e - 3):
             if is_metavar(toks, k) and toks[k + 1][0] == "ID" and toks[k + 2][1] == ":" and toks[k + 3][1] == "tt":
-                return True
-    return False
+                out.add(toks[k + 1][1])
+    return out
+
+
+def _lhs_has_tt_param(toks: list[Tok], lhs_ranges: list[tuple[int, int]]) -> bool:
+    return bool(_lhs_tt_names(toks, lhs_ranges))
 
 
 def _lhs_forwarded_meta_names(toks: list[Tok], lhs_ranges: list[tuple[int, int]]) -> set[str]:
@@ -129,16 +134,21 @@ def is_forwarded_meta_at(inner: list[Tok], off: int, arm_fwd: list[tuple[int, in
     return any(s <= off < e and inner[1][1] in fwd for s, e, fwd in arm_fwd)
 
 
-def _preceded_by_metavar_or_rep(rhs: list[Tok], idx: int) -> bool:
+def _preceded_by_metavar_or_rep(rhs: list[Tok], idx: int, tt_names: set[str] | None = None) -> bool:
     p = idx - 2 if (idx >= 2 and rhs[idx - 1][1] == "!") else idx - 1
     if p < 1:
         return False
     if rhs[p][0] == "ID" and is_metavar(rhs, p - 1):
-        return True
-    if rhs[p][1] in ("*", "+", "?") and rhs[p - 1][1] == ")":
-        return True
-    if p >= 2 and rhs[p][1] in ("*", "+", "?") and rhs[p - 2][1] == ")":
-        return True
+        return tt_names is None or rhs[p][1] in tt_names
+    if rhs[p][1] in ("*", "+", "?") and (rhs[p - 1][1] == ")" or (p >= 2 and rhs[p - 2][1] == ")")):
+        if tt_names is None:
+            return True
+        close_p = p - 1 if rhs[p - 1][1] == ")" else p - 2
+        depth, q = 1, close_p - 1
+        while q >= 0 and depth > 0:
+            depth += (rhs[q][1] == ")") - (rhs[q][1] == "(")
+            q -= 1
+        return any(is_metavar(rhs, j) and j + 1 < close_p and rhs[j + 1][1] in tt_names for j in range(max(0, q + 1), close_p))
     return False
 
 
@@ -193,6 +203,57 @@ def _tok_has_standalone_hash(toks: list[Tok], start: int, end: int) -> bool:
     return False
 
 
+def _args_have_suspicious_attr_tokens(args: list[Tok], check_lint: bool, check_ignore: bool) -> list[str]:
+    hits: list[str] = []
+    n = len(args)
+    for k, tok in enumerate(args):
+        if tok[0] != "ID":
+            continue
+        nm = norm_ident(tok[1])
+        if check_ignore and nm == "ignore":
+            hits.append("ignore")
+        if check_lint and nm in ("allow", "expect") and k + 1 < n and args[k + 1][1] == "(":
+            if _args_have_forbidden_lint(args[k + 2 : skip_pair(args, k + 1) - 1]):
+                hits.append("lint")
+    return hits
+
+
+def _collect_use_imported_names(toks: list[Tok]) -> set[str]:
+    imported: set[str] = set()
+    i, n = 0, len(toks)
+    while i < n:
+        if toks[i][1] == "use":
+            if i + 1 < n and toks[i + 1][1] == "<":
+                i += 1
+                continue
+            end = i + 1
+            while end < n and toks[end][1] != ";":
+                end = skip_pair(toks, end) if toks[end][1] in PAIRS else end + 1
+            for k in range(i + 1, min(end, n)):
+                if toks[k][0] == "ID" and toks[k][1] not in RUST_STRICT_KWS:
+                    if k + 1 >= min(end, n) or toks[k + 1][1] in (",", "}", ";"):
+                        imported.add(norm_ident(toks[k][1]))
+            i = end + 1
+            continue
+        i += 1
+    return imported
+
+
+def has_test_attr_in_args(args: list[Tok], aliases: set[str] | None = None) -> bool:
+    """Return True iff macro call `args` directly passes a test/cfg(test)/alias attribute (e.g. `m!(#[test], ...)`)."""
+    al = aliases or set()
+    k, n = 0, len(args)
+    while k < n:
+        chain = scan_attr_chain(args, k) if args[k][1] == "#" else None
+        if chain is not None:
+            if any(classify_attr(a)[2] or is_test_audit_cfg(a) or is_alias_test_attr(a, al) or is_dynamic_attr(a) for a in chain[0]):
+                return True
+            k = chain[1]
+            continue
+        k += 1
+    return False
+
+
 def has_hash_test_bracket(args: list[Tok], aliases: set[str] | None = None) -> bool:
     """Return True iff macro call `args` has both a standalone `#` and a `[...]` matching a test/dynamic attr."""
     if not _tok_has_standalone_hash(args, 0, len(args)):
@@ -211,7 +272,8 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
     toks = tokenize_rust(masked)
     defs = iter_macro_rules_defs(toks)
     lhs_ranges, arm_fwd = macro_lhs_and_forwarded_spans(toks)
-    local_macros = {name for name, *_ in defs if name}
+    imported_names = _collect_use_imported_names(toks)
+    local_macros = {name for name, *_ in defs if name} - imported_names
     splice_macros = _expand_alias_closure(
         {
             name
@@ -234,11 +296,13 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
                 seen.add((line, kind))
                 hits.append((line, kind, snip))
 
-    for _, _, _, rhss in defs:
-        for rhs in rhss:
+    for _, _, lrs, rhss in defs:
+        for lr, rhs in zip(lrs, rhss):
+            tt_names = _lhs_tt_names(toks, [lr])
             for k, tok in enumerate(rhs):
                 if tok[1] == "[" and _preceded_by_metavar_or_rep(rhs, k):
-                    kinds = _audit_attr_inner(rhs[k + 1 : skip_pair(rhs, k) - 1], check_lint, check_ignore, allow_dyn=False)
+                    is_tt_splice = bool(tt_names) and _preceded_by_metavar_or_rep(rhs, k, tt_names)
+                    kinds = _audit_attr_inner(rhs[k + 1 : skip_pair(rhs, k) - 1], check_lint, check_ignore, allow_dyn=is_tt_splice)
                     if kinds:
                         add_hit(tok[2], kinds, "$var [...] (macro attr splice)")
 
@@ -270,9 +334,12 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
                         kinds = _audit_attr_inner(args[k + 1 : skip_pair(args, k) - 1], check_lint, check_ignore)
                         if kinds:
                             add_hit(toks[i][2], kinds, f"{mac}!(# [...] macro attr splice)")
-                if mac in splice_macros and not is_qualified:
+                if mac in splice_macros:
                     add_hit(toks[i][2], both_kinds, f"{mac}!(# macro attr splice)")
                 elif is_qualified or mac not in local_macros:
+                    susp = _args_have_suspicious_attr_tokens(args, check_lint, check_ignore)
+                    if susp:
+                        add_hit(toks[i][2], susp, f"{mac}!(# attr token splice)")
                     for k in range(len(args)):
                         if args[k][1] == "#" and not (k + 1 < len(args) and args[k + 1][1] == "[") and not (k + 2 < len(args) and args[k + 1][1] == "!" and args[k + 2][1] == "["):
                             if not _is_safe_ext_hash(args, k):
@@ -393,17 +460,19 @@ def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -
         for k in range(max(0, n - 2)):
             if (
                 toks[k][0] == "ID"
-                and norm_ident(toks[k][1]) in (names & meta_makers)
+                and norm_ident(toks[k][1]) in meta_makers
                 and toks[k + 1][1] == "!"
                 and toks[k + 2][1] in PAIRS
             ):
                 end = skip_pair(toks, k + 2)
-                for arg in toks[k + 3 : end - 1]:
-                    if arg[0] == "ID" and arg[1] not in RUST_STRICT_KWS:
-                        cand = norm_ident(arg[1])
-                        if cand not in names:
-                            names.add(cand)
-                            changed = True
+                arg_toks = toks[k + 3 : end - 1]
+                if norm_ident(toks[k][1]) in names or any(a[0] == "ID" and norm_ident(a[1]) in names for a in arg_toks):
+                    for arg in arg_toks:
+                        if arg[0] == "ID" and arg[1] not in RUST_STRICT_KWS:
+                            cand = norm_ident(arg[1])
+                            if cand not in names:
+                                names.add(cand)
+                                changed = True
         for mac, body in defs:
             if mac in names or not names:
                 continue

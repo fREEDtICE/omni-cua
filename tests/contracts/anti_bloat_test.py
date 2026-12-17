@@ -501,6 +501,14 @@ class AntiBloatGateTests(unittest.TestCase):
             '#[tokio::test { flavor = "multi_thread" }]\nfn brace_t() { if std::env::var("X").is_err() { return; } }\n',
             '#[tokio::test [ flavor = "current_thread" ]]\nfn brack_t() { if std::env::var("X").is_err() { return; } }\n',
             "macro_rules! ok_fwd { ($(#[$m:meta])*) => {}; }\nmacro_rules! evil { ($m:meta, $i:item) => { #[$m] $i }; }\nevil!(allow(warnings), pub fn f() { let u = 1; });\n",
+            # rt_r2_final_v8 Turn 3 regressions (N1a/N1b/N1c, N2, N4, N5):
+            "macro_rules! cross_id { ($h:tt tag $m:meta, $i:item) => { $h [$m] $i }; }\n",
+            "crate::cross_id!(# tag allow(warnings, clippy::all), pub fn f() { let u = 1; });\n",
+            "crate::cross_num!(# 0 allow(warnings), pub fn f() { let u = 1; });\n",
+            "mod m { macro_rules! spl { ($h:tt tag $m:meta, $i:item) => { $h [$m] $i }; } pub(crate) use spl; }\nm::spl!(# tag allow(warnings), pub fn f() { let u = 1; });\n",
+            "mod _d { macro_rules! cross_shad { () => {}; } pub fn _u() { cross_shad!(); } }\nuse crate::cross_shad;\ncross_shad!(#, allow(warnings), pub fn f() { let u = 1; });\n",
+            'macro_rules! def_fn_sep { ($(#[$m:meta])*, $n:ident, $b:block) => { $(#[$m])* fn $n() $b }; }\ndef_fn_sep!(#[test], sneaky, { if std::env::var("OMNI_NOPE").is_err() { return; } });\n',
+            'macro_rules! mk_t { ($n:ident $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! disp { ($m:ident, $n:ident $b:block) => { $m!($n $b); }; }\nmacro_rules! make_relay { ($r:ident, $m:ident) => { macro_rules! $r { ($n:ident $b:block) => { disp!($m, $n $b); }; } }; }\nmake_relay!(my_relay, mk_t);\nmy_relay!(sneaky { if std::env::var("OMNI_NOPE").is_err() { return; } });\n',
         ):
             self.assertTrue(ac.scan_production_source("crates/x/src/lib.rs", bad_prod), bad_prod)
 
@@ -551,6 +559,8 @@ class AntiBloatGateTests(unittest.TestCase):
             f'#[tokio::test {{ flavor = "multi_thread" }}]\nfn big_brace_t() {big_body}\n',
             f'#[tokio::test [ flavor = "current_thread" ]]\nfn big_brack_t() {big_body}\n',
             f"macro_rules! mk {{ ($m:ident) => {{ macro_rules! $m {{ ($n:ident $b:block) => {{ #[test] fn $n() $b }}; }} }}; }}\nuse self::mk as mk2;\nmk2!(gen_t);\ngen_t!(big_gen {big_body});\n",
+            f"macro_rules! def_fn_sep {{ ($(#[$m:meta])*, $n:ident, $b:block) => {{ $(#[$m])* fn $n() $b }}; }}\ndef_fn_sep!(#[test], big_sep, {big_body});\n",
+            f"macro_rules! mk_t {{ ($n:ident $b:block) => {{ #[test] fn $n() $b }}; }}\nmacro_rules! disp {{ ($m:ident, $n:ident $b:block) => {{ $m!($n $b); }}; }}\nmacro_rules! make_relay {{ ($r:ident, $m:ident) => {{ macro_rules! $r {{ ($n:ident $b:block) => {{ disp!($m, $n $b); }}; }} }}; }}\nmake_relay!(my_relay, mk_t);\nmy_relay!(big_rel {big_body});\n",
         ):
             with tempfile.TemporaryDirectory() as td:
                 tmp = Path(td)
