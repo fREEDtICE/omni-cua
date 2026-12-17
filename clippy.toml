@@ -1,0 +1,5 @@
+# Allow unwrap/expect/panic strictly inside unit/integration test code,
+# while keeping them denied across all production source files.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

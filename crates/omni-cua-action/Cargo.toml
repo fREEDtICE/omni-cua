@@ -1,0 +1,22 @@
+[package]
+name = "omni-cua-action"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+failpoints = ["omni-cua-failpoints/failpoints"]
+
+[dependencies]
+async-trait = { workspace = true }
+omni-cua-failpoints = { workspace = true }
+omni-cua-protocol = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,61 @@
+[package]
+name = "omni-cua-harness-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+live-device = []
+live-model = []
+failpoints = [
+    "omni-cua-failpoints/failpoints",
+    "omni-cua-action/failpoints",
+    "omni-cua-capture/failpoints",
+    "omni-cua-model/failpoints",
+    "omni-cua-runtime/failpoints",
+]
+
+[dev-dependencies]
+async-trait = { workspace = true }
+omni-cua-action = { workspace = true }
+omni-cua-capture = { workspace = true }
+omni-cua-failpoints = { workspace = true }
+omni-cua-model = { workspace = true }
+omni-cua-protocol = { workspace = true }
+omni-cua-runtime = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[[test]]
+name = "invariants"
+path = "../../tests/invariants/main.rs"
+
+[[test]]
+name = "contracts"
+path = "../../tests/contracts/main.rs"
+
+[[test]]
+name = "failpoints"
+path = "../../tests/failpoints/main.rs"
+
+[[test]]
+name = "acceptance_blackbox"
+path = "../../tests/acceptance/blackbox_smoke.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.cargo]
+unused_dependencies = "deny"
+
+[lints.clippy]
+# Protected test harness crate (`publish = false`); production crates enforce strict workspace deny rules.
+unwrap_used = "allow"
+expect_used = "allow"
+panic = "allow"
