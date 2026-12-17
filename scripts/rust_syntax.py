@@ -22,8 +22,9 @@ sys.dont_write_bytecode = True
 from rust_attrs import (  # noqa: E402
     collect_test_attr_aliases,
     collect_test_macro_names,
+    has_hash_test_bracket,
     is_alias_test_attr,
-    is_dynamic_cfg_attr,
+    is_dynamic_attr,
 )
 from rust_lexer import (  # noqa: E402
     PAIRS,
@@ -298,16 +299,20 @@ def _skip_fn_mods_forward(toks: list[Tok], k: int, limit: int) -> int:
     return k
 
 
-def _iter_test_macro_calls(toks: list[Tok], test_macros: set[str]) -> list[tuple[str, int, int]]:
-    if not test_macros:
-        return []
+def _iter_test_macro_calls(
+    toks: list[Tok], test_macros: set[str], aliases: set[str] | None = None
+) -> list[tuple[str, int, int]]:
     calls, i, n = [], 0, len(toks)
     while i + 2 < n:
         if toks[i][0] == "ID" and toks[i][1] != "macro_rules" and toks[i + 1][1] == "!" and toks[i + 2][1] in PAIRS:
             if not (i >= 2 and toks[i - 2][1] == "macro_rules" and toks[i - 1][1] == "!"):
                 end = skip_pair(toks, i + 2)
-                mac = norm_ident(toks[i][1])
-                if mac in test_macros or any(t[0] == "ID" and norm_ident(t[1]) in test_macros for t in toks[i + 3 : end - 1]):
+                mac, args = norm_ident(toks[i][1]), toks[i + 3 : end - 1]
+                if (
+                    mac in test_macros
+                    or any(t[0] == "ID" and norm_ident(t[1]) in test_macros for t in args)
+                    or has_hash_test_bracket(args, aliases)
+                ):
                     calls.append((mac, toks[i][2], toks[end - 1][3]))
                     i = end
                     continue
@@ -325,7 +330,7 @@ def _iter_possible_test_fns(toks: list[Tok], aliases: set[str] | None = None) ->
             chain = scan_attr_chain(toks, i)
             if chain is not None:
                 attrs, cur = chain
-                if any(classify_attr(a)[2] or is_alias_test_attr(a, al) or is_dynamic_cfg_attr(a) for a in attrs):
+                if any(classify_attr(a)[2] or is_alias_test_attr(a, al) or is_dynamic_attr(a) for a in attrs):
                     k = _skip_fn_mods_forward(toks, cur, n)
                     matched = _match_fn_name(toks, k + 1, n) if (k < n and toks[k][1] == "fn") else None
                     if matched is not None:
@@ -350,7 +355,7 @@ def _collect_test_spans(masked: str) -> tuple[list[tuple[int, int]], list[tuple[
     for _, attr_s, _, end_o in _iter_possible_test_fns(toks, aliases):
         if not any(es <= attr_s and end_o <= ee for es, ee in audit_spans):
             audit_spans.append((attr_s, end_o))
-    for _, cs, ce in _iter_test_macro_calls(toks, collect_test_macro_names(toks, aliases)):
+    for _, cs, ce in _iter_test_macro_calls(toks, collect_test_macro_names(toks, aliases), aliases):
         if not any(es <= cs and ce <= ee for es, ee in audit_spans):
             audit_spans.append((cs, ce))
     return strict_spans, audit_spans
@@ -400,7 +405,7 @@ def extract_oversized_tests(rel: str, clean_lines: list[str], line_cap: int) -> 
         span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
         if span > line_cap:
             results.append((f"{rel}::{name}", span))
-    for mac, s_off, e_off in _iter_test_macro_calls(toks, collect_test_macro_names(toks, aliases)):
+    for mac, s_off, e_off in _iter_test_macro_calls(toks, collect_test_macro_names(toks, aliases), aliases):
         span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
         if span > line_cap:
             line = masked.count("\n", 0, s_off) + 1

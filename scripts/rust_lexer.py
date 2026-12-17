@@ -223,6 +223,54 @@ def scan_attr_chain(toks: list[Tok], i: int) -> tuple[list[list[Tok]], int] | No
     return (attrs, cur) if attrs else None
 
 
+def parse_macro_rules_arms(body: list[Tok]) -> tuple[list[tuple[int, int]], list[list[Tok]]]:
+    """Return `(lhs_index_ranges, rhs_token_slices)` for each `(<pat>) => {<rhs>}` arm in a `macro_rules!` body."""
+    lhs_ranges: list[tuple[int, int]] = []
+    rhss: list[list[Tok]] = []
+    p, m = 0, len(body)
+    while p < m:
+        if body[p][1] in PAIRS:
+            pat_end = skip_pair(body, p)
+            if pat_end + 1 < m and body[pat_end][1] == "=>" and body[pat_end + 1][1] in PAIRS:
+                rhs_end = skip_pair(body, pat_end + 1)
+                lhs_ranges.append((p, pat_end))
+                rhss.append(body[pat_end + 2 : rhs_end - 1])
+                p = rhs_end + (1 if rhs_end < m and body[rhs_end][1] == ";" else 0)
+                continue
+        p += 1
+    return lhs_ranges, rhss
+
+
+def iter_macro_rules_defs(toks: list[Tok]) -> list[tuple[str, list[Tok], list[tuple[int, int]], list[list[Tok]]]]:
+    """Return `(norm_name, body_toks, global_lhs_ranges, rhs_slices)` for all `macro_rules!` defs (incl. nested)."""
+    defs: list[tuple[str, list[Tok], list[tuple[int, int]], list[list[Tok]]]] = []
+    i, n = 0, len(toks)
+    while i + 3 < n:
+        if toks[i][1] == "macro_rules" and toks[i + 1][1] == "!":
+            name_idx = i + 2
+            if toks[name_idx][0] == "ID" and toks[name_idx][1] not in RUST_STRICT_KWS and toks[i + 3][1] in PAIRS:
+                body_idx = i + 3
+                name = norm_ident(toks[name_idx][1])
+            elif (
+                i + 4 < n
+                and toks[name_idx][1] == "$"
+                and toks[i + 3][0] == "ID"
+                and toks[i + 4][1] in PAIRS
+            ):
+                body_idx = i + 4
+                name = ""
+            else:
+                i += 1
+                continue
+            end = skip_pair(toks, body_idx)
+            body = toks[body_idx + 1 : end - 1]
+            lhs_rel, rhss = parse_macro_rules_arms(body)
+            base = body_idx + 1
+            defs.append((name, body, [(base + s, base + e) for s, e in lhs_rel], rhss))
+        i += 1
+    return defs
+
+
 from rust_attrs import (  # noqa: E402, F401
     classify_attr,
     find_forbidden_attrs,

@@ -21,6 +21,11 @@ assert spec and spec.loader
 ab = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ab)
 
+ac_spec = importlib.util.spec_from_file_location("check_anti_cheat", REPO_ROOT / "scripts" / "check-anti-cheat.py")
+assert ac_spec and ac_spec.loader
+ac = importlib.util.module_from_spec(ac_spec)
+ac_spec.loader.exec_module(ac)
+
 
 def init_git_repo(tmp: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
@@ -470,6 +475,53 @@ class AntiBloatGateTests(unittest.TestCase):
             code, errs, summary = ab.evaluate(tmp, bp, base_ref=base_sha, deletion_wave=True)
             self.assertEqual(code, 0, errs)
             self.assertIn("deletion-wave", summary)
+
+    def test_macro_attr_splicing_dynamic_cfg_attr_and_zero_fp_regressions(self) -> None:
+        for bad_prod in (
+            "macro_rules! m { ($b:tt, $i:item) => { # $b $i }; }\nm!([allow(warnings)], pub fn f() { let u = 1; });\n",
+            "macro_rules! m { ($h:tt => $b:tt, $i:item) => { $h $b $i }; }\nm!(# => [allow(warnings)], pub fn f() { let u = 1; });\n",
+            "macro_rules! m { ($h:tt $i:item $b:tt) => { $h $b $i }; }\nm!(# pub fn f() { let u = 1; } [allow(warnings)]);\n",
+            'macro_rules! m { ($b:tt, $n:ident $body:block) => { # $b fn $n() $body }; }\nm!([test], t { if std::env::var("X").is_err() { return; } });\n',
+            'macro_rules! m { ($t:ident, $n:ident $b:block) => { #[cfg_attr(all(), ::core::prelude::v1::$t)] fn $n() $b }; }\nm!(test, t { if std::env::var("X").is_err() { return; } });\n',
+            "macro_rules! m { ($($l:ident),*) => { #[cfg_attr(all(), $(allow($l)),*)] pub fn f() {} }; }\n",
+            "macro_rules! m { ($($t:tt)*) => { #[cfg_attr(all(), $($t)*)] pub fn f() {} }; }\n",
+            "macro_rules! m { ($($t:tt)*) => { #[cfg_attr($($t),*)] pub fn f() {} }; }\n",
+            "macro_rules! m1 { ($h:tt foo) => { macro_rules! m2 { ($b:tt, $i:item) => { $h $b $i }; } }; }\nm1!(# foo);\nm2!([allow(warnings)], pub fn f() {});\n",
+            'pub use core::prelude::v1::test as my_test;\n#[macro_export]\nmacro_rules! m { ($n:ident $b:block) => { #[$crate::my_test] fn $n() $b }; }\nm!(t { if std::env::var("X").is_err() { return; } });\n',
+        ):
+            self.assertTrue(ac.scan_production_source("crates/x/src/lib.rs", bad_prod), bad_prod)
+
+        for ok_prod in (
+            '#[macro_export]\nmacro_rules! m { ($i:item) => { #[cfg_attr(feature = "x", $crate::my_attr)] $i }; }\n',
+            "#[macro_export]\nmacro_rules! m { ($i:item) => { #[$crate::my_attr] $i }; }\n",
+            "macro_rules! m { ($($d:ident),*) => { #[cfg_attr(all(), $(derive($d)),*)] pub struct S; }; }\n",
+            "macro_rules! m { ($($x:tt)*) => { #[cfg_attr(all(), $(inline),*)] pub fn f() {} }; }\n",
+            "macro_rules! m { ($($p:meta),*) => { #[cfg_attr(all($($p),*), inline)] pub fn f() {} }; }\n",
+            "macro_rules! tag { (#) => { 1 }; (#, $x:expr) => { $x }; }\npub fn f() -> i32 { tag!(#) + tag!(#, 2) }\n",
+            "macro_rules! dsl { (# test) => { 1 }; (# cfg) => { 2 }; }\npub fn f() -> i32 { dsl!(# test) + dsl!(# cfg) }\n",
+            "macro_rules! hex { (# $x:expr) => { $x }; }\npub fn f() -> u32 { hex!(# 0xff00ff) }\n",
+            "pub fn q() { let _ = quote! { let a = [1, 2]; #ident #(#xs)* }; }\n",
+            "macro_rules! get { ($a:ident, $i:expr) => { $a[$i] }; }\n",
+        ):
+            self.assertEqual(ac.scan_production_source("crates/x/src/lib.rs", ok_prod), [], ok_prod)
+
+        big_body = "{\n" + ("    let _ = 1;\n" * 205) + "}"
+        for bad_test in (
+            f"macro_rules! m {{ ($b:tt, $n:ident $body:block) => {{ # $b fn $n() $body }}; }}\nm!([test], big_t {big_body});\n",
+            f"macro_rules! m {{ ($h:tt => $b:tt, $n:ident $body:block) => {{ $h $b fn $n() $body }}; }}\nm!(# => [test], big_t {big_body});\n",
+            f"macro_rules! m {{ ($t:ident, $n:ident $body:block) => {{ #[cfg_attr(all(), ::core::prelude::v1::$t)] fn $n() $body }}; }}\nm!(test, big_t {big_body});\n",
+            f"macro_rules! m {{ ($a:meta, $n:ident $body:block) => {{ #[$a] fn $n() $body }}; }}\nm!(test, big_t {big_body});\n",
+            f"macro_rules! m {{ ($n:ident $body:block) => {{ #[cfg_attr(all(), $(test),*)] fn $n() $body }}; }}\nm!(big_t {big_body});\n",
+            f"pub use core::prelude::v1::test as my_test;\nmacro_rules! m {{ ($n:ident $body:block) => {{ #[$crate::my_test] fn $n() $body }}; }}\nm!(big_t {big_body});\n",
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                init_git_repo(tmp)
+                write_file(tmp, "tests/invariants/t.rs", bad_test)
+                bp = empty_baseline(tmp)
+                code, errs, _ = ab.evaluate(tmp, bp)
+                self.assertEqual(code, 1, bad_test)
+                self.assertTrue(any("NEW TEST_FN BLOAT" in e for e in errs), (bad_test, errs))
 
     def test_verify_scripts_and_ci_actively_wire_anti_bloat_gate(self) -> None:
         verify_all = (REPO_ROOT / "scripts" / "verify-all.sh").read_text(encoding="utf-8")

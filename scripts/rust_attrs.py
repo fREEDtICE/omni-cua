@@ -9,7 +9,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
-from rust_lexer import PAIRS, RUST_STRICT_KWS, Tok, norm_ident, scan_attr_chain, skip_pair, tokenize_rust  # noqa: E402
+from rust_lexer import PAIRS, Tok, norm_ident, skip_pair, tokenize_rust  # noqa: E402
 
 _CFG_F, _CFG_U, _CFG_T = 0, 1, 2
 _STRICT_TEST_PATHS = frozenset(
@@ -97,7 +97,12 @@ def _eval_cfg_toks(toks: list[Tok], test_val: int) -> int | None:
 
 
 def parse_attr_path(inner: list[Tok]) -> tuple[list[str], int]:
-    j, n, segs = (1 if inner and inner[0][1] == "::" else 0), len(inner), []
+    n, segs = len(inner), []
+    if n >= 2 and inner[0][1] == "$" and inner[1][1] == "crate":
+        segs.append("$crate")
+        j = 3 if (n >= 3 and inner[2][1] == "::") else 2
+    else:
+        j = 1 if (inner and inner[0][1] == "::") else 0
     while j < n and inner[j][0] == "ID":
         segs.append(norm_ident(inner[j][1]))
         j += 1
@@ -210,9 +215,8 @@ def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
         pv, tv = _eval_cfg_toks(segs[0], _CFG_F), _eval_cfg_toks(segs[0], _CFG_T)
         if pv is None or tv is None:
             return False, False, False
-        subs = [classify_attr(s) for s in segs[1:] if s]
-        uncond_tst = pv == _CFG_T and tv != _CFG_F and any(u for _, u, _ in subs)
-        poss_tst = tv != _CFG_F and any(p for _, _, p in subs)
+        uncond_tst = pv == _CFG_T and tv != _CFG_F and any(classify_attr(s)[1] for s in segs[1:] if s)
+        poss_tst = tv != _CFG_F and any(classify_attr(x)[2] for s in segs[1:] if s for x in expand_rep_subs(s))
         return strict_cfg, uncond_tst, poss_tst
     if segs_id[-1] == "test" and (j == n or (inner[j][1] == "(" and skip_pair(inner, j) == n)):
         is_anchored = bool(inner) and inner[0][1] == "::"
@@ -220,101 +224,66 @@ def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
     return False, False, False
 
 
-def _args_have_forbidden_lint(args: list[Tok]) -> bool:
-    for k, tok in enumerate(args):
-        if tok[1] == "$" and k + 1 < len(args) and args[k + 1][0] == "ID":
-            return True
-        if tok[0] != "ID":
-            continue
-        name = norm_ident(tok[1])
-        if name == "warnings" or (name == "clippy" and k + 1 < len(args) and args[k + 1][1] == "::"):
-            return True
-    return False
+def is_metavar(toks: list[Tok], idx: int) -> bool:
+    return toks[idx][1] == "$" and not (idx + 1 < len(toks) and toks[idx + 1][1] == "crate")
 
 
-def is_dynamic_cfg_attr(inner: list[Tok]) -> bool:
-    segs_id, j = parse_attr_path(inner)
-    if not segs_id or "::".join(segs_id) not in _CFG_ATTR_PATHS or j + 2 > len(inner) or inner[j][1] != "(" or skip_pair(inner, j) != len(inner):
-        return False
-    arg_toks = inner[j + 1 : len(inner) - 1]
-    segs = _split_top_commas(arg_toks)
-    depth, has_top_rep = 0, False
-    for k, tok in enumerate(arg_toks):
-        if depth == 0 and tok[1] == "$" and k + 1 < len(arg_toks) and arg_toks[k + 1][1] == "(":
-            has_top_rep = True
-            break
+def _has_top_rep(toks: list[Tok]) -> bool:
+    depth = 0
+    for k, tok in enumerate(toks):
+        if depth == 0 and tok[1] == "$" and k + 1 < len(toks) and toks[k + 1][1] == "(":
+            return True
         if tok[1] in PAIRS:
             depth += 1
         elif tok[1] in (")", "]", "}"):
             depth = max(0, depth - 1)
-    return (
-        (len(segs) < 2 and any(t[1] == "$" for t in arg_toks))
-        or has_top_rep
-        or any(sub and (sub[0][1] == "$" or is_dynamic_cfg_attr(sub)) for sub in segs[1:])
-    )
+    return False
 
 
-def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) -> list[str]:
-    for tok in inner:
+def expand_rep_subs(sub: list[Tok]) -> list[list[Tok]]:
+    out, cur, i, n = [], [], 0, len(sub)
+    while i < n:
+        if sub[i][1] == "$" and i + 1 < n and sub[i + 1][1] == "(":
+            if cur:
+                out.append(cur)
+                cur = []
+            end = skip_pair(sub, i + 1)
+            for inner_seg in _split_top_commas(sub[i + 2 : end - 1]):
+                if inner_seg:
+                    out.extend(expand_rep_subs(inner_seg))
+            i = end + (1 if end < n and sub[end][1] in ("*", "+", "?") else 0)
+            continue
+        if sub[i][1] in PAIRS:
+            end = skip_pair(sub, i)
+            cur.extend(sub[i:end])
+            i = end
+            continue
+        cur.append(sub[i])
+        i += 1
+    if cur:
+        out.append(cur)
+    return out
+
+
+def cfg_attr_args(inner: list[Tok]) -> tuple[bool, list[list[Tok]]] | None:
+    segs_id, j = parse_attr_path(inner)
+    if not segs_id or "::".join(segs_id) not in _CFG_ATTR_PATHS or j + 2 > len(inner) or inner[j][1] != "(" or skip_pair(inner, j) != len(inner):
+        return None
+    arg_toks = inner[j + 1 : len(inner) - 1]
+    segs = _split_top_commas(arg_toks)
+    is_unsplit = (len(segs) < 2 and any(is_metavar(arg_toks, k) for k in range(len(arg_toks)))) or (bool(segs) and _has_top_rep(segs[0]))
+    subs = [x for seg in segs[1:] if seg for x in expand_rep_subs(seg)]
+    return is_unsplit, subs
+
+
+def is_dynamic_attr(inner: list[Tok]) -> bool:
+    for k, tok in enumerate(inner):
         if tok[1] in ("(", "="):
             break
-        if tok[1] == "$":
-            return (["lint"] if check_lint else []) + (["ignore"] if check_ignore else [])
-    if is_dynamic_cfg_attr(inner):
-        return (["lint"] if check_lint else []) + (["ignore"] if check_ignore else [])
-    segs_id, j = parse_attr_path(inner)
-    if not segs_id:
-        return []
-    n, path_str = len(inner), "::".join(segs_id)
-    if path_str in _CFG_ATTR_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
-        hits: list[str] = []
-        for sub in _split_top_commas(inner[j + 1 : n - 1])[1:]:
-            if sub:
-                hits.extend(_audit_attr_inner(sub, check_lint, check_ignore))
-        return hits
-    if check_ignore and segs_id[-1] == "ignore":
-        return ["ignore"]
-    if check_lint and segs_id[-1] in ("allow", "expect") and j < n and inner[j][1] == "(":
-        if _args_have_forbidden_lint(inner[j + 1 : skip_pair(inner, j) - 1]):
-            return ["lint"]
-    return []
-
-
-def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: bool = True) -> list[tuple[int, str, str]]:
-    """Return `(1-based line, kind: 'lint'|'ignore', snippet)` for forbidden outer `#[]` / inner `#![]` attrs."""
-    toks = tokenize_rust(masked)
-    hits: list[tuple[int, str, str]] = []
-    i, n = 0, len(toks)
-    while i < n:
-        if toks[i][1] == "#":
-            b_idx = i + 2 if (i + 2 < n and toks[i + 1][1] == "!" and toks[i + 2][1] == "[") else (
-                i + 1 if (i + 1 < n and toks[i + 1][1] == "[") else -1
-            )
-            if b_idx != -1:
-                end = skip_pair(toks, b_idx)
-                kinds = _audit_attr_inner(toks[b_idx + 1 : end - 1], check_lint, check_ignore)
-                if kinds:
-                    line = masked.count("\n", 0, toks[i][2]) + 1
-                    snip = " ".join(masked[toks[i][2] : toks[end - 1][3]].split())
-                    for kind in dict.fromkeys(kinds):
-                        hits.append((line, kind, snip))
-                i = end
-                continue
-            is_bare_hash_arg = (
-                (i + 1 < n and toks[i + 1][1] in (",", ")", "]", "}", ";"))
-                or (i + 2 < n and toks[i + 1][1] == "!" and toks[i + 2][1] in (",", ")", "]", "}", ";"))
-            )
-            is_hash_attr_head = (
-                i + 1 < n
-                and toks[i + 1][0] == "ID"
-                and norm_ident(toks[i + 1][1]) in ("allow", "expect", "ignore", "cfg_attr", "cfg", "test")
-            )
-            if is_bare_hash_arg or is_hash_attr_head:
-                line = masked.count("\n", 0, toks[i][2]) + 1
-                for kind in (["lint"] if check_lint else []) + (["ignore"] if check_ignore else []):
-                    hits.append((line, kind, "# (standalone macro attr token)"))
-        i += 1
-    return hits
+        if is_metavar(inner, k):
+            return True
+    ca = cfg_attr_args(inner)
+    return ca is not None and (ca[0] or any(is_dynamic_attr(sub) for sub in ca[1]))
 
 
 def is_cfg_test_attr(attr_text: str) -> bool:
@@ -322,141 +291,10 @@ def is_cfg_test_attr(attr_text: str) -> bool:
     return classify_attr(tokenize_rust(attr_text))[0]
 
 
-def _collect_use_alias_edges(toks: list[Tok]) -> list[tuple[str, str]]:
-    edges: list[tuple[str, str]] = []
-    i, n = 0, len(toks)
-    while i < n:
-        if toks[i][1] == "use":
-            end = i + 1
-            while end < n and toks[end][1] != ";":
-                end = skip_pair(toks, end) if toks[end][1] in PAIRS else end + 1
-            for k in range(i + 1, min(end, n) - 2):
-                if (
-                    toks[k][0] == "ID"
-                    and toks[k + 1][1] == "as"
-                    and toks[k + 2][0] == "ID"
-                    and toks[k + 2][1] not in RUST_STRICT_KWS
-                ):
-                    edges.append((norm_ident(toks[k][1]), norm_ident(toks[k + 2][1])))
-            i = end + 1
-            continue
-        i += 1
-    return edges
-
-
-def _expand_alias_closure(seed: set[str], edges: list[tuple[str, str]]) -> set[str]:
-    known, changed = set(seed), True
-    while changed:
-        changed = False
-        for src, dst in edges:
-            if src in known and dst not in known:
-                known.add(dst)
-                changed = True
-    return known
-
-
-def collect_test_attr_aliases(toks: list[Tok]) -> set[str]:
-    """Collect transitive local aliases created by `use ...::<test|alias> as <alias>;` for audit-only test detection."""
-    return _expand_alias_closure({"test"}, _collect_use_alias_edges(toks)) - {"test"}
-
-
-def is_alias_test_attr(attr_toks: list[Tok], aliases: set[str]) -> bool:
-    if not aliases or not attr_toks:
-        return False
-    segs, j = parse_attr_path(attr_toks)
-    if not segs:
-        return False
-    n, path_str = len(attr_toks), "::".join(segs)
-    if path_str in _CFG_ATTR_PATHS and j + 2 <= n and attr_toks[j][1] == "(" and skip_pair(attr_toks, j) == n:
-        parts = _split_top_commas(attr_toks[j + 1 : n - 1])
-        if len(parts) < 2 or not parts[0] or _eval_cfg_toks(parts[0], _CFG_T) == _CFG_F:
-            return False
-        return any(is_alias_test_attr(sub, aliases) for sub in parts[1:] if sub)
-    return segs[-1] in aliases and (j == n or (attr_toks[j][1] == "(" and skip_pair(attr_toks, j) == n))
-
-
-def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -> set[str]:
-    """Collect transitive local `macro_rules!` names (incl. `use as` & `$m!` dispatchers) emitting tests."""
-    al = aliases or set()
-    edges = _collect_use_alias_edges(toks)
-    defs: list[tuple[str, list[Tok]]] = []
-    i, n = 0, len(toks)
-    while i + 3 < n:
-        if (
-            toks[i][1] == "macro_rules"
-            and toks[i + 1][1] == "!"
-            and toks[i + 2][0] == "ID"
-            and toks[i + 2][1] not in RUST_STRICT_KWS
-            and toks[i + 3][1] in PAIRS
-        ):
-            end = skip_pair(toks, i + 3)
-            defs.append((norm_ident(toks[i + 2][1]), toks[i + 4 : end - 1]))
-            i = end
-            continue
-        i += 1
-    names: set[str] = set()
-    for mac, body in defs:
-        k = 0
-        while k < len(body):
-            chain = scan_attr_chain(body, k) if body[k][1] == "#" else None
-            if chain is not None:
-                if any(
-                    classify_attr(a)[2] or is_test_audit_cfg(a) or is_alias_test_attr(a, al) or is_dynamic_cfg_attr(a)
-                    for a in chain[0]
-                ):
-                    names.add(mac)
-                    break
-                k = chain[1]
-                continue
-            k += 1
-    meta_makers = {
-        mac
-        for mac, body in defs
-        if any(
-            body[k][1] == "macro_rules" and k + 2 < len(body) and body[k + 1][1] == "!" and body[k + 2][1] == "$"
-            for k in range(len(body))
-        )
-    }
-    changed = True
-    while changed:
-        changed = False
-        expanded = _expand_alias_closure(names, edges)
-        if len(expanded) > len(names):
-            names, changed = expanded, True
-        for k in range(max(0, n - 2)):
-            if (
-                toks[k][0] == "ID"
-                and norm_ident(toks[k][1]) in (names & meta_makers)
-                and toks[k + 1][1] == "!"
-                and toks[k + 2][1] in PAIRS
-            ):
-                end = skip_pair(toks, k + 2)
-                for arg in toks[k + 3 : end - 1]:
-                    if arg[0] == "ID" and arg[1] not in RUST_STRICT_KWS:
-                        cand = norm_ident(arg[1])
-                        if cand not in names:
-                            names.add(cand)
-                            changed = True
-        for mac, body in defs:
-            if mac in names or not names:
-                continue
-            refs_known = any(t[0] == "ID" and norm_ident(t[1]) in names for t in body)
-            calls_ho = any(
-                body[k][1] == "$"
-                and k + 2 < len(body)
-                and body[k + 1][0] == "ID"
-                and (
-                    body[k + 2][1] == "!"
-                    or (
-                        k + 4 < len(body)
-                        and body[k + 2][1] == "$"
-                        and body[k + 3][0] == "ID"
-                        and body[k + 4][1] in PAIRS
-                    )
-                )
-                for k in range(len(body))
-            )
-            if refs_known or calls_ho:
-                names.add(mac)
-                changed = True
-    return names
+from rust_macro_audit import (  # noqa: E402, F401
+    collect_test_attr_aliases,
+    collect_test_macro_names,
+    find_forbidden_attrs,
+    has_hash_test_bracket,
+    is_alias_test_attr,
+)
