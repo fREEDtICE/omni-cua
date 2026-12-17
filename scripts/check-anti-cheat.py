@@ -245,6 +245,7 @@ def run_self_test() -> int:
         "pub fn evil_const_pat(x: i32) -> i32 { match x { #[cfg(test)] const { 1 } => 0, _ => Some(2).unwrap(), } }\n",
         "pub fn evil_union_var(union: i32) -> i32 { match union { #[cfg(test)] union if union < 10 => 1, _ => Some(2).unwrap(), } }\n",
         "pub fn evil_union_ufcs(x: Option<i32>) -> i32 { match x { #[cfg(test)] union if <Option<i32> as PartialEq>::eq(&union, &None) => 0, _ => { #[allow(clippy::unwrap_used)] x.unwrap() } } }\n",
+        "#[cfg(test)]\nmacro_rules! macro_rules { () => { 0 }; }\npub fn evil_macro_rules_pat(x: i32) -> i32 { match x { #[cfg(test)] macro_rules!() => 1, _ => { #[allow(clippy::unwrap_used)] Some(2).unwrap() } } }\n",
         "pub const X: i32 = { #[cfg(test)] if 1 < 2 { 0 } else { 1 } #[cfg(not(test))] { Some(1).unwrap() } };\n",
         "#[cfg_attr(unix, cfg(test))]\npub fn win_prod() { let _ = Some(1).unwrap(); }\n",
         "#[cfg_attr(test, cfg(test))]\npub fn prod_noop_cfg_attr() { let _ = Some(1).unwrap(); }\n",

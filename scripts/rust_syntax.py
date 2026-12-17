@@ -213,7 +213,13 @@ def _scan_item_end(toks: list[Tok], start: int) -> int:
     if kw == "fn" and k + 1 < n and _is_ident_name(toks[k + 1]):
         return _scan_fn_end(toks, k)
     is_union_item = kw == "union" and k + 2 < n and _is_ident_name(toks[k + 1]) and toks[k + 2][1] in ("<", "{", "where")
-    is_macro_item = kw == "macro_rules" and k + 1 < n and toks[k + 1][1] == "!"
+    is_macro_item = (
+        kw == "macro_rules"
+        and k + 3 < n
+        and toks[k + 1][1] == "!"
+        and _is_ident_name(toks[k + 2])
+        and toks[k + 3][1] in PAIRS
+    )
     if kw in _STRICT_BLOCK_ITEMS or is_union_item or is_macro_item or (kw == "extern" and k + 1 < n and toks[k + 1][1] == "{"):
         while k < n:
             t = toks[k][1]
