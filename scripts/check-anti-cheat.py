@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Upgraded mechanical anti-cheat & static guardrail scanner for omni-cua.
 
-Key capabilities:
-  1. Single-pass Rust lexer awareness: handles line comments (`//`), nested block comments
-     (`/* ... */`), normal strings (`"..."`), raw strings (`r#*"..."#*`, `br#*"..."#*`,
-     `cr#*"..."#*`), and char/byte-char literals (`'"'`, `'}'`, `'\''`, `b'"'`) without
-     confusing Rust lifetimes (`'a`, `'static`).
-  2. Multi-line matching across full source (not line-by-line) for lint bypasses
-     (`#![allow(clippy::...)]`, `#[expect(...)]`, `cfg_attr`), `.unwrap()`/`.expect()`,
-     `#[ignore]`, and Android `adb shell input` / `"shell", "input"` fallbacks.
-  3. Separates production code from inline `#[cfg(test)]` blocks inside `crates/*/src/`:
-     production blocks ban `.unwrap()`/`.expect()`/lint-bypasses; inline `#[cfg(test)]`
-     blocks are still audited for `#[ignore]` and silent soft-skips.
-  4. Scans tracked, staged, AND untracked non-ignored files for secret markers and `.env`/key
-     artifacts so pre-commit and post-commit checks are 100% consistent.
-  5. Includes `--self-test` verifying all positive & negative rules and Red-Team bypass repros.
+Reuses `scripts/rust_lexer.py` + `scripts/rust_syntax.py` (single source of truth for Rust lexing & cfg/test syntax) to enforce:
+  1. Zero production lint bypasses (`#![allow]`, `#[expect]`, `cfg_attr`), `.unwrap()`/`.expect()`,
+     or Android `adb shell input` / chained `.arg("shell").arg("input")` fallbacks.
+  2. Zero `#[ignore]` / `#[cfg_attr(..., ignore)]` or env/path soft-skips across `tests/`,
+     `crates/*/tests/`, AND inline `#[cfg(test)]` blocks inside `crates/*/src/`.
+  3. True black-box isolation in `tests/acceptance/` (zero internal crate imports / `#[path]` / `include!`).
+  4. Fail-closed protected assertion deletion guard (overridable only via `allow-protected-test-edit`
+     or `deletion-wave` maintainer labels with Red-Team Coverage Equivalence Proof Card).
+  5. Tracked, staged, AND untracked non-ignored secret/key scanning + CI workflow hygiene.
 """
 
 from __future__ import annotations
@@ -25,23 +20,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from rust_lexer import find_forbidden_attrs, strip_rust_comments  # noqa: E402
+from rust_syntax import split_prod_and_cfg_test  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 
 FORBIDDEN_ACCEPTANCE_RE = re.compile(
     r"(\b(?:omni_cua_capture|omni_cua_action|omni_cua_model|omni_cua_runtime|omni_cua_node_server)\b"
-    r"|#\[\s*path\s*=|\binclude!\s*\()",
+    r"|#\s*\[\s*(?:r#)?path\s*=|\b(?:r#)?include!\s*\()",
     re.DOTALL,
 )
-LINT_BYPASS_RE = re.compile(
-    r"#!?\s*\[\s*(?:(?:allow|expect)\s*\([^)]*(?:clippy\s*::|\bwarnings\b)"
-    r"|cfg_attr\s*\([^]]*(?:allow|expect)\s*\([^)]*(?:clippy\s*::|\bwarnings\b))",
-    re.DOTALL,
-)
-PROD_UNWRAP_RE = re.compile(r"\.\s*(?:unwrap|expect)\s*\(", re.DOTALL)
-IGNORE_ATTR_RE = re.compile(
-    r"#\s*\[\s*(?:ignore\b|cfg_attr\s*\([^]]*\bignore\b)",
-    re.DOTALL,
-)
+PROD_UNWRAP_RE = re.compile(r"(?:\.|::)\s*(?:r#)?(?:unwrap|expect)\s*\(", re.DOTALL)
 SOFT_SKIP_MSG_RE = re.compile(
     r"skipping[^\n]*(?:test|e2e|device|model|live|infra)", re.IGNORECASE
 )
@@ -51,242 +45,31 @@ SOFT_SKIP_RETURN_RE = re.compile(
     re.DOTALL,
 )
 ADB_SHELL_INPUT_RE = re.compile(
-    r"""adb\s+shell\s+input|["']shell["']\s*,\s*["']input["']|["']shell["']\s*\)\s*\.\s*arg\s*\(\s*["']input["']""",
+    r"""adb\s+shell\s+input|["']shell["']\s*,\s*["']input["']|["']shell["']\s*\)\s*\.\s*(?:r#)?arg\s*\(\s*["']input["']""",
     re.IGNORECASE | re.DOTALL,
 )
 SECRET_MARKER_RE = re.compile(
     r"(?:ghp_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-proj-[A-Za-z0-9_-]{12,}"
     r"|sk-ant-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"
 )
-FORBIDDEN_FILE_RE = re.compile(
-    r"(?:^|/)\.env(?:\..+)?$|\.(?:pem|key|tok)$", re.IGNORECASE
-)
-CFG_TEST_RE = re.compile(
-    r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b[^)]*\))\s*\)\s*\]", re.DOTALL
-)
-
-
-def _is_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch == "_"
-
-
-def _try_scan_raw_string(code: str, i: int) -> int | None:
-    """Return end index if a Rust raw string (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) starts at `i`."""
-    n = len(code)
-    if i > 0 and _is_ident_char(code[i - 1]):
-        return None
-    j = i
-    if code[j] in ("b", "c") and j + 1 < n and code[j + 1] == "r":
-        j += 2
-    elif code[j] == "r":
-        j += 1
-    else:
-        return None
-    hash_start = j
-    while j < n and code[j] == "#":
-        j += 1
-    if j < n and code[j] == '"':
-        hashes = "#" * (j - hash_start)
-        closing = '"' + hashes
-        end = code.find(closing, j + 1)
-        return n if end == -1 else end + len(closing)
-    return None
-
-
-def _try_scan_string(code: str, i: int) -> int | None:
-    """Return end index if a Rust quoted string (`"..."`, `b"..."`, `c"..."`) starts at `i`."""
-    n = len(code)
-    j = i
-    if code[j] in ("b", "c"):
-        if i > 0 and _is_ident_char(code[i - 1]):
-            return None
-        if j + 1 >= n or code[j + 1] != '"':
-            return None
-        j += 1
-    elif code[j] != '"':
-        return None
-    j += 1
-    while j < n:
-        if code[j] == "\\":
-            j += 2
-            continue
-        if code[j] == '"':
-            return j + 1
-        j += 1
-    return n
-
-
-def _try_scan_char_literal(code: str, i: int) -> int | None:
-    """Return end index if a Rust char or byte-char literal starts at `i` (never matches lifetimes `'a`)."""
-    n = len(code)
-    j = i
-    if code[j] == "b":
-        if i > 0 and _is_ident_char(code[i - 1]):
-            return None
-        if j + 1 >= n or code[j + 1] != "'":
-            return None
-        j += 1
-    elif code[j] != "'":
-        return None
-    if j + 1 >= n:
-        return None
-    # Escaped char literal: '\'', '\"', '\n', '\x7f', '\u{1F600}'
-    if code[j + 1] == "\\":
-        k = j + 2
-        if k < n:
-            k += 1
-        while k < n and code[k] not in ("\n", "\r"):
-            if code[k] == "'":
-                return k + 1
-            k += 1
-        return None
-    # Single-character literal: '"', '}', 'a' (lifetimes never close immediately with `'`)
-    if j + 2 < n and code[j + 1] not in ("'", "\n", "\r") and code[j + 2] == "'":
-        return j + 3
-    return None
-
-
-def _try_scan_literal(code: str, i: int) -> int | None:
-    end = _try_scan_raw_string(code, i)
-    if end is not None:
-        return end
-    end = _try_scan_string(code, i)
-    if end is not None:
-        return end
-    return _try_scan_char_literal(code, i)
-
-
-def strip_rust_comments(code: str, mask_literals: bool = False) -> str:
-    """Strip Rust `//` and nested `/* */` comments while preserving exact line numbers.
-
-    When `mask_literals=True`, string and char literal contents are also replaced with spaces
-    (preserving newlines) so syntax-level regexes cannot false-positive on string contents.
-    """
-    out: list[str] = []
-    i = 0
-    n = len(code)
-    while i < n:
-        lit_end = _try_scan_literal(code, i)
-        if lit_end is not None:
-            segment = code[i:lit_end]
-            if mask_literals:
-                out.append("".join("\n" if c == "\n" else " " for c in segment))
-            else:
-                out.append(segment)
-            i = lit_end
-            continue
-        ch = code[i]
-        # Line comment
-        if ch == "/" and i + 1 < n and code[i + 1] == "/":
-            j = code.find("\n", i)
-            if j == -1:
-                break
-            out.append("\n")
-            i = j + 1
-            continue
-        # Nested block comment (emit space so `match/*c*/r#"..."#` never glues tokens!)
-        if ch == "/" and i + 1 < n and code[i + 1] == "*":
-            depth = 1
-            j = i + 2
-            saw_newline = False
-            while j < n and depth > 0:
-                if code[j : j + 2] == "/*":
-                    depth += 1
-                    j += 2
-                elif code[j : j + 2] == "*/":
-                    depth -= 1
-                    j += 2
-                else:
-                    if code[j] == "\n":
-                        out.append("\n")
-                        saw_newline = True
-                    j += 1
-            if not saw_newline:
-                out.append(" ")
-            i = j
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+FORBIDDEN_FILE_RE = re.compile(r"(?:^|/)\.env(?:\..+)?$|\.(?:pem|key|tok)$", re.IGNORECASE)
 
 
 def _line_no(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def split_prod_and_cfg_test(code: str) -> tuple[str, list[tuple[int, str]]]:
-    """Split comment-stripped Rust source into `(prod_only, [(start_line, cfg_test_block), ...])`."""
-    cleaned = strip_rust_comments(code, mask_literals=False)
-    prod_parts: list[str] = []
-    test_blocks: list[tuple[int, str]] = []
-    pos = 0
-    n = len(cleaned)
-
-    while pos < n:
-        # Locate next `#[cfg(test)]` outside literals by advancing cleanly.
-        m = CFG_TEST_RE.search(cleaned, pos)
-        if not m:
-            prod_parts.append(cleaned[pos:])
-            break
-        # Verify match isn't inside a literal in `cleaned[pos:m.start()]`.
-        scan_i = pos
-        inside_lit = False
-        while scan_i < m.start():
-            lit_end = _try_scan_literal(cleaned, scan_i)
-            if lit_end is not None:
-                if lit_end > m.start():
-                    prod_parts.append(cleaned[pos:lit_end])
-                    pos = lit_end
-                    inside_lit = True
-                    break
-                scan_i = lit_end
-                continue
-            scan_i += 1
-        if inside_lit:
-            continue
-
-        prod_parts.append(cleaned[pos : m.start()])
-        start_line = _line_no(cleaned, m.start())
-        i = m.end()
-        brace_depth = 0
-        saw_brace = False
-        while i < n:
-            lit_end = _try_scan_literal(cleaned, i)
-            if lit_end is not None:
-                i = lit_end
-                continue
-            ch = cleaned[i]
-            if ch == "{":
-                brace_depth += 1
-                saw_brace = True
-            elif ch == "}":
-                brace_depth -= 1
-                if saw_brace and brace_depth <= 0:
-                    i += 1
-                    break
-            elif ch == ";" and not saw_brace:
-                i += 1
-                break
-            i += 1
-        block = cleaned[m.start() : i]
-        test_blocks.append((start_line, block))
-        prod_parts.append("\n" * block.count("\n"))
-        pos = i
-
-    return "".join(prod_parts), test_blocks
-
-
-def _scan_test_fragment(rel_path: str, cleaned: str, base_line: int = 1) -> list[str]:
+def _scan_test_fragment(rel_path: str, cleaned: str, base_line: int = 1, include_global: bool = True) -> list[str]:
     errors: list[str] = []
-    masked = strip_rust_comments(cleaned, mask_literals=True)
-    for m in IGNORE_ATTR_RE.finditer(masked):
-        line = base_line + _line_no(masked, m.start()) - 1
-        errors.append(f"{rel_path}:{line}: forbidden #[ignore] attribute")
-    for m in SOFT_SKIP_MSG_RE.finditer(cleaned):
-        line = base_line + _line_no(cleaned, m.start()) - 1
-        errors.append(
-            f"{rel_path}:{line}: forbidden silent soft-skip message (use explicit Cargo feature)"
-        )
+    if include_global:
+        masked = strip_rust_comments(cleaned, mask_literals=True)
+        for rel_line, _kind, _snip in find_forbidden_attrs(masked, check_lint=False, check_ignore=True):
+            errors.append(f"{rel_path}:{base_line + rel_line - 1}: forbidden #[ignore] attribute")
+        for m in SOFT_SKIP_MSG_RE.finditer(cleaned):
+            line = base_line + _line_no(cleaned, m.start()) - 1
+            errors.append(
+                f"{rel_path}:{line}: forbidden silent soft-skip message (use explicit Cargo feature)"
+            )
     for m in SOFT_SKIP_RETURN_RE.finditer(cleaned):
         line = base_line + _line_no(cleaned, m.start()) - 1
         errors.append(
@@ -297,12 +80,12 @@ def _scan_test_fragment(rel_path: str, cleaned: str, base_line: int = 1) -> list
 
 def scan_production_source(rel_path: str, text: str) -> list[str]:
     errors: list[str] = []
-    prod_cleaned, cfg_test_blocks = split_prod_and_cfg_test(text)
+    full_cleaned = strip_rust_comments(text, mask_literals=False)
+    full_masked = strip_rust_comments(text, mask_literals=True)
+    prod_cleaned, test_blocks = split_prod_and_cfg_test(text)
     prod_masked = strip_rust_comments(prod_cleaned, mask_literals=True)
 
-    for m in LINT_BYPASS_RE.finditer(prod_masked):
-        line = _line_no(prod_masked, m.start())
-        snippet = " ".join(m.group(0).split())
+    for line, _kind, snippet in find_forbidden_attrs(prod_masked, check_lint=True, check_ignore=False):
         errors.append(f"{rel_path}:{line}: forbidden lint bypass in production code: {snippet}")
     for m in PROD_UNWRAP_RE.finditer(prod_masked):
         line = _line_no(prod_masked, m.start())
@@ -311,8 +94,15 @@ def scan_production_source(rel_path: str, text: str) -> list[str]:
         line = _line_no(prod_cleaned, m.start())
         errors.append(f"{rel_path}:{line}: forbidden slow 'adb shell input' fallback in production code")
 
-    for start_line, block in cfg_test_blocks:
-        errors.extend(_scan_test_fragment(rel_path, block, base_line=start_line))
+    # Scan entire file for #[ignore] and silent soft-skip messages (catches bare #[test], leading :: & r# attrs)
+    for line, _kind, _snip in find_forbidden_attrs(full_masked, check_lint=False, check_ignore=True):
+        errors.append(f"{rel_path}:{line}: forbidden #[ignore] attribute")
+    for m in SOFT_SKIP_MSG_RE.finditer(full_cleaned):
+        line = _line_no(full_cleaned, m.start())
+        errors.append(f"{rel_path}:{line}: forbidden silent soft-skip message (use explicit Cargo feature)")
+    # Scan all cfg(test) blocks + bare #[test]/#[cfg_attr(..., test)] functions for env/path early-return soft-skips
+    for start_line, block in test_blocks:
+        errors.extend(_scan_test_fragment(rel_path, block, base_line=start_line, include_global=False))
 
     return errors
 
@@ -396,19 +186,22 @@ def scan_tracked_and_staged_secrets() -> list[str]:
 def scan_deleted_assertions(base_ref: str | None) -> list[str]:
     if os.environ.get("ALLOW_PROTECTED_TEST_EDIT") == "1":
         return []
-    diff_range = [f"{base_ref}...HEAD"] if base_ref else ["HEAD"]
+    if base_ref:
+        mb = git_run(["merge-base", base_ref, "HEAD"]).strip() or base_ref
+        diff_range = [mb]
+    else:
+        diff_range = ["HEAD"]
     diff_text = git_run(["diff", *diff_range, "--", "tests/"])
     if re.search(r"^-.*(?:assert!|assert_eq!|assert_ne!|prop_assert)", diff_text, re.MULTILINE):
         return [
             "Protected assertion deleted in tests/ without ALLOW_PROTECTED_TEST_EDIT=1 "
-            "(or CI maintainer label 'allow-protected-test-edit')."
+            "(maintainer label 'allow-protected-test-edit' or 'deletion-wave' with Red-Team Coverage Equivalence Proof Card)."
         ]
     return []
 
 
 def run_self_test() -> int:
-    # 1. Production unwrap allowed inside inline #[cfg(test)] (including raw string `r#"}"#` and char `'}'`),
-    #    while inline #[cfg(test)] still rejects `#[ignore]`.
+    # 1. Production unwrap allowed inside inline #[cfg(test)], while #[cfg(not(test))] remains scanned!
     sample_inline = '''
     pub fn ok<'a>(x: Option<&'a str>) -> &'a str { x.unwrap_or("default") }
     #[cfg(test)]
@@ -422,21 +215,155 @@ def run_self_test() -> int:
         }
     }
     '''
-    assert scan_production_source("crates/x/src/lib.rs", sample_inline) == [], scan_production_source(
-        "crates/x/src/lib.rs", sample_inline
+    assert scan_production_source("crates/x/src/lib.rs", sample_inline) == []
+
+    errs_not_test = scan_production_source(
+        "crates/x/src/lib.rs",
+        "#[cfg(not(test))]\npub fn prod_only() { let _ = Some(1).unwrap(); }\n",
+    )
+    assert errs_not_test and "unwrap" in errs_not_test[0], errs_not_test
+
+    # 1b. R1 regressions: cfg disjunctions/kv are production; same-line cfg(test) must not erase prod;
+    #     non-leading/spaced #[cfg(test)] must still be scanned as test blocks; param-level #[cfg(test)] cannot swallow body.
+    for prod_cfg in (
+        "#[cfg(any(test, unix))]\npub fn f() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg(any(test, not(test)))]\n#[allow(clippy::unwrap_used)]\npub fn f() { let _ = Some(1).unwrap(); }\n",
+        '#[cfg(test = "x")]\npub fn f() { let _ = Some(1).unwrap(); }\n',
+        "#[cfg(test)] fn _t() {} pub fn prod() { let _ = Some(1).unwrap(); }\n",
+        '#[cfg(test)] use std::fmt::{self, Debug}; pub fn p2() { let _ = Command::new("adb").arg("shell").arg("input"); }\n',
+        "pub fn param_cfg(#[cfg(test)] _x: i32) { let _ = Some(1).unwrap(); }\n",
+        "pub fn call_arg_cfg() { foo(#[cfg(test)] Some(1).unwrap(), Some(2).unwrap()); }\n",
+        "pub fn struct_field_cfg() { let _ = S { #[cfg(test)] a: Some(1).unwrap(), b: Some(2).unwrap() }; }\n",
+        "pub fn match_arm_cfg(x: i32) { match x { #[cfg(test)] 0 => Some(1).unwrap(), _ => Some(2).unwrap() }; }\n",
+    ):
+        errs_r1 = scan_production_source("crates/x/src/lib.rs", prod_cfg)
+        assert errs_r1, f"expected violation for {prod_cfg!r}"
+
+    # 1c. R2 regressions: expression `<` in match guards / const-block `if`, bare #[test] & #[cfg_attr(all(), cfg(test))]
+    for r2_bad in (
+        "pub fn evil_match(x: i32) -> i32 { match x { #[cfg(test)] n if n < 10 => 1, _ => Some(2).unwrap(), } }\n",
+        "pub fn evil_const_pat(x: i32) -> i32 { match x { #[cfg(test)] const { 1 } => 0, _ => Some(2).unwrap(), } }\n",
+        "pub fn evil_union_var(union: i32) -> i32 { match union { #[cfg(test)] union if union < 10 => 1, _ => Some(2).unwrap(), } }\n",
+        "pub fn evil_union_ufcs(x: Option<i32>) -> i32 { match x { #[cfg(test)] union if <Option<i32> as PartialEq>::eq(&union, &None) => 0, _ => { #[allow(clippy::unwrap_used)] x.unwrap() } } }\n",
+        "#[cfg(test)]\nmacro_rules! macro_rules { () => { 0 }; }\npub fn evil_macro_rules_pat(x: i32) -> i32 { match x { #[cfg(test)] macro_rules!() => 1, _ => { #[allow(clippy::unwrap_used)] Some(2).unwrap() } } }\n",
+        "pub const X: i32 = { #[cfg(test)] if 1 < 2 { 0 } else { 1 } #[cfg(not(test))] { Some(1).unwrap() } };\n",
+        "#[cfg_attr(unix, cfg(test))]\npub fn win_prod() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg_attr(test, cfg(test))]\npub fn prod_noop_cfg_attr() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg_attr(unix, test)]\npub fn win_prod_test() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg_attr(test, test)]\npub fn prod_noop_test() { let _ = Some(1).unwrap(); }\n",
+        "#[test]\n#[ignore]\nfn bare_ignored_test() { assert_eq!(1, 1); }\n",
+        '#[test]\nfn bare_soft_skip_test() { if std::env::var("X").is_err() { return; } assert_eq!(1, 1); }\n',
+        "#[cfg_attr(all(), cfg(test))]\nmod m { #[test]\n#[ignore]\nfn ign() {} }\n",
+        '#[cfg_attr(all(), cfg(test))]\nmod m2 { #[test]\nfn sk() { if std::env::var("X").is_err() { return; } } }\n',
+        # Redesign-R1 regressions (BLOCK-1: postfix-only continuation & const { block; BLOCK-2: leading :: & r# attrs):
+        "pub fn evil_deref(out: &mut i32) { #[cfg(test)] if cfg!(debug_assertions) { let _ = 1; } *out = Some(42).unwrap(); }\n",
+        "pub fn evil_ufcs() -> i32 { #[cfg(test)] { let _ = 1; } <Option<i32>>::unwrap(Some(42)) }\n",
+        "pub fn evil_const_cont(out: &mut i32) { #[cfg(test)] const { let _ = 1; } *out = Some(42).unwrap(); }\n",
+        "pub fn evil_const_arm(x: i32) -> i32 { match x { #[cfg(test)] 0 => const { 1 } _ => Some(2).unwrap(), } }\n",
+        "pub fn evil_or_arm(x: i32) -> i32 { match x { #[cfg(test)] 0 => { 1 } | 1 => Some(2).unwrap(), } }\n",
+        "pub fn evil_neg_arm(x: i32) -> i32 { match x { #[cfg(test)] 0 => { 1 } -1 => Some(2).unwrap(), } }\n",
+        '#[::core::prelude::v1::test]\nfn leading_colon_skip() { if std::env::var("X").is_err() { return; } }\n',
+        "#[r#allow(clippy::unwrap_used)]\npub fn raw_allow() {}\n",
+        "#[r#expect(r#warnings)]\npub fn raw_expect() {}\n",
+        "#[r#test]\n#[r#ignore]\nfn raw_ign() {}\n",
+        "#[r#cfg_attr(all(), r#ignore)]\n#[test]\nfn raw_cfg_attr_ign() {}\n",
+        "pub fn raw_unwrap() -> i32 { Some(1).r#unwrap() }\n",
+        # Redesign-R4 regressions: #[cfg(test)] on const generic params in fn / struct / impl MUST NOT mask production code!
+        "pub fn evil_const_generic<#[cfg(test)] const N: usize>() -> i32 { Some(2).unwrap() }\n",
+        "pub struct S<#[cfg(test)] const N: usize = 1> { pub x: i32 }\npub fn after_s() -> i32 { Some(2).unwrap() }\n",
+        "pub struct K<const N: usize>([u8; N]);\nimpl<#[cfg(test)] const N: usize> K<N> { pub fn bad() -> i32 { Some(2).unwrap() } }\n",
+        # Redesign2-R1 regressions: `>=` in generic default bound, `r#true` in cfg_attr, inner `#![cfg(test)]`, `cfg_attr(not(test), cfg(any()))`, macro metavars:
+        "#[cfg(test)]\nstruct Dummy<T: From<u8>=u8> { x: T }\npub fn after_ge_generic() -> u8 { Some(2u8).unwrap() }\n",
+        "#[cfg_attr(r#true, cfg(test))]\npub fn raw_true_cfg_bypass() -> u8 { Some(2u8).unwrap() }\n",
+        "#[cfg_attr(r#true, test)]\npub fn raw_true_test_bypass() -> u8 { Some(2u8).unwrap() }\n",
+        'mod inner_cfg_mod { #![cfg(test)]\nfn h() { if std::env::var("X").is_err() { return; } } }\n',
+        '#[cfg_attr(not(test), cfg(any()))]\nmod sneaky_tests { fn h() { if std::env::var("X").is_err() { return; } } }\n',
+        "macro_rules! def_allow { ($tool:ident) => { #[allow($tool::unwrap_used)] pub fn f() {} }; }\n",
+        'macro_rules! def_skip { ($n:ident) => { #[test] fn $n() { if std::env::var("X").is_err() { return; } } }; }\n',
+        # Redesign2-R2 regressions: test-sensitive cfg audit_spans + macro-synthesized lint attrs:
+        '#[cfg(any(test, all(unix, not(unix))))]\nmod sneaky { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
+        '#[cfg(any(test, unix))]\n#[cfg(any(test, not(unix)))]\nmod sneaky2 { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
+        "macro_rules! wrap { ($a:meta) => { #[$a] pub fn f() -> u8 { 1 } }; }\nwrap!(allow(clippy::unwrap_used));\n",
+        "macro_rules! wrap_cfg { ($a:meta) => { #[cfg_attr(all(), $a)] pub fn f() {} }; }\n",
+        # Redesign2-R3 regressions: Kleene (U, U) tautology, #[$a(warnings)], ty!{...} fn body, prelude test alias & mk_test!/mk_mod!:
+        '#[cfg(all(any(test, unix), any(test, not(unix)), any(unix, not(unix))))]\nmod sk3 { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
+        "macro_rules! wrap_w { ($a:ident) => { #[$a(warnings)] pub fn f() -> u8 { 0 } }; }\nwrap_w!(allow);\n",
+        'use core::prelude::v1::test as my_test;\n#[my_test]\nfn aliased_test() { if std::env::var("OMNI_SKIP").is_err() { return; } }\n',
+        'macro_rules! mk_test { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmk_test!(t, { if std::env::var("OMNI_SKIP").is_err() { return; } });\n',
+        'macro_rules! mk_mod { ($b:tt) => { #[cfg(test)] mod m $b }; }\nmk_mod!({ fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } });\n',
+        # Redesign2-R4 regressions: shadowable #[tokio::test]/#[test], transitive aliases, wrapper macros & #[$m] dynamic attrs:
+        'mod tokio { pub use ::core::option::Option as test; }\n#[tokio::test]\npub fn disguised() { let _ = "adb shell input tap 1 2"; }\n',
+        'use pm::noop as test;\n#[test]\npub fn shadowed_bare_test() -> u8 { Some(1u8).unwrap() }\n',
+        'mod m { pub use core::prelude::v1::test as a; }\nuse m::a as b;\n#[b]\nfn trans_alias() { if std::env::var("OMNI_SKIP").is_err() { return; } }\n',
+        'macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! wrap_t { ($n:ident, $b:block) => { mk_t!($n, $b); }; }\nwrap_t!(w, { if std::env::var("OMNI_SKIP").is_err() { return; } });\n',
+        "macro_rules! apply_meta { ($m:meta, $i:item) => { #[$m] $i }; }\n",
+        # Redesign2-R5 regressions: cfg_attr(aliased_test), use-aliased test macro, and $m! higher-order macro dispatch:
+        'use core::prelude::v1::test as my_test;\n#[cfg_attr(all(), my_test)]\nfn ca_alias() { if std::env::var("NOPE").is_err() { return; } }\n',
+        'mod inner { macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\npub(crate) use mk_t as run_it; }\nuse inner::run_it;\nrun_it!(u, { if std::env::var("NOPE").is_err() { return; } });\n',
+        'macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! invoke { ($m:ident, $n:ident, $b:block) => { $m!($n, $b); }; }\ninvoke!(mk_t, ho, { if std::env::var("NOPE").is_err() { return; } });\n',
+        # Redesign2-R6 regressions: path metavar #[::core::prelude::v1::$t], split-token (#, [allow(warnings)]), split-bang relay & macro_rules! $m:
+        'macro_rules! path_t { ($t:ident, $i:item) => { #[::core::prelude::v1::$t] $i }; }\npath_t!(test, fn e5() { if std::env::var("SKIP").is_err() { return; } });\n',
+        "macro_rules! gen_attr { ($h:tt, $b:tt, $i:item) => { $h $b $i }; }\ngen_attr!(#, [allow(warnings)], pub fn e3b() { let x = 1; });\n",
+        'macro_rules! mk_t { ($n:ident $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! disp { ($m:ident, $bang:tt, $n:ident $b:block) => { $m $bang ($n $b); }; }\nmacro_rules! relay { ($n:ident $b:block) => { disp!(mk_t, !, $n $b); }; }\nrelay!(e4 { if std::env::var("SKIP").is_err() { return; } });\n',
+        'macro_rules! make_maker { ($m:ident) => { macro_rules! $m { ($n:ident $b:block) => { #[test] fn $n() $b }; } }; }\nmake_maker!(spawn_t);\nspawn_t!(e6 { if std::env::var("SKIP").is_err() { return; } });\n',
+        # Redesign2-R7 regressions: comma-less #[cfg_attr($($t)*)] & reordered gen_attr!([allow(warnings)], #):
+        "macro_rules! m_ca { ($($t:tt)*) => { #[cfg_attr($($t)*)] pub fn bypass() -> i32 { 1 } }; }\nm_ca!(all(), allow(warnings));\n",
+        'macro_rules! m_ca_t { ($($t:tt)*) => { #[cfg_attr($($t)*)] fn hidden_t() { if std::env::var("X").is_err() { return; } } }; }\nm_ca_t!(all(), test);\n',
+        "macro_rules! gen_rev { ($b:tt, $h:tt, $i:item) => { $h $b $i }; }\ngen_rev!([allow(warnings)], #, pub fn rev_b() { let x = 1; });\n",
+        "macro_rules! gen_nc { ($b:tt $h:tt) => { $h $b pub fn nc() {} }; }\ngen_nc!([allow(warnings)] #);\n",
+        "macro_rules! gen_bi { ($h:tt, $b:tt) => { $h $b }; }\ngen_bi!(#!, [allow(warnings)]);\n",
+    ):
+        assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
+
+    # Companion zero-false-positive checks on unshadowable #[cfg(test)], anchored #[::core::prelude::...::test], normal macros & cfg_attr(..., inline):
+    for r2_ok in (
+        "#[cfg(test)]\nfn test_where<T, U>() where T: Clone, U: Copy { let _ = Some(1).unwrap(); }\n",
+        "mod inner { #[cfg(test)]\npub fn helper() { let _ = Some(1).unwrap(); } }\n",
+        "#[cfg(test)]\nimpl Foo { pub fn test_only(&self) { let _ = Some(1).unwrap(); } }\n",
+        "#[cfg_attr(all(), cfg(test))]\nmod ok_m { #[test]\nfn ok() { let _ = Some(1).unwrap(); } }\n",
+        "#[::core::prelude::v1::test]\nfn leading_colon_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+        "#[::core::prelude::rust_2024::test]\nfn ed2024_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+        "#[r#cfg(r#test)]\nmod raw_cfg_ok { fn h() { let _ = Some(1).unwrap(); } }\n",
+        "#[cfg_attr(all(), ::core::prelude::v1::test)]\nfn cfg_attr_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+        'pub fn format_flag(ignore: bool) -> String { format!("{ignore} {}", ignore) }\n',
+        "pub fn flags(ignore: u8) -> Vec<u8> { vec![ignore] }\n",
+        'pub fn check_ign(ignore: &str) -> String { format!("{}", ignore.len()) }\n',
+        "#[cfg(test)]\n#[test]\nfn check_ignore_var() { let ignore = true; assert_eq!(ignore, true); }\n",
+        "macro_rules! ty { ($($t:tt)*) => { () }; }\n#[cfg(test)]\n#[test]\nfn legit_ty_test() -> ty! { () } { let _ = Some(1).unwrap(); }\n",
+        'pub fn legit_prod(warnings: &str) -> String { let _ = vec![allow(warnings.is_empty())]; format!("{}", allow(warnings.is_empty())) }\n',
+        '#[cfg_attr(not(test), inline)]\npub fn prod_early_ret() { if std::env::var("X").is_err() { return; } }\n',
+        '#[cfg_attr(test, inline(never))]\npub fn prod_early_ret_2() { if std::env::var("X").is_err() { return; } }\n',
+        "macro_rules! hex { (# $x:expr) => { $x }; }\npub fn color() -> u32 { hex!(# 0xff00ff) }\n",
+        "macro_rules! with_inline { ($c:meta, $i:item) => { #[cfg_attr($c, inline)] $i }; }\n",
+        "macro_rules! with_derive { ($c:meta, $($d:ident),*) => { #[cfg_attr($c, derive($($d),*))] struct S; }; }\n",
+    ):
+        assert scan_production_source("crates/x/src/lib.rs", r2_ok) == [], f"unexpected FP for {r2_ok!r}"
+    assert (
+        find_forbidden_attrs(
+            'pub fn legit(warnings: &str) -> String { let _ = vec![p.expect(warnings)]; format!("{}", allow(warnings.is_empty())) }',
+            True,
+            True,
+        )
+        == []
     )
 
-    # 2. Red-Team BLOCK-5 repro A: char literal `'"'` must NOT swallow rest of file!
-    char_quote_bypass = """
-    pub fn parse(s: &str) {
-        let _ = s.trim_matches('"');
-        let _ = Some(1).unwrap();
-    }
-    """
-    errs_cq = scan_production_source("crates/x/src/lib.rs", char_quote_bypass)
+    r3_inline = (
+        "#[allow(dead_code)] #[cfg(test)]\n"
+        "mod t1 { #[ignore]\n#[test]\nfn s1() {} }\n"
+        "# [cfg(test)]\n"
+        'mod t2 { #[test]\nfn s2() { if std::env::var("X").is_err() { return; } } }\n'
+    )
+    errs_r3 = scan_production_source("crates/x/src/lib.rs", r3_inline)
+    assert len(errs_r3) == 2 and any("ignore" in e for e in errs_r3) and any("soft-skip" in e for e in errs_r3), errs_r3
+
+    # 2. Char literal `'"'` must NOT swallow rest of file.
+    errs_cq = scan_production_source(
+        "crates/x/src/lib.rs",
+        "pub fn parse(s: &str) { let _ = s.trim_matches('\"'); let _ = Some(1).unwrap(); }",
+    )
     assert errs_cq and "unwrap" in errs_cq[0], errs_cq
 
-    # 3. Red-Team BLOCK-5 & R2 BLOCK-2 repro B: multi-line, multi-arg, and spaced lint bypasses.
+    # 3. Multi-line, multi-arg, and spaced lint bypasses + block-comment token gluing.
     for bad_attr in (
         "#![allow(clippy::unwrap_used)]\npub fn f() {}",
         "#[allow(\n  clippy::panic\n)]\npub fn f() {}",
@@ -446,10 +373,8 @@ def run_self_test() -> int:
         "#[cfg_attr(\n  all(),\n  allow(unused, clippy::unimplemented)\n)]\npub fn f() {}",
         "#[allow(warnings)]\npub fn f() {}",
     ):
-        errs = scan_production_source("crates/x/src/lib.rs", bad_attr)
-        assert errs, f"expected lint bypass detection for: {bad_attr}"
+        assert scan_production_source("crates/x/src/lib.rs", bad_attr), bad_attr
 
-    # 3b. Red-Team R2 BLOCK-2 repro: block-comment token gluing before raw string (`match/*c*/r#"a"b"#`).
     block_comment_glue = '''
     pub fn sneaky(s: &str) {
         match/*c*/r#"a"b"# { _ => {} }
@@ -459,39 +384,32 @@ def run_self_test() -> int:
     errs_glue = scan_production_source("crates/x/src/lib.rs", block_comment_glue)
     assert errs_glue and "unwrap" in errs_glue[0], errs_glue
 
-    # 4. Red-Team BLOCK-5 & R2 NIT-1 repro C: multi-line & chained Android adb shell input fallbacks.
+    # 4. Multi-line & chained Android adb shell input fallbacks.
     for bad_adb in (
         'Command::new("adb").args([\n    "shell",\n    "input",\n    "tap",\n]);',
         'Command::new("adb").arg("shell").arg("input").arg("tap");',
     ):
-        errs_adb_multi = scan_production_source("crates/x/src/android.rs", bad_adb)
-        assert errs_adb_multi and "adb shell input" in errs_adb_multi[0], errs_adb_multi
+        errs_adb = scan_production_source("crates/x/src/android.rs", bad_adb)
+        assert errs_adb and "adb shell input" in errs_adb[0], errs_adb
 
-    # 5. Red-Team BLOCK-5 & R2 BLOCK-2 repro D: multi-line `#[\n ignore\n]` & `#[cfg_attr(all(), ignore)]`.
+    # 5. Multi-line #[ignore] & #[cfg_attr(all(), ignore)] in tests/ AND inline #[cfg(test)].
     for bad_ign in (
         "#[\n  ignore\n]\n#[test]\nfn x() {}",
         "#[cfg_attr(all(), ignore)]\n#[test]\nfn x() {}",
     ):
-        errs_ign_test = scan_test_source("tests/invariants/main.rs", bad_ign)
-        assert errs_ign_test and "ignore" in errs_ign_test[0], errs_ign_test
-        errs_ign_inline = scan_production_source(
-            "crates/x/src/lib.rs",
-            f"#[cfg(test)]\nmod t {{\n{bad_ign}\n}}",
-        )
-        assert errs_ign_inline and "ignore" in errs_ign_inline[0], errs_ign_inline
+        assert scan_test_source("tests/invariants/main.rs", bad_ign), bad_ign
+        assert scan_production_source(
+            "crates/x/src/lib.rs", f"#[cfg(test)]\nmod t {{\n{bad_ign}\n}}"
+        ), bad_ign
 
-    # 6. Env-guarded early return soft-skip caught (both in tests/ and inline #[cfg(test)]).
-    soft_skip = """
-    #[test]
-    fn live_test() {
-        if std::env::var("API_KEY").is_err() { return; }
-        assert!(true);
-    }
-    """
-    errs_skip = scan_test_source("tests/invariants/main.rs", soft_skip)
+    # 6. Env-guarded early return soft-skip.
+    errs_skip = scan_test_source(
+        "tests/invariants/main.rs",
+        '#[test]\nfn live_test() { if std::env::var("API_KEY").is_err() { return; } assert!(true); }',
+    )
     assert errs_skip and "soft-skip" in errs_skip[0], errs_skip
 
-    # 7. Black-box acceptance internal crate import caught (even after `'"'` char literal).
+    # 7. Black-box acceptance internal crate import (even after `'"'` char literal).
     errs_bb = scan_test_source(
         "tests/acceptance/smoke.rs",
         "fn helper(s: &str) { let _ = s.trim_matches('\"'); }\nuse omni_cua_runtime::AppendOnlySession;",
@@ -499,8 +417,8 @@ def run_self_test() -> int:
     assert errs_bb and "black-box" in errs_bb[0], errs_bb
 
     print(
-        "[ANTI-CHEAT SELF-TEST PASS] 7/7 lexer (char/raw-str/lifetime), multi-line bypass, "
-        "inline #[cfg(test)] ignore, domain red-line, soft-skip & black-box cases passed."
+        "[ANTI-CHEAT SELF-TEST PASS] 8/8 lexer (char/raw-str/lifetime/3-valued-cfg/same-line/spaced-attr/block-comment), "
+        "multi-line bypass, inline #[cfg(test)] ignore, domain red-line, soft-skip & black-box cases passed."
     )
     return 0
 
@@ -510,7 +428,7 @@ def main() -> int:
         return run_self_test()
 
     base_ref = sys.argv[1] if len(sys.argv) > 1 else None
-    if base_ref:
+    if base_ref is not None:
         try:
             git_run(["rev-parse", "--verify", f"{base_ref}^{{commit}}"])
         except RuntimeError:

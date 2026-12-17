@@ -5,8 +5,8 @@ authority: architecture
 
 # 03. 工程防回归 Harness 与故障切面（Failpoints）规范
 
-> 版本：`v1.0`（Sprint 0 基线）  
-> 目标：为 `omni-cua` 跨五端 Computer Use 引擎建立**“机械强制 + 主动引爆故障 + 分层快速反馈 + 模块粒度治理”**的工程防回归体系，防止在多平台 FFI、并发视频流与异步动作执行演化中出现假绿、接线断链、坐标漂移、卡键或单文件膨胀。
+> 版本：`v1.1`（Sprint 0 + 反膨胀治理基线）  
+> 目标：为 `omni-cua` 跨五端 Computer Use 引擎建立**“机械强制 + 主动引爆故障 + 分层快速反馈 + 反膨胀双向收敛”**的工程防回归体系，防止在多平台 FFI、并发视频流与异步动作执行演化中出现假绿、接线断链、坐标漂移、卡键或代码/文档熵增。
 
 ---
 
@@ -71,9 +71,35 @@ authority: architecture
 
 ### 第 5 层：基于依赖图的分层验证（T0/T1/T2/T3）与模块粒度守卫
 - **T0 / T1 增量快速回归（`bash scripts/verify-fast.sh`）**：由 `scripts/affected-crates.py` 解析 `cargo metadata` + `git diff` 计算所有直接及传递受影响 crate，仅重跑受影响 crate 的 Clippy 与单测 + `invariants` + `contracts` + 静态门禁，支撑高频开发循环；
-- **T2 全量提 PR 门禁（`bash scripts/verify-all.sh`）**：全特性矩阵 Clippy、依赖边界、文件大小双向账本、`cargo-deny`、全量单测/doctest、不变量、契约锁、默认 & `failpoints` 故障注入、真黑盒二进制验收、Release 零开销构建、反作弊（含 `--self-test`）与 K0–K4 知识治理；
+- **T2 全量提 PR 门禁（`bash scripts/verify-all.sh`）**：全特性矩阵 Clippy、依赖边界、统一反膨胀门禁与 `merge-base` 棘轮、`cargo-deny`、全量单测/doctest、不变量、契约锁、默认 & `failpoints` 故障注入、真黑盒二进制验收、Release 零开销构建、反作弊（含 `--self-test`）与 K0–K4 知识治理；
 - **T3 定时与跨端矩阵（`.github/workflows/ci.yml` + `scheduled-audit.yml`）**：Linux / macOS / Windows 三 OS 平台编译与核心测试 + 每周 RustSec 漏洞巡检 + `cargo-mutants` 变异测试；
-- **反 God-File 双向技术债门禁（`scripts/check-file-size.py` + `scripts/known-large-files.txt`）**：生产 Rust 文件上限 **800 行**、测试文件 **1200 行**、脚本 **600 行**；任何超限新文件直接红灯，历史豁免项必须在账本登记，一旦重构回落到阈值内而未移除账本条目同样红灯。
+- **统一反膨胀门禁（`scripts/check-anti-bloat.py` + `scripts/rust_lexer.py` + `scripts/rust_syntax.py` + `scripts/anti-bloat-baseline.json`）**：取代原单一文件行数脚本，并与 `scripts/check-anti-cheat.py` 共享唯一 Rust 词法与语法扫描模块（门禁脚本自身去冗余），从文档体积、单文件、单函数、零调用公开符号与双轨并存五个维度锁死膨胀（详见第 3 节）。
 
 ### 第 6 层：零共享上下文独立对抗审查（Red-Team PR Gate）
-- 详见 `.agents/skills/omni-cua-pr-gate/SKILL.md`：机械门禁归零后，启动零共享上下文独立 Reviewer 按 `omni-cua` 高危面（OS FFI `// SAFETY:`、坐标与 DPI/旋转、异步取消与防卡键、L2 KV Cache 前缀不可变、SSE 终态、远端/本地等价、敏感凭据脱敏）做结构化对抗审查，附逐条 `E2E-XX` 证据卡与透明覆盖边界报告。
+- 详见 `.agents/skills/omni-cua-pr-gate/SKILL.md`：机械门禁归零后，启动零共享上下文独立 Reviewer 按 `omni-cua` 高危面（OS FFI `// SAFETY:`、坐标与 DPI/旋转、异步取消与防卡键、L2 KV Cache 前缀不可变、SSE 终态、远端/本地等价、敏感凭据脱敏、反膨胀与单轨实现）做结构化对抗审查，配套 2 轮重设计熔断与透明覆盖边界报告。
+
+---
+
+## 3. 反膨胀红线、2 轮重设计熔断与减法收敛 Wave（打破“只加不减”博弈）
+
+仅靠单向“防漏型”门禁会制造激励不对称（做加法零风险、做减法高风险，导致五端驱动新旧双轨并存、测试千行粘贴、规则文档补丁堆砌与多轮补丁叠补丁）。本仓通过三条对称机制施加反向收敛压力：
+
+### 3.1 统一反膨胀机械门禁（`scripts/check-anti-bloat.py` + `scripts/anti-bloat-baseline.json`）
+接入 `scripts/verify-fast.sh`、`scripts/verify-all.sh`、`.githooks/pre-commit` 与 `.github/workflows/ci.yml`（push & PR），以**零初始负债空基线**执行六项硬拦截与防篡改 `merge-base` 双向棘轮锁：
+1. **规则文档硬字符上限（零豁免）**：`AGENTS.md ≤ 5,500` 字符、`.agents/skills/omni-cua-pr-gate/SKILL.md ≤ 8,000` 字符、其余 `SKILL.md ≤ 4,000` 字符；超限时禁止继续打补丁追加，必须提纯压缩或将确定性条款下沉为脚本；
+2. **单文件行数阈值**：生产 Rust（`crates/*/src/**/*.rs`）`≤ 800L`，测试 Rust（`tests/`、`crates/*/tests/`）`≤ 1,000L`，治理脚本（`scripts/*.{py,sh}`）`≤ 500L`；
+3. **单函数行数阈值（同时约束测试与生产）**：单个 `#[test]` / `#[tokio::test]` 函数 `≤ 200L`，单个生产 `fn`（排除 `#[cfg(test)]`）`≤ 150L`，防止在合规文件内塞入巨型 God Function；
+4. **Workspace 级零调用 `pub fn` 检测**：扫描内部 crate（`capture` / `action` / `model` / `node-server` / `runtime`）生产代码中的 `pub fn`（剥离注释、字面量、多行 `pub use` 重导出与自身递归，准确区分 `#[cfg(all(test, ...))]` 与 `#[cfg(not(test))]`），严禁新增全仓零调用公开函数借 `pub` 绕过 `-D dead_code`；
+5. **同 PR 新旧实现双轨并存拦截（`--base <ref>`）**：同一内部 crate 新增 `pub fn <base>_{with_*,v1..v9,new,old,detached,strict,legacy,compat,...}` 且原 `pub fn <base>` 仍保留为非薄委托（>12 行或未直接调用新函数）时直接红灯，强制同 PR 就地替换删除；
+6. **防篡改 `merge-base` 棘轮校验**：比对 `git show <merge_base>:scripts/anti-bloat-baseline.json`，严禁在 PR 中私自向账本新增债务项或抬高上限（且严禁类型混淆如 `bool`/非正整数）；债务缩减 `≥ 20L` 或清零时强制同步下调基线锁死减法成果。
+
+### 3.2 多轮 Red-Team「停下来重设计」熔断（`STOP_AND_REDESIGN`）
+- 每次 PR 的 Scope Fact Sheet 与 Step 4 汇报须显式标明审查轮次（`R1` / `R2` / `Redesign-R1`）；
+- **触发阈值**：同一 PR 在架构、并发、状态机、事务或 OS FFI 边界问题上**连续 `BLOCK` 达到第 2 轮（`R1 BLOCK` → 修补 → `R2 BLOCK`）**，尤其是 R2 暴露的问题由 R1 补丁新引入时，视为初版抽象边界选错，**强制触发 `STOP_AND_REDESIGN`**；
+- **强制动作**：禁止继续打第 3 轮增量补丁；主 Agent 须先输出简洁《重设计备忘录》（定位边界错因 + 给出更少状态/更窄临界区/单一原子入口的简化方案，目标净 diff 小于 R2 补丁栈）再推倒重写；若简化方案需演进 K0–K2 则暂停升级人工裁决（`REDESIGN_ESCALATED`）；
+- **非阻塞 `NOTE` 克制**：修复 `BLOCK` 时严禁把大体积非阻塞 `NOTE` 顺手塞进当前 PR 放大变更面（除非 `<10` 行且零新边界，否则记入 `docs/BACKLOG.md` 或留待减法 Wave）。
+
+### 3.3 周期性「减法 / 收敛 Wave（`deletion-wave`）」制度
+- **固定节奏**：每完成 **3–4 个功能 Wave**（或完成某个平台端 / 里程碑收口前），专设 1 个 **减法/收敛 Wave（Deletion PR）**，使用分支前缀 `refactor/prune-*` / `chore/prune-*` 与维护者 PR 标签 `deletion-wave`（本地 `DELETION_WAVE=1`）；
+- **授权范围**：明确授权删除零调用旧层与死分支、抽取合并重复测试夹具、在提供 Red-Team **《覆盖率等价证明单》** 前提下退役已被高层真黑盒 E2E 完整覆盖的重复低层测试（CI 在 `deletion-wave` 标签下同步绑定 `DELETION_WAVE=1` 与受控 `ALLOW_PROTECTED_TEST_EDIT=1`）、拆分大文件与提纯 K3 文档（K0–K2 文档仍遵知识分层门禁）；
+- **硬验收目标**：① 全部不变量、契约与对应 `E2E-XX` 覆盖率零回退；② `python3 scripts/check-anti-bloat.py --base origin/main --deletion-wave` 校验排除 `Cargo.lock` 后严格满足 **`deletions > additions`**。

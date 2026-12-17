@@ -1,0 +1,16 @@
+{
+  "caps": {
+    "agents_md_chars": 5500,
+    "pr_gate_skill_chars": 8000,
+    "other_skill_chars": 4000,
+    "prod_rust_file_lines": 800,
+    "test_rust_file_lines": 1000,
+    "script_file_lines": 500,
+    "test_fn_lines": 200,
+    "prod_fn_lines": 150
+  },
+  "oversized_files": {},
+  "oversized_test_fns": {},
+  "oversized_prod_fns": {},
+  "zero_caller_pub_fns": []
+}

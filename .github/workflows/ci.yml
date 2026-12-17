@@ -21,7 +21,7 @@ env:
 
 jobs:
   gates:
-    name: Rust Gates (Fmt / Clippy / Arch / FileSize / Invariants / Contracts / Failpoints / BlackBox)
+    name: Rust Gates (Fmt / Clippy / Arch / AntiBloat / Invariants / Contracts / Failpoints / BlackBox)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -38,19 +38,26 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Strict Clippy & Cargo Manifest Lints (default + feature matrix)
+      - name: Strict Clippy & Cargo Manifest Lints (default + feature matrix + prod -F forbid)
         run: |
+          PROD_FORBID_LINTS=(
+            -F clippy::unwrap_used -F clippy::expect_used -F clippy::panic -F clippy::todo
+            -F clippy::unimplemented -F clippy::dbg_macro -F clippy::undocumented_unsafe_blocks
+            -F clippy::await_holding_lock
+          )
+          cargo clippy --workspace --lib --bins -- -D warnings "${PROD_FORBID_LINTS[@]}"
+          cargo clippy --workspace --lib --bins --features failpoints -- -D warnings "${PROD_FORBID_LINTS[@]}"
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features failpoints --all-targets -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features live-model --tests -- -D warnings
 
-      - name: Enforce architectural boundaries, affected-crates & anti-god-file guard
+      - name: Enforce architectural boundaries, affected-crates & unified anti-bloat guard
         run: |
           python3 scripts/check-arch-deps.py
           python3 scripts/affected-crates.py --self-test
-          python3 scripts/check-file-size.py --self-test
-          python3 scripts/check-file-size.py
+          python3 scripts/check-anti-bloat.py --self-test
+          python3 scripts/check-anti-bloat.py
 
       - name: Unit tests (lib + bins) and compile_fail doctests
         run: |
@@ -68,19 +75,34 @@ jobs:
           cargo test -p omni-cua-harness-tests --test failpoints
           cargo test -p omni-cua-harness-tests --test acceptance_blackbox
 
-      - name: Deterministic failpoints injection suite
-        run: cargo test -p omni-cua-harness-tests --features failpoints --test failpoints -- --test-threads=1
+      - name: Deterministic failpoints injection suite & macro-expanded zero-#[ignore] lock
+        run: |
+          cargo test -p omni-cua-harness-tests --features failpoints --test failpoints -- --test-threads=1
+          for feat_args in "" "--features failpoints"; do
+            ignored_tests="$(cargo test --workspace --all-targets ${feat_args} -- --ignored --list | grep -E ': test$' || true)"
+            if [[ -n "${ignored_tests}" ]]; then
+              echo "[FAIL] Macro-expanded #[ignore] tests detected (${feat_args:-default}):" >&2
+              echo "${ignored_tests}" >&2
+              exit 1
+            fi
+          done
 
       - name: Anti-cheat self-test & static scan (push & PR)
         run: |
           bash scripts/check-anti-cheat.sh --self-test
           bash scripts/check-anti-cheat.sh
 
-      - name: Anti-cheat PR diff scan (with auditable protected-test label)
+      - name: Anti-cheat PR diff scan (with auditable protected-test / deletion-wave label)
         if: github.event_name == 'pull_request'
         env:
-          ALLOW_PROTECTED_TEST_EDIT: ${{ contains(github.event.pull_request.labels.*.name, 'allow-protected-test-edit') && '1' || '0' }}
+          ALLOW_PROTECTED_TEST_EDIT: ${{ (contains(github.event.pull_request.labels.*.name, 'allow-protected-test-edit') || contains(github.event.pull_request.labels.*.name, 'deletion-wave')) && '1' || '0' }}
         run: bash scripts/check-anti-cheat.sh "origin/${{ github.base_ref }}"
+
+      - name: Anti-bloat PR diff gate (dual-track, merge-base ratchet & deletion-wave)
+        if: github.event_name == 'pull_request'
+        env:
+          DELETION_WAVE: ${{ contains(github.event.pull_request.labels.*.name, 'deletion-wave') && '1' || '0' }}
+        run: python3 scripts/check-anti-bloat.py --base "origin/${{ github.base_ref }}"
 
       - name: Knowledge layer frontmatter check (push & PR)
         run: bash scripts/check-knowledge-layers.sh

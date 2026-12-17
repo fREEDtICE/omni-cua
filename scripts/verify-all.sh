@@ -9,17 +9,28 @@ export RUSTDOCFLAGS="-D warnings"
 echo "=== [1/11] Formatting check ==="
 cargo fmt --all -- --check
 
-echo "=== [2/11] Strict Clippy & Cargo Manifest Lints (default + feature matrix) ==="
+echo "=== [2/11] Strict Clippy & Cargo Manifest Lints (default + feature matrix + prod -F forbid) ==="
+PROD_FORBID_LINTS=(
+  -F clippy::unwrap_used -F clippy::expect_used -F clippy::panic -F clippy::todo
+  -F clippy::unimplemented -F clippy::dbg_macro -F clippy::undocumented_unsafe_blocks
+  -F clippy::await_holding_lock
+)
+cargo clippy --workspace --lib --bins -- -D warnings "${PROD_FORBID_LINTS[@]}"
+cargo clippy --workspace --lib --bins --features failpoints -- -D warnings "${PROD_FORBID_LINTS[@]}"
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p omni-cua-harness-tests --features failpoints --all-targets -- -D warnings
 cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
 cargo clippy -p omni-cua-harness-tests --features live-model --tests -- -D warnings
 
-echo "=== [3/11] Architectural dependency boundaries, affected-crates & anti-god-file guard ==="
+echo "=== [3/11] Architectural dependency boundaries, affected-crates & unified anti-bloat guard ==="
 python3 scripts/check-arch-deps.py
 python3 scripts/affected-crates.py --self-test
-python3 scripts/check-file-size.py --self-test
-python3 scripts/check-file-size.py
+python3 scripts/check-anti-bloat.py --self-test
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  python3 scripts/check-anti-bloat.py --base origin/main
+else
+  python3 scripts/check-anti-bloat.py
+fi
 
 echo "=== [4/11] Dependency & license policy check (cargo-deny) ==="
 if ! command -v cargo-deny >/dev/null 2>&1; then
@@ -42,8 +53,16 @@ cargo test -p omni-cua-harness-tests --test contracts
 cargo test -p omni-cua-harness-tests --test failpoints
 cargo test -p omni-cua-harness-tests --test acceptance_blackbox
 
-echo "=== [8/11] Deterministic Failpoints injection suite (--features failpoints) ==="
+echo "=== [8/11] Deterministic Failpoints injection suite (--features failpoints) & macro-expanded zero-#[ignore] lock ==="
 cargo test -p omni-cua-harness-tests --features failpoints --test failpoints -- --test-threads=1
+for feat_args in "" "--features failpoints"; do
+  ignored_tests="$(cargo test --workspace --all-targets ${feat_args} -- --ignored --list | grep -E ': test$' || true)"
+  if [[ -n "${ignored_tests}" ]]; then
+    echo "[FAIL] Macro-expanded #[ignore] tests detected (${feat_args:-default}):" >&2
+    echo "${ignored_tests}" >&2
+    exit 1
+  fi
+done
 
 echo "=== [9/11] Default Release build (zero failpoints overhead) ==="
 cargo build --release -p omni-cua-runtime -p omni-cua-node-server

@@ -9,7 +9,7 @@
 | 了解 K0–K4 知识权威分层、单向约束与冲突仲裁铁律 | `docs/00-knowledge-governance.md` |
 | 理解整体架构、双模式部署（`DeviceNode`）、L1–L3 增量视觉、`13 原语 AtomOp`、五端技术矩阵与 SSE 协议 | `docs/01-architecture-design.md` |
 | 核对 17 条用户端端到端验收用例（`E2E-01`~`E2E-17`）与量化基准 | `docs/02-e2e-test-plan.md` |
-| 了解 6 层机械防回归防线、零开销 `failpoints`、依赖图增量验证与反 God-File 门禁 | `docs/03-engineering-harness.md` |
+| 了解 6 层机械防回归防线、零开销 `failpoints`、依赖图增量验证、反膨胀门禁与减法 Wave | `docs/03-engineering-harness.md` |
 | 提 PR 前高危面自检与独立零共享上下文对抗审查流程 | `.agents/skills/omni-cua-pr-gate/SKILL.md` |
 | 项目总览与一期边界 | `README.md` |
 
@@ -35,11 +35,11 @@
    - **Android 极速通道红线**：**严禁回退使用慢速 `adb shell input`**（机械门禁直接拦截）；
    - **SSE 显式终态铁律**：每条任务流必以 `task_completed` / `task_failed` / `task_cancelled` / `task_stagnated` 之一结束，严禁静默 EOF；
    - **凭据安全**：模型 API Key 仅通过环境变量读取，严禁写入日志、SSE 事件、测试夹具或被 Git 追踪。
-4. **防回归、反假绿、拆单与反 God-File 红线**：
+4. **防回归、反假绿、拆单与反膨胀红线**：
    - **1 Wave = 1 小 PR**：底座重构、单端能力与排障严格拆单；
    - **修 Bug 先红后绿 & 严禁假绿**：严禁未授权删改 `tests/` 断言、添加 `#[ignore]`、或在测试中写条件提前 `return` 软跳过；真机/真模型测试必须经显式 Cargo Feature（如 `--features live-device`）物理隔离；
    - **黑盒端到端真实性**：`tests/acceptance/` 严禁引用内部引擎 crate，必须通过真实二进制/外部接口验证真实输出，并显式对应 `docs/02-e2e-test-plan.md` 中的 `E2E-01`~`E2E-17`；
-   - **模块粒度守卫**：遵守 `scripts/check-file-size.py`（生产文件 ≤ 800 行、测试 ≤ 1200 行、脚本 ≤ 600 行），避免单文件无序膨胀。
+   - **反膨胀与周期性减法 Wave（Deletion PR）**：遵守 `scripts/check-anti-bloat.py`（硬字符上限：`AGENTS.md ≤ 5500`、`omni-cua-pr-gate/SKILL.md ≤ 8000`；单文件：生产 ≤ 800L / 测试 ≤ 1000L / 脚本 ≤ 500L；单函数：测试 ≤ 200L / 生产 ≤ 150L；禁止新增零调用 `pub fn`、同 PR 新旧双轨并存与篡改 `anti-bloat-baseline.json`）；每完成 **3–4 个功能 Wave**（或阶段收口前）专设 1 个 **减法收敛 Wave（`deletion-wave`）**，明确授权删旧层、合夹具与提纯文档，硬验收目标为**同等覆盖率下 `deletions > additions`**。
 
 ## 3. 改动前与完成前检查
 
@@ -52,6 +52,6 @@
   ```bash
   bash scripts/verify-all.sh
   ```
-- **独立对抗审查与透明汇报**：
-  - 机械门禁归零后，按 `.agents/skills/omni-cua-pr-gate/SKILL.md` 启动零共享上下文独立 Red-Team Reviewer；
-  - 汇报时必须分列「① 已实际执行的命令、测试套件与条数」及「② 本环境未覆盖的平台/真机路径与接管方（CI job / 手工真机验收）」，禁止笼统宣称“全绿”。
+- **独立对抗审查、2 轮重设计熔断与透明汇报**：
+  - 机械门禁归零后，按 `.agents/skills/omni-cua-pr-gate/SKILL.md` 启动零共享上下文独立 Red-Team Reviewer；若在架构/并发/状态机/FFI 边界**连续 `BLOCK` 达第 2 轮**，须触发 `STOP_AND_REDESIGN` 推倒简化抽象，严禁补丁叠补丁；
+  - 汇报时必须分列「① 已实际执行的命令、测试套件与条数」「② 本环境未覆盖的平台/真机路径与接管方（CI job / 手工真机验收）」及「③ Red-Team 轮次与结论」，禁止笼统宣称“全绿”。

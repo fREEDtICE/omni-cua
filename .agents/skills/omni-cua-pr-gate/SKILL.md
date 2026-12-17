@@ -1,112 +1,94 @@
 ---
 name: omni-cua-pr-gate
 description: >-
-  Run omni-cua high-risk surface baseline checks, tiered mechanical anti-regression verification,
-  zero-shared-context Red-Team review tailored to cross-platform CUA invariants (OS FFI safety,
-  multi-monitor/DPI/rotation CoordMapper, ActiveState zero-stuck-keys, L2 Prefix KV Cache
-  immutability, SSE terminal events, Local/Remote DeviceNode parity), sibling sweep after fixes,
-  and transparent coverage-boundary reporting before pushing any PR.
+  Run omni-cua high-risk surface baseline checks, tiered mechanical anti-regression & anti-bloat
+  verification, zero-shared-context Red-Team review (with 2-round stop-and-redesign fuse &
+  Deletion Wave protocol) tailored to cross-platform CUA invariants, sibling sweep, and
+  transparent coverage-boundary reporting before pushing any PR.
 ---
 
 # omni-cua Pre-PR Gate & Red-Team Review Runbook
 
-职责明确分层：**一切可机械校验的项全部下沉到本地脚本与 CI**；Red-Team Reviewer 零共享编码上下文，专注架构、并发、OS FFI、安全与端到端语义对抗。
+职责明确分层：**确定性规则全部下沉到本地脚本与 CI**；Red-Team 零共享编码上下文，专注架构、并发、OS FFI、安全、反膨胀与端到端语义对抗。本文受 `scripts/check-anti-bloat.py` 硬字符上限约束（`≤ 8,000` 字符），严禁打补丁式追加，须提纯重写或下沉脚本。
 
 ## Step 0: 高危面基线核对（动工前避坑 / 提 PR 前自检）
 
-先锁定本次变更依赖的 **K0–K2 基准文档与契约**（`docs/00`–`03`、`crates/omni-cua-protocol`、`contracts/`）为只读边界，再对照涉及的高危面逐项核对：
+锁定本次依赖的 **K0–K2 基准文档与契约**（`docs/00`–`03`、`crates/omni-cua-protocol`、`contracts/`）为只读边界，对照涉及高危面核对：
+- **OS FFI / 平台驱动（`capture` / `action`）**：`unsafe` 仅限隔离的 `ffi` 子模块并逐块写明 `// SAFETY:`；权限缺失或 OS 报错结构化上报禁静默吞错/Panic；Android 严禁回退 `adb shell input`。
+- **坐标与几何（`CoordMapper` / `DisplayInfo`）**：覆盖 Retina 2x/3x、Windows `PER_MONITOR_AWARE_V2` 物理虚拟桌面 `0..65535`、副屏负坐标（`origin_x < 0`）、移动端 0/90/180/270° 正立方向一致性；防御 `NaN`/`Inf`/越界与零宽高。
+- **异步取消与防卡键（`ActiveState` / `emergency_stop`）**：跨 `.await` 持有的键位/指针/流/句柄在获取当行绑定 `Drop` 与急停清理；`tokio::select!` 保证 Cancellation Safety；`emergency_stop()` 在 `<50ms` 内按 `ActiveState` 补发全部 `KeyUp`/`PointerUp`；严禁跨 `.await` 持同步锁。
+- **L1/L2 增量视觉与停滞（`TileDiffGate` / `AppendOnlySession`）**：静态前缀禁含时间戳或实时窗口标题，严格 Append-Only；静止期零无效请求；连续 `max_stagnant_steps` 零变化必报 `task_stagnated`（禁误报 `task_completed`）。
+- **流式终态、双模式等价与凭据（`ModelTransport` / `DeviceNode` / `runtime`）**：每条 SSE 流必发且仅发 1 条明确终态禁静默 EOF；`LocalDeviceNode` 与 `RemoteDeviceNode` 行为等价；API Key 仅读环境变量并在日志/SSE/错误文本中按前缀与 `api_key_env` 精确值双重脱敏。
+- **反假绿与反膨胀**：禁 `#[ignore]`、软跳过、绕入口伪造 E2E；遵守 `scripts/check-anti-bloat.py` 全部阈值与单轨替换纪律。
 
-- **OS FFI / 平台原生接口面（`omni-cua-capture` / `omni-cua-action`）**：
-  - 任何 `unsafe` 仅允许位于隔离的 `ffi` 子模块，且每处具备清晰 `// SAFETY:` 证明（指针有效性、生命周期、线程安全、错误处理）；
-  - 权限缺失或 OS API 返回失败必须结构化上报，严禁静默吞错或 Panic；
-  - Android 严禁回退 `adb shell input`。
-- **坐标与几何换算面（`CoordMapper` / `DisplayInfo`）**：
-  - 全面覆盖 Retina 2x/3x（macOS 抓屏物理像素 vs `CGEvent` 逻辑点；iOS WDA 逻辑点）、Windows `PER_MONITOR_AWARE_V2` 与 `0..65535` 虚拟桌面坐标、副屏负坐标（`origin_x < 0`）、移动端 0/90/180/270° 旋转；
-  - `NaN`/`Inf`/越界坐标及零宽高屏幕必有确定性防御，不溢出不 Panic。
-- **异步取消、防卡键与资源清理面（`ActiveState` / `emergency_stop`）**：
-  - 跨 `.await` 持有的按住键位、指针、采集流、Socket/进程句柄必须在获取当行绑定 `Drop` / 急停清理路径；
-  - `tokio::select!` 取消分支保证 Cancellation Safety；`emergency_stop()` 须在 `<50ms` 内清队列并补发所有 `KeyUp`/`PointerUp`；
-  - 严禁跨 `.await` 持同步锁。
-- **L1 增量门控 & L2 Prefix KV Cache 面（`TileDiffGate` / `AppendOnlySession`）**：
-  - 静态前缀严禁混入动态时间戳、实时前台窗口标题或易变字段；历史消息严格 Append-Only（前缀哈希不可变）；
-  - 静止画面不触发无效模型请求；连续 `max_stagnant_steps` 零变化必发 `task_stagnated`（严禁误报 `task_completed`）。
-- **流式传输、SSE 终态与双模式等价面（`ModelTransport` / `DeviceNode` / `runtime`）**：
-  - 每条任务 SSE 流无论正常、失败、取消、断连还是停滞，必发出且仅发出 1 条明确终态事件，严禁静默 EOF；
-  - `LocalDeviceNode` 与 `RemoteDeviceNode` 统一透传 `Vec<AtomOp>` 批次，错误码与行为等价；
-  - 模型 API Key 仅经环境变量读取，严禁进入日志、SSE、错误回执或快照。
-- **测试诚实度与模块化面**：
-  - 严禁新增 `#[ignore]`、条件提前 `return` 软跳过、或绕过真实入口手造内部对象冒充 E2E；
-  - 新增文件与改动文件满足 `scripts/check-file-size.py` 粒度阈值，拒绝 God File。
+## Step 1: 拆单体积、知识层与 Wave 类型自检
 
-## Step 1: 拆单体积与职责纯度自检
-
-1. 检查 `git diff --stat origin/main...HEAD`：确认单 PR 只覆盖 1 个 Wave（或 1 个纯底座重构 / 1 个独立 Bugfix），不混杂排障顺手改业务。
-2. 检查 K0–K4 层级归属：纯 K3 PR 不得顺手改动 `docs/00`–`03`、`crates/omni-cua-protocol/` 或 `contracts/`。
+运行 `git diff --stat origin/main...HEAD` 确认：
+1. **单 Wave 纯度**：仅含 1 个功能 Wave / 1 个底座重构 / 1 个独立 Bugfix / 1 个 **减法收敛 Wave（Deletion PR）**，严禁把排障与业务职责混单。
+2. **K0–K2 只读边界**：纯 K3 PR 严禁反向改动 `docs/00`–`03`、`AGENTS.md`、`crates/omni-cua-protocol/` 或 `contracts/`。
+3. **Deletion Wave 授权边界（PR 标 `deletion-wave` / 本地 `DELETION_WAVE=1`）**：授权删零调用旧层、合并重复测试夹具、拆分大文件、压降 `anti-bloat-baseline.json` 与提纯 K3 文档，硬目标为**同等覆盖率下 `deletions > additions`**；若合并/退役受保护测试，Step 3 必须附《覆盖率等价证明单》。
 
 ## Step 2: 全量机械门禁（零 Warning 归零）
 
-编码中用 `bash scripts/verify-fast.sh` 快速迭代；进入 Red-Team 前必须跑通全量门禁且退出码为 0：
+开发循环跑 `bash scripts/verify-fast.sh`；送入 Red-Team 前必须跑通 T2 全量门禁：
 
 ```bash
 bash scripts/verify-all.sh
 ```
 
-Commit 后、Push 前，再对 `origin/main` 复核一次差量门禁（防止工作区绿、提交后 CI 红）：
+Commit 后、Push 前，再对 `origin/main` 复核差量门禁（Deletion Wave 追加 `--deletion-wave`）：
 
 ```bash
 bash scripts/check-anti-cheat.sh origin/main
+python3 scripts/check-anti-bloat.py --base origin/main
 bash scripts/check-knowledge-layers.sh origin/main
-python3 scripts/check-file-size.py
 ```
 
 ## Step 3: 零共享上下文独立对抗审查（Red-Team Reviewer）
 
-启动零共享编码上下文的只读子代理（Role: `Red-Team PR Reviewer`），**不传编码推导过程**，仅提供：
-1. `AGENTS.md` 及本次触及的 `docs/01`–`03` 对应章节；
-2. `git diff origin/main` 与 `git status --short`（含 untracked 文件）；
-3. **客观范围清单（3 项事实）**：① 当前 Wave 与目标 `E2E-XX` 用例边界；② 知识层级属性（纯 K3 / 独立 K2）；③ 本地已通过的 Step 2 门禁清单。
+启动零共享编码上下文只读子代理（Role: `Red-Team PR Reviewer`），**不传编码推理过程**，仅提供：
+1. `AGENTS.md` 及触及的 `docs/01`–`03` 章节；
+2. `git diff origin/main` 与 `git status --short`（含 untracked）；
+3. **Scope Fact Sheet（零推理污染）**：① Wave 编号/类型（常规 Wave 或 `Deletion Wave`）与目标 `E2E-XX`；② 知识层级属性；③ Step 2 已过门禁；④ **当前审查轮次（`R1` / `R2` / `Redesign-R1`）**。
 
-**调用链穿透要求**：对 diff 中新增/修改的每个公共入口、Trait 实现、FFI 边界或异步任务，向上/向下至少多读 1 跳（caller & callee）后再定性；定性任何 `BLOCK` 前必须确认外层边界（Newtype/类型约束/调用方）确实未拦截。
+**调用链穿透**：对新增/修改的公共入口、Trait 实现、FFI 或异步任务向上/向下至少多读 1 跳（caller & callee）；定性 `BLOCK` 前须确认外层边界（Newtype/类型/调用方）未拦截。
 
-### 必查 7 条硬红线
-0. **知识层级倒挂（K0–K4）**：是否存在为迁就 K3 实现而削弱/倒改 K0–K2 契约或验收标准？
-1. **架构与依赖越界**：是否破坏 `DeviceNode` 窄边界、污染独立层（`protocol`/`action`/`capture`/`model`）、或引入单点能力之外的越界平台职责？
-2. **OS FFI / 坐标 / 急停安全**：是否存在缺少或站不住脚的 `// SAFETY:`、DPI/负坐标/旋转换算缺陷、跨 `.await` 取消导致卡键或资源泄漏、或偷偷回退 `adb shell input`？
-3. **L1/L2 与流式终态不变量**：是否存在破坏 Append-Only 前缀哈希、静止期漏发请求、停滞误报 `task_completed`、或 SSE 静默结束？
-4. **凭据与默认路径诚实度**：是否存在 API Key 进日志/SSE/错误文本、或未连接设备/未配置模型却返回假成功？
-5. **反假绿与真实端到端语义**：是否存在软跳过、弱化断言、绕入口造假对象，或仅测状态码忽略真实动作/画面/事件语义？
-6. **模块膨胀与拆单纪律**：是否存在超出 Wave 范围的改动或把多职责塞进超大单文件？
+### 必查 8 条硬红线（0–7）
+0. **知识层级倒挂（K0–K4）**：严禁为迁就 K3 削弱/倒改 K0–K2 契约或验收标准。
+1. **架构与依赖越界**：禁破坏 `DeviceNode` 窄边界、污染独立层（`protocol`/`action`/`capture`/`model`）或引入越界平台职责。
+2. **OS FFI / 坐标 / 急停安全**：禁缺/虚假 `// SAFETY:`、DPI/负坐标/旋转缺陷、跨 `.await` 取消卡键或资源泄漏、或回退 `adb shell input`。
+3. **L1/L2 与流式终态不变量**：禁破坏 Append-Only 前缀哈希、静止期漏发请求、停滞误报 `task_completed` 或 SSE 静默结束。
+4. **凭据与默认路径诚实度**：禁 API Key 进日志/SSE/错误文本，或未连设备/未配模型返回假成功。
+5. **反假绿与真实端到端语义**：禁软跳过、弱化断言、绕入口造假对象，或仅测状态码忽略真实动作/画面/事件语义；**Deletion Wave** 调整/退役受保护测试缺《覆盖率等价证明单》即 `BLOCK`。
+6. **拆单纪律**：禁超单 Wave 范围顺手改动。
+7. **反膨胀与单轨实现（`docs/03` §3）**：严禁以“虚构向后兼容”在私有 monorepo 留存零调用旧 `pub` 路径或同 PR 新旧双轨并存；严禁往超长测试/生产函数粘贴数百行重复逻辑而不抽夹具；核对 `anti-bloat-baseline.json` 应降未降或规则文档堆砌补丁；Deletion Wave 须同时满足**覆盖率等价 + `deletions > additions`**。
 
-### 裁决协议与反误报铁律
-单轮结论仅允许 **`PASS`** 或 **`BLOCK`**，无“带病放行”通道：
-1. **3 类非法 `BLOCK` 禁区**：
-   - 明确属于后续 Wave / Phase 2（见 `README.md` 与 `docs/01` §1.2）的能力缺口 → 标 `OUT_OF_SCOPE`（记入 `docs/BACKLOG.md`）；
-   - 在纯 K3 PR 中诱导顺手改 K0–K2（若确属底层矛盾，标 `K2_EVOLUTION_REQUIRED` 暂停编码上报拆独立 PR）；
-   - 找不到文档依据也构造不出具体失效路径的纯风格偏好。
-2. **四要素证据格式（Evidence-or-Drop）**：每条 `BLOCK` 必须同时给出：① 精确 `file:line` 与原文摘录；② 违背的规范条文或失效模型；③ 具体触发输入/并发时序；④ 最小复现方式。缺任一项仅标 `QUESTION`。
+### 裁决协议、反误报铁律与「2 轮重设计熔断」
+单轮结论仅限 **`PASS`** 或 **`BLOCK`**（无带病放行）：
+1. **3 类非法 `BLOCK` 禁区**：① 后续 Wave / Phase 2 能力缺口（标 `OUT_OF_SCOPE` 记入 `docs/BACKLOG.md`）；② 纯 K3 PR 中诱导顺手改 K0–K2（确属底层矛盾标 `K2_EVOLUTION_REQUIRED` 暂停上报）；③ 无规范依据也无失效模型的纯风格偏好。
+2. **四要素证据（Evidence-or-Drop）**：每条 `BLOCK` 须齐备「`file:line` 原文 + 违背依据/失效模型 + 可执行触发路径/并发时序 + 最小复现」，缺项降为 `QUESTION`。
 3. **核查证明单（禁止空口 `PASS`）**：
    ```markdown
-   审查对象：Wave / 受审 SHA（或基线 + 工作区补丁）
-   红线核查：实际读过的 file:line（含 caller/callee）→ 对应红线与结论
-   执行记录 [编号]：来源（实跑 / 提交方 / CI）；命令或 CI job；套件、条数与结果（未跑写「未跑」）
-   E2E 覆盖卡：推进或闭环的 E2E-XX（见 docs/02）→ 本次证据实际覆盖的边界（单测/集成/黑盒/真机）
+   审查对象：Wave / 类型 / 轮次（R1|R2|Redesign-R1）与受审 SHA
+   红线核查：实读 file:line（含 caller/callee）→ 红线 0–7 结论（含反膨胀/双轨核查）
+   执行记录 [编号]：来源（实跑 / 提交方 / CI）；命令或 CI job；套件与条数（未跑写「未跑」）
+   E2E 覆盖卡 / 等价证明卡：目标 E2E-XX → 实证边界（Deletion Wave 逐项列「删减/合并项 → 等价覆盖锚点」）
    输入→输出数据流：入口输入 → 转换/编排 → 执行/模型边界 → 最终事件/设备状态（附 file:line 与实跑/源码标注）
    未覆盖边界：缺失平台/真机/模型路径及接管方
    ```
-4. **`BLOCK` 的 4 条唯一合法出口（1 轮反证闭环 + 僵持升人工）**：
-   - **`FIXED`**：先写复现测试看红（Red），修复转绿（Green），执行下方同类横扫与 Step 2，再复审至 `PASS`；
-   - **`DISMISSED_FALSE_POSITIVE`**：构造精确《反证包》（上游拦截 `file:line`/类型约束/命令输出）交原 Reviewer 做且仅做 1 轮复核，获显式撤回方生效；
-   - **`OUT_OF_SCOPE_LOGGED`**：引用 `docs/01` §1.2 或 `README.md` 边界经 Reviewer 1 轮确认后记入 `docs/BACKLOG.md`；
-   - **`DISPUTED` / `K2_EVOLUTION_REQUIRED`**：1 轮复核仍分歧或属底层规范冲突时，停止推送，并排呈现双方锚点交用户裁决。
+4. **4 条唯一合法出口（1 轮反证闭环 + 僵持升人工）**：`FIXED`（先红后绿 → 同类横扫 → 重跑 Step 2 → 复审 `PASS`）、`DISMISSED_FALSE_POSITIVE`（《反证包》交原 Reviewer 仅 1 轮复核撤回）、`OUT_OF_SCOPE_LOGGED`（1 轮确认后记 `docs/BACKLOG.md`）、`DISPUTED` / `K2_EVOLUTION_REQUIRED`（停推升人工裁决）。
+5. **2 轮 Red-Team「停下来重设计」熔断（`STOP_AND_REDESIGN`）**：
+   - 同一 PR 连续 **`BLOCK` 至第 2 轮（`R2 BLOCK`）**且涉及架构/并发/状态机/FFI 边界（尤其 R2 缺陷由 R1 补丁新引入）时，Reviewer 须标 **`BLOCK (STOP_AND_REDESIGN_REQUIRED)`**；
+   - **禁止直接进入 R3 补丁叠加**：主 Agent 须先写《重设计备忘录》（初版边界错因 + 更简抽象/单一原子入口方案，目标净 diff 小于 R2 补丁栈）再推倒简化重写（重审标 `Redesign-R1`），若简化需演进 K0–K2 则暂停升级人工（`REDESIGN_ESCALATED`）；
+   - **非阻塞 `NOTE` 克制**：修复 `BLOCK` 时严禁顺手塞入大体积非阻塞 `NOTE` 放大变更面（除非 `<10` 行且零新边界，否则记 `docs/BACKLOG.md` 或留待 Deletion Wave）。
 
-### 修复 `BLOCK` 后的同类横扫（Sibling Sweep）
-每修完 1 条证实的 `BLOCK`：
-1. 用 `rg` 横扫全仓兄弟平台/驱动/枚举分支（例如修 macOS `CoordMapper` 必扫 Win/Linux/Android/iOS；修 DeepSeek 适配必扫 Qwen/BYOM；修 `LocalDeviceNode` 必扫 `RemoteDeviceNode`）；
-2. 重跑 `bash scripts/verify-all.sh` 确认零告警后再提交复审。
+### 同类横扫 & 周期性收敛
+- **同类横扫**：修完 `BLOCK` 后用 `rg` 横扫全仓兄弟平台/驱动/枚举分支（macOS/Win/Linux/Android/iOS、DeepSeek/Qwen/BYOM、Local/Remote），重跑 `verify-all.sh` 后送复审。
+- **周期性减法 Wave**：每完成 **3–4 个功能 Wave**（或阶段收口前）执行只读主链路穿透审计并安排 1 个 **Deletion Wave PR** 集中清债。
 
 ## Step 4: 透明边界汇报模板
 
-向用户汇报 PR 就绪状态时，分三段清晰输出（禁止笼统宣称“全绿”）：
-1. **已实际执行且通过的门禁**：精确命令、套件与通过条数（仅计本次受审版本）；
-2. **本环境未覆盖的路径与接管方**：如未在本地运行的 Windows/Linux/Android/iOS 真机或 `--features live-device` / `--features live-model` 路径，指明由哪个 CI job 或人工真机验收接管；
-3. **Red-Team 独立审查结论**：最终状态 + 核查证明单 + `FIXED` / `DISMISSED_FALSE_POSITIVE` / `OUT_OF_SCOPE_LOGGED` / `DISPUTED` 逐项清单。
+分三段输出（禁笼统宣称“全绿”）：
+1. **已实际执行通过的门禁**：精确命令、CI job、套件与通过条数（仅计本次受审版本）；
+2. **本环境未覆盖路径与接管方**：未在本地运行的跨 OS / 真机 / 真模型路径及对应 CI job 或手工验收方；
+3. **Red-Team 独立审查结论**：最终状态、审查轮次（含是否触发 `STOP_AND_REDESIGN`）、核查证明单与 `FIXED` / `DISMISSED_FALSE_POSITIVE` / `OUT_OF_SCOPE_LOGGED` / `DISPUTED` / `REDESIGN_ESCALATED` 清单。
