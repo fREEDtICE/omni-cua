@@ -135,21 +135,26 @@ def is_forwarded_meta_at(inner: list[Tok], off: int, arm_fwd: list[tuple[int, in
 
 
 def _preceded_by_metavar_or_rep(rhs: list[Tok], idx: int, tt_names: set[str] | None = None) -> bool:
-    p = idx - 2 if (idx >= 2 and rhs[idx - 1][1] == "!") else idx - 1
-    if p < 1:
+    cur = idx
+    while True:
+        p = cur - 2 if (cur >= 2 and rhs[cur - 1][1] == "!") else cur - 1
+        if p < 1:
+            return False
+        if rhs[p][0] == "ID" and is_metavar(rhs, p - 1):
+            return tt_names is None or rhs[p][1] in tt_names
+        if rhs[p][1] in ("*", "+", "?") and (rhs[p - 1][1] == ")" or (p >= 2 and rhs[p - 2][1] == ")")):
+            close_p = p - 1 if rhs[p - 1][1] == ")" else p - 2
+            depth, q = 1, close_p - 1
+            while q >= 0 and depth > 0:
+                depth += (rhs[q][1] == ")") - (rhs[q][1] == "(")
+                q -= 1
+            open_p = q + 1
+            if tt_names is None or any(is_metavar(rhs, j) and j + 1 < close_p and rhs[j + 1][1] in tt_names for j in range(open_p, close_p)):
+                return True
+            if rhs[p][1] in ("*", "?") and open_p >= 1 and rhs[open_p - 1][1] == "$":
+                cur = open_p - 1
+                continue
         return False
-    if rhs[p][0] == "ID" and is_metavar(rhs, p - 1):
-        return tt_names is None or rhs[p][1] in tt_names
-    if rhs[p][1] in ("*", "+", "?") and (rhs[p - 1][1] == ")" or (p >= 2 and rhs[p - 2][1] == ")")):
-        if tt_names is None:
-            return True
-        close_p = p - 1 if rhs[p - 1][1] == ")" else p - 2
-        depth, q = 1, close_p - 1
-        while q >= 0 and depth > 0:
-            depth += (rhs[q][1] == ")") - (rhs[q][1] == "(")
-            q -= 1
-        return any(is_metavar(rhs, j) and j + 1 < close_p and rhs[j + 1][1] in tt_names for j in range(max(0, q + 1), close_p))
-    return False
 
 
 def _rhs_has_hash_metavar(rhs: list[Tok]) -> bool:
@@ -210,7 +215,7 @@ def _args_have_suspicious_attr_tokens(args: list[Tok], check_lint: bool, check_i
         if tok[0] != "ID":
             continue
         nm = norm_ident(tok[1])
-        if check_ignore and nm == "ignore":
+        if check_ignore and nm == "ignore" and not (k > 0 and args[k - 1][1] in ("let", "mut", "ref", ".", ":")):
             hits.append("ignore")
         if check_lint and nm in ("allow", "expect") and k + 1 < n and args[k + 1][1] == "(":
             if _args_have_forbidden_lint(args[k + 2 : skip_pair(args, k + 1) - 1]):
@@ -218,9 +223,9 @@ def _args_have_suspicious_attr_tokens(args: list[Tok], check_lint: bool, check_i
     return hits
 
 
-def _collect_use_imported_names(toks: list[Tok]) -> set[str]:
+def _collect_use_imported_names(toks: list[Tok]) -> tuple[set[str], bool]:
     imported: set[str] = set()
-    i, n = 0, len(toks)
+    has_glob, i, n = False, 0, len(toks)
     while i < n:
         if toks[i][1] == "use":
             if i + 1 < n and toks[i + 1][1] == "<":
@@ -230,13 +235,15 @@ def _collect_use_imported_names(toks: list[Tok]) -> set[str]:
             while end < n and toks[end][1] != ";":
                 end = skip_pair(toks, end) if toks[end][1] in PAIRS else end + 1
             for k in range(i + 1, min(end, n)):
-                if toks[k][0] == "ID" and toks[k][1] not in RUST_STRICT_KWS:
+                if toks[k][1] == "*":
+                    has_glob = True
+                elif toks[k][0] == "ID" and toks[k][1] not in RUST_STRICT_KWS:
                     if k + 1 >= min(end, n) or toks[k + 1][1] in (",", "}", ";"):
                         imported.add(norm_ident(toks[k][1]))
             i = end + 1
             continue
         i += 1
-    return imported
+    return imported, has_glob
 
 
 def has_test_attr_in_args(args: list[Tok], aliases: set[str] | None = None) -> bool:
@@ -272,8 +279,8 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
     toks = tokenize_rust(masked)
     defs = iter_macro_rules_defs(toks)
     lhs_ranges, arm_fwd = macro_lhs_and_forwarded_spans(toks)
-    imported_names = _collect_use_imported_names(toks)
-    local_macros = {name for name, *_ in defs if name} - imported_names
+    imported_names, has_glob_use = _collect_use_imported_names(toks)
+    local_macros = set() if has_glob_use else ({name for name, *_ in defs if name} - imported_names)
     splice_macros = _expand_alias_closure(
         {
             name

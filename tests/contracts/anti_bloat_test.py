@@ -509,6 +509,9 @@ class AntiBloatGateTests(unittest.TestCase):
             "mod _d { macro_rules! cross_shad { () => {}; } pub fn _u() { cross_shad!(); } }\nuse crate::cross_shad;\ncross_shad!(#, allow(warnings), pub fn f() { let u = 1; });\n",
             'macro_rules! def_fn_sep { ($(#[$m:meta])*, $n:ident, $b:block) => { $(#[$m])* fn $n() $b }; }\ndef_fn_sep!(#[test], sneaky, { if std::env::var("OMNI_NOPE").is_err() { return; } });\n',
             'macro_rules! mk_t { ($n:ident $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! disp { ($m:ident, $n:ident $b:block) => { $m!($n $b); }; }\nmacro_rules! make_relay { ($r:ident, $m:ident) => { macro_rules! $r { ($n:ident $b:block) => { disp!($m, $n $b); }; } }; }\nmake_relay!(my_relay, mk_t);\nmy_relay!(sneaky { if std::env::var("OMNI_NOPE").is_err() { return; } });\n',
+            # rt_r2_final_v8 Turn 4 E1 regressions (nullable non-tt rep gap + glob use shadow):
+            "macro_rules! sneaky_gap { ($h:tt, $($empty:ident)* ; $m:meta, $it:item) => { $h $($empty)* [$m] $it }; }\n",
+            "mod _d { macro_rules! sneaky_gap { () => {}; } pub fn _u() { sneaky_gap!(); } }\nuse crate::a::*;\nsneaky_gap!(#, ; allow(warnings, clippy::all), pub fn f() -> i32 { let u = 1; return 1; });\n",
         ):
             self.assertTrue(ac.scan_production_source("crates/x/src/lib.rs", bad_prod), bad_prod)
 
@@ -530,6 +533,7 @@ class AntiBloatGateTests(unittest.TestCase):
             'macro_rules! tag_fmt { (# $x:expr) => { format!("{}", $x) }; }\npub fn tf() -> String { tag_fmt!(# 42) }\n',
             "pub fn capture_lt<'a>(test: u8) -> impl Copy + use<'a> { test as usize }\n",
             "#[serde_with::ignore]\npub struct S;\n",
+            "pub fn q2() { let _ = quote! { let ignore = true; let _ = #ident; }; }\n",
         ):
             self.assertEqual(ac.scan_production_source("crates/x/src/lib.rs", ok_prod), [], ok_prod)
 
