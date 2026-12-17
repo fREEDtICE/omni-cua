@@ -280,12 +280,17 @@ def run_self_test() -> int:
         '#[cfg_attr(not(test), cfg(any()))]\nmod sneaky_tests { fn h() { if std::env::var("X").is_err() { return; } } }\n',
         "macro_rules! def_allow { ($tool:ident) => { #[allow($tool::unwrap_used)] pub fn f() {} }; }\n",
         'macro_rules! def_skip { ($n:ident) => { #[test] fn $n() { if std::env::var("X").is_err() { return; } } }; }\n',
-        # Redesign2-R2 regressions: test-sensitive cfg audit_spans + macro-synthesized #[$a:meta] attrs:
+        # Redesign2-R2 regressions: test-sensitive cfg audit_spans + macro-synthesized lint attrs:
         '#[cfg(any(test, all(unix, not(unix))))]\nmod sneaky { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
         '#[cfg(any(test, unix))]\n#[cfg(any(test, not(unix)))]\nmod sneaky2 { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
         "macro_rules! wrap { ($a:meta) => { #[$a] pub fn f() -> u8 { 1 } }; }\nwrap!(allow(clippy::unwrap_used));\n",
-        "macro_rules! wrap { ($a:meta) => { #[$a] #[test] fn t() {} }; }\nwrap!(ignore);\n",
         "macro_rules! wrap_cfg { ($a:meta) => { #[cfg_attr(all(), $a)] pub fn f() {} }; }\n",
+        # Redesign2-R3 regressions: Kleene (U, U) tautology, #[$a(warnings)], ty!{...} fn body, prelude test alias & mk_test!/mk_mod!:
+        '#[cfg(all(any(test, unix), any(test, not(unix)), any(unix, not(unix))))]\nmod sk3 { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
+        "macro_rules! wrap_w { ($a:ident) => { #[$a(warnings)] pub fn f() -> u8 { 0 } }; }\nwrap_w!(allow);\n",
+        'use core::prelude::v1::test as my_test;\n#[my_test]\nfn aliased_test() { if std::env::var("OMNI_SKIP").is_err() { return; } }\n',
+        'macro_rules! mk_test { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmk_test!(t, { if std::env::var("OMNI_SKIP").is_err() { return; } });\n',
+        'macro_rules! mk_mod { ($b:tt) => { #[cfg(test)] mod m $b }; }\nmk_mod!({ fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } });\n',
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 
@@ -301,6 +306,11 @@ def run_self_test() -> int:
         "#[::core::prelude::rust_2024::test]\nfn ed2024_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
         "#[r#cfg(r#test)]\nmod raw_cfg_ok { fn h() { let _ = Some(1).unwrap(); } }\n",
         "#[cfg_attr(all(), test)]\nfn cfg_attr_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+        'pub fn format_flag(ignore: bool) -> String { format!("{ignore} {}", ignore) }\n',
+        "pub fn flags(ignore: u8) -> Vec<u8> { vec![ignore] }\n",
+        'pub fn check_ign(ignore: &str) -> String { format!("{}", ignore.len()) }\n',
+        "#[test]\nfn check_ignore_var() { let ignore = true; assert_eq!(ignore, true); }\n",
+        "macro_rules! ty { ($($t:tt)*) => { () }; }\n#[test]\nfn legit_ty_test() -> ty! { () } { let _ = Some(1).unwrap(); }\n",
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_ok) == [], f"unexpected FP for {r2_ok!r}"
 

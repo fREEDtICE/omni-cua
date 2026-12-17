@@ -19,6 +19,11 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from rust_attrs import (  # noqa: E402
+    collect_test_attr_aliases,
+    collect_test_macro_names,
+    is_alias_test_attr,
+)
 from rust_lexer import (  # noqa: E402
     PAIRS,
     RUST_STRICT_KWS,
@@ -63,6 +68,9 @@ def _scan_fn_end(toks: list[Tok], fn_idx: int, limit: int) -> int:
     while k < limit:
         t = toks[k][1]
         if t == "{":
+            if k >= 2 and toks[k - 1][1] == "!" and toks[k - 2][0] == "ID":
+                k = min(limit, skip_pair(toks, k))
+                continue
             return min(limit, skip_pair(toks, k))
         if t == ";":
             return k + 1
@@ -85,6 +93,9 @@ def _scan_header_to_body_or_semi(toks: list[Tok], k: int, limit: int) -> tuple[i
     while k < limit:
         t = toks[k][1]
         if t == "{":
+            if k >= 2 and toks[k - 1][1] == "!" and toks[k - 2][0] == "ID":
+                k = min(limit, skip_pair(toks, k))
+                continue
             return k, min(limit, skip_pair(toks, k))
         if t == ";":
             return -1, k + 1
@@ -286,8 +297,24 @@ def _skip_fn_mods_forward(toks: list[Tok], k: int, limit: int) -> int:
     return k
 
 
-def _iter_possible_test_fns(toks: list[Tok]) -> list[tuple[str, int, int, int]]:
-    """Return `(fn_name, attr_start_off, sig_start_off, end_off)` for all `#[test]` / `#[cfg_attr(..., test)]` fns."""
+def _iter_test_macro_calls(toks: list[Tok], test_macros: set[str]) -> list[tuple[str, int, int]]:
+    if not test_macros:
+        return []
+    calls, i, n = [], 0, len(toks)
+    while i + 2 < n:
+        if toks[i][0] == "ID" and norm_ident(toks[i][1]) in test_macros and toks[i + 1][1] == "!" and toks[i + 2][1] in PAIRS:
+            if not (i >= 2 and toks[i - 2][1] == "macro_rules" and toks[i - 1][1] == "!"):
+                end = skip_pair(toks, i + 2)
+                calls.append((norm_ident(toks[i][1]), toks[i][2], toks[end - 1][3]))
+                i = end
+                continue
+        i += 1
+    return calls
+
+
+def _iter_possible_test_fns(toks: list[Tok], aliases: set[str] | None = None) -> list[tuple[str, int, int, int]]:
+    """Return `(fn_name, attr_start_off, sig_start_off, end_off)` for all `#[test]` / aliased / `cfg_attr` test fns."""
+    al = aliases or set()
     found: list[tuple[str, int, int, int]] = []
     i, n = 0, len(toks)
     while i < n:
@@ -295,7 +322,7 @@ def _iter_possible_test_fns(toks: list[Tok]) -> list[tuple[str, int, int, int]]:
             chain = scan_attr_chain(toks, i)
             if chain is not None:
                 attrs, cur = chain
-                if any(classify_attr(a)[2] for a in attrs):
+                if any(classify_attr(a)[2] or is_alias_test_attr(a, al) for a in attrs):
                     k = _skip_fn_mods_forward(toks, cur, n)
                     matched = _match_fn_name(toks, k + 1, n) if (k < n and toks[k][1] == "fn") else None
                     if matched is not None:
@@ -316,9 +343,13 @@ def _collect_test_spans(masked: str) -> tuple[list[tuple[int, int]], list[tuple[
     audit_spans: list[tuple[int, int]] = []
     file_span = (toks[0][2], toks[-1][3]) if toks else None
     _walk_items(toks, 0, len(toks), strict_spans, audit_spans, file_span)
-    for _, attr_s, _, end_o in _iter_possible_test_fns(toks):
+    aliases = collect_test_attr_aliases(toks)
+    for _, attr_s, _, end_o in _iter_possible_test_fns(toks, aliases):
         if not any(es <= attr_s and end_o <= ee for es, ee in audit_spans):
             audit_spans.append((attr_s, end_o))
+    for _, cs, ce in _iter_test_macro_calls(toks, collect_test_macro_names(toks)):
+        if not any(es <= cs and ce <= ee for es, ee in audit_spans):
+            audit_spans.append((cs, ce))
     return strict_spans, audit_spans
 
 
@@ -357,13 +388,19 @@ def split_prod_and_cfg_test(code: str) -> tuple[str, list[tuple[int, str]]]:
 
 
 def extract_oversized_tests(rel: str, clean_lines: list[str], line_cap: int) -> list[tuple[str, int]]:
-    """Return `(rel::fn_name, span_lines)` for every `#[test]` / `#[tokio::test]` / `#[cfg_attr(..., test)]` fn > `line_cap`."""
+    """Return `(rel::fn_name, span_lines)` for every `#[test]` / aliased / macro-generated test > `line_cap`."""
     masked = "\n".join(clean_lines)
+    toks = tokenize_rust(masked)
     results: list[tuple[str, int]] = []
-    for name, _, s_off, e_off in _iter_possible_test_fns(tokenize_rust(masked)):
+    for name, _, s_off, e_off in _iter_possible_test_fns(toks, collect_test_attr_aliases(toks)):
         span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
         if span > line_cap:
             results.append((f"{rel}::{name}", span))
+    for mac, s_off, e_off in _iter_test_macro_calls(toks, collect_test_macro_names(toks)):
+        span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
+        if span > line_cap:
+            line = masked.count("\n", 0, s_off) + 1
+            results.append((f"{rel}::{mac}!@L{line}", span))
     return results
 
 

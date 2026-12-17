@@ -38,8 +38,15 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Strict Clippy & Cargo Manifest Lints (default + feature matrix)
+      - name: Strict Clippy & Cargo Manifest Lints (default + feature matrix + prod -F forbid)
         run: |
+          PROD_FORBID_LINTS=(
+            -F clippy::unwrap_used -F clippy::expect_used -F clippy::panic -F clippy::todo
+            -F clippy::unimplemented -F clippy::dbg_macro -F clippy::undocumented_unsafe_blocks
+            -F clippy::await_holding_lock
+          )
+          cargo clippy --workspace --lib --bins -- -D warnings "${PROD_FORBID_LINTS[@]}"
+          cargo clippy --workspace --lib --bins --features failpoints -- -D warnings "${PROD_FORBID_LINTS[@]}"
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features failpoints --all-targets -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
@@ -68,8 +75,17 @@ jobs:
           cargo test -p omni-cua-harness-tests --test failpoints
           cargo test -p omni-cua-harness-tests --test acceptance_blackbox
 
-      - name: Deterministic failpoints injection suite
-        run: cargo test -p omni-cua-harness-tests --features failpoints --test failpoints -- --test-threads=1
+      - name: Deterministic failpoints injection suite & macro-expanded zero-#[ignore] lock
+        run: |
+          cargo test -p omni-cua-harness-tests --features failpoints --test failpoints -- --test-threads=1
+          for feat_args in "" "--features failpoints"; do
+            ignored_tests="$(cargo test --workspace --all-targets ${feat_args} -- --ignored --list | grep -E ': test$' || true)"
+            if [[ -n "${ignored_tests}" ]]; then
+              echo "[FAIL] Macro-expanded #[ignore] tests detected (${feat_args:-default}):" >&2
+              echo "${ignored_tests}" >&2
+              exit 1
+            fi
+          done
 
       - name: Anti-cheat self-test & static scan (push & PR)
         run: |

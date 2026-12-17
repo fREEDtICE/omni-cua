@@ -320,6 +320,12 @@ class AntiBloatGateTests(unittest.TestCase):
                         "pub fn after_ge_generic_dead() -> u32 { 10 }\n",
                         "macro_rules! def_big_prod { ($n:ident) => { pub fn $n() {\n" + ("    let _ = 1;\n" * 155) + "} }; }\n",
                         "macro_rules! def_big_test { ($n:ident) => { #[test] fn $n() {\n" + ("    let _ = 1;\n" * 205) + "} }; }\n",
+                        "macro_rules! ty { ($($t:tt)*) => { () }; }\n",
+                        "pub fn giant_ty_macro() -> ty! { () } {\n" + ("    let _ = 1;\n" * 155) + "}\n",
+                        "pub fn giant_where_macro() where ty! { u8 }: Copy {\n" + ("    let _ = 1;\n" * 155) + "}\n",
+                        "use core::prelude::v1::test as my_test;\n#[my_test]\nfn big_aliased_test() {\n" + ("    let _ = 1;\n" * 205) + "}\n",
+                        "macro_rules! mk_test { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\n",
+                        "mk_test!(big_macro_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "#[cfg(not(test))]",
                         "pub fn prod_only_dead() -> u32 { 7 }",
                         "#[cfg(not(all(test, unix)))]",
@@ -353,6 +359,10 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("crates/omni-cua-action/src/drv.rs::after_ge_generic_dead", joined)
             self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/drv.rs::$n", joined)
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::$n", joined)
+            self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/drv.rs::giant_ty_macro", joined)
+            self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/drv.rs::giant_where_macro", joined)
+            self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::big_aliased_test", joined)
+            self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::mk_test!", joined)
             self.assertIn("crates/omni-cua-action/src/drv.rs::nested_not_prod_dead", joined)
             self.assertNotIn("used_fn", joined)
             self.assertNotIn("test_only_helper", joined)
@@ -443,6 +453,10 @@ class AntiBloatGateTests(unittest.TestCase):
         self.assertTrue(any("scripts/check-anti-bloat.py" in l and "--base" in l for l in c_lines))
         self.assertTrue(any("DELETION_WAVE:" in l and "deletion-wave" in l for l in c_lines))
         self.assertTrue(any("ALLOW_PROTECTED_TEST_EDIT:" in l and "deletion-wave" in l for l in c_lines))
+        self.assertTrue(any("-F clippy::unwrap_used" in l for l in va_lines))
+        self.assertTrue(any("-F clippy::unwrap_used" in l for l in c_lines))
+        self.assertTrue(any("--ignored --list" in l for l in va_lines))
+        self.assertTrue(any("--ignored --list" in l for l in c_lines))
 
 
 if __name__ == "__main__":
