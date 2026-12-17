@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test suite for scripts/check-anti-bloat.py, scripts/rust_lexer.py, and CI/verify wiring."""
+"""Self-test suite for scripts/check-anti-bloat.py, scripts/rust_lexer.py, scripts/rust_syntax.py, and CI/verify wiring."""
 
 from __future__ import annotations
 
@@ -207,6 +207,9 @@ class AntiBloatGateTests(unittest.TestCase):
                     "# [test]",
                     "fn spaced_attr_test_giant() {",
                     body,
+                    "#[cfg_attr(all(), test)]",
+                    "fn cfg_attr_test_giant() {",
+                    body,
                 ]
             )
             write_file(tmp, "tests/invariants/attrs.rs", src)
@@ -219,6 +222,7 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("tests/invariants/attrs.rs::inline_attr_giant", joined)
             self.assertIn("tests/invariants/attrs.rs::stacked_same_line_test_giant", joined)
             self.assertIn("tests/invariants/attrs.rs::spaced_attr_test_giant", joined)
+            self.assertIn("tests/invariants/attrs.rs::cfg_attr_test_giant", joined)
 
     def test_const_blocks_cfg_disjunctions_and_same_line_attrs_cannot_bypass_prod_gates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -239,9 +243,11 @@ class AntiBloatGateTests(unittest.TestCase):
                     '#[cfg(test = "x")]',
                     "pub fn cfg_kv_prod_dead() -> i32 { 2 }",
                     "#[cfg(test)] fn _t() {} pub fn same_line_after_cfg_test_dead() -> i32 { 3 }",
+                    "pub fn r#match() -> i32 { let r = 1; r }",
                 ]
             ) + "\n"
             write_file(tmp, "crates/omni-cua-action/src/sneaky.rs", src)
+            write_file(tmp, "tests/invariants/r_var.rs", "fn u() { let r = 0; let _ = r; }\n")
             bp = empty_baseline(tmp)
             code, errs, _ = ab.evaluate(tmp, bp)
             self.assertEqual(code, 1)
@@ -254,6 +260,7 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn(
                 "NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::same_line_after_cfg_test_dead", joined
             )
+            self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::r#match", joined)
 
     def test_zero_caller_pub_fn_catches_reexported_self_recursive_and_cfg_not_test_dead_fns(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -329,9 +336,9 @@ class AntiBloatGateTests(unittest.TestCase):
                 any("DUAL-TRACK VIOLATION" in e and "dispatch_atoms_with_epoch" in e for e in errs), errs
             )
 
-            # Thin delegating wrapper (<=12L calling new fn, including [T; N] signature & turbofish) is allowed
+            # Thin delegating wrapper (<=12L calling new fn, including [T; N] signature & array turbofish) is allowed
             thin = (
-                "pub fn dispatch_atoms<T>(x: [u8; 32]) -> i32 {\n    dispatch_atoms_with_epoch::<T>(x)\n}\n"
+                "pub fn dispatch_atoms<T>(x: [u8; 32]) -> i32 {\n    dispatch_atoms_with_epoch::<[u8; 32]>(x)\n}\n"
                 "pub fn dispatch_atoms_with_epoch<T>(x: [u8; 32]) -> i32 {\n    x[0] as i32\n}\n"
             )
             write_file(tmp, "crates/omni-cua-action/src/drv.rs", thin)

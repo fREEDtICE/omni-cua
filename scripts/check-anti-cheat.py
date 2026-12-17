@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Upgraded mechanical anti-cheat & static guardrail scanner for omni-cua.
 
-Reuses `scripts/rust_lexer.py` (single source of truth for Rust comment/literal/cfg-test
-lexing) to enforce:
+Reuses `scripts/rust_lexer.py` + `scripts/rust_syntax.py` (single source of truth for Rust lexing & cfg/test syntax) to enforce:
   1. Zero production lint bypasses (`#![allow]`, `#[expect]`, `cfg_attr`), `.unwrap()`/`.expect()`,
      or Android `adb shell input` / chained `.arg("shell").arg("input")` fallbacks.
   2. Zero `#[ignore]` / `#[cfg_attr(..., ignore)]` or env/path soft-skips across `tests/`,
@@ -26,7 +25,8 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from rust_lexer import split_prod_and_cfg_test, strip_rust_comments  # noqa: E402
+from rust_lexer import strip_rust_comments  # noqa: E402
+from rust_syntax import split_prod_and_cfg_test  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,17 +65,18 @@ def _line_no(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def _scan_test_fragment(rel_path: str, cleaned: str, base_line: int = 1) -> list[str]:
+def _scan_test_fragment(rel_path: str, cleaned: str, base_line: int = 1, include_global: bool = True) -> list[str]:
     errors: list[str] = []
-    masked = strip_rust_comments(cleaned, mask_literals=True)
-    for m in IGNORE_ATTR_RE.finditer(masked):
-        line = base_line + _line_no(masked, m.start()) - 1
-        errors.append(f"{rel_path}:{line}: forbidden #[ignore] attribute")
-    for m in SOFT_SKIP_MSG_RE.finditer(cleaned):
-        line = base_line + _line_no(cleaned, m.start()) - 1
-        errors.append(
-            f"{rel_path}:{line}: forbidden silent soft-skip message (use explicit Cargo feature)"
-        )
+    if include_global:
+        masked = strip_rust_comments(cleaned, mask_literals=True)
+        for m in IGNORE_ATTR_RE.finditer(masked):
+            line = base_line + _line_no(masked, m.start()) - 1
+            errors.append(f"{rel_path}:{line}: forbidden #[ignore] attribute")
+        for m in SOFT_SKIP_MSG_RE.finditer(cleaned):
+            line = base_line + _line_no(cleaned, m.start()) - 1
+            errors.append(
+                f"{rel_path}:{line}: forbidden silent soft-skip message (use explicit Cargo feature)"
+            )
     for m in SOFT_SKIP_RETURN_RE.finditer(cleaned):
         line = base_line + _line_no(cleaned, m.start()) - 1
         errors.append(
@@ -86,7 +87,9 @@ def _scan_test_fragment(rel_path: str, cleaned: str, base_line: int = 1) -> list
 
 def scan_production_source(rel_path: str, text: str) -> list[str]:
     errors: list[str] = []
-    prod_cleaned, cfg_test_blocks = split_prod_and_cfg_test(text)
+    full_cleaned = strip_rust_comments(text, mask_literals=False)
+    full_masked = strip_rust_comments(text, mask_literals=True)
+    prod_cleaned, test_blocks = split_prod_and_cfg_test(text)
     prod_masked = strip_rust_comments(prod_cleaned, mask_literals=True)
 
     for m in LINT_BYPASS_RE.finditer(prod_masked):
@@ -100,8 +103,16 @@ def scan_production_source(rel_path: str, text: str) -> list[str]:
         line = _line_no(prod_cleaned, m.start())
         errors.append(f"{rel_path}:{line}: forbidden slow 'adb shell input' fallback in production code")
 
-    for start_line, block in cfg_test_blocks:
-        errors.extend(_scan_test_fragment(rel_path, block, base_line=start_line))
+    # Scan entire file for #[ignore] and silent soft-skip messages (catches bare #[test] & cfg_attr indirection)
+    for m in IGNORE_ATTR_RE.finditer(full_masked):
+        line = _line_no(full_masked, m.start())
+        errors.append(f"{rel_path}:{line}: forbidden #[ignore] attribute")
+    for m in SOFT_SKIP_MSG_RE.finditer(full_cleaned):
+        line = _line_no(full_cleaned, m.start())
+        errors.append(f"{rel_path}:{line}: forbidden silent soft-skip message (use explicit Cargo feature)")
+    # Scan all cfg(test) blocks + bare #[test]/#[cfg_attr(..., test)] functions for env/path early-return soft-skips
+    for start_line, block in test_blocks:
+        errors.extend(_scan_test_fragment(rel_path, block, base_line=start_line, include_global=False))
 
     return errors
 
@@ -185,7 +196,11 @@ def scan_tracked_and_staged_secrets() -> list[str]:
 def scan_deleted_assertions(base_ref: str | None) -> list[str]:
     if os.environ.get("ALLOW_PROTECTED_TEST_EDIT") == "1":
         return []
-    diff_range = [f"{base_ref}...HEAD"] if base_ref else ["HEAD"]
+    if base_ref:
+        mb = git_run(["merge-base", base_ref, "HEAD"]).strip() or base_ref
+        diff_range = [mb]
+    else:
+        diff_range = ["HEAD"]
     diff_text = git_run(["diff", *diff_range, "--", "tests/"])
     if re.search(r"^-.*(?:assert!|assert_eq!|assert_ne!|prop_assert)", diff_text, re.MULTILINE):
         return [
@@ -234,12 +249,33 @@ def run_self_test() -> int:
         errs_r1 = scan_production_source("crates/x/src/lib.rs", prod_cfg)
         assert errs_r1, f"expected violation for {prod_cfg!r}"
 
-    # Verify #[cfg(test)] fn with multi-bound `where` clause (containing top-level `,`) still masks cleanly.
-    where_cfg_test = (
-        "#[cfg(test)]\n"
-        "fn test_where<T, U>() where T: Clone, U: Copy { let _ = Some(1).unwrap(); }\n"
-    )
-    assert scan_production_source("crates/x/src/lib.rs", where_cfg_test) == []
+    # 1c. R2 regressions: expression `<` in match guards / const-block `if`, bare #[test] & #[cfg_attr(all(), cfg(test))]
+    for r2_bad in (
+        "pub fn evil_match(x: i32) -> i32 { match x { #[cfg(test)] n if n < 10 => 1, _ => Some(2).unwrap(), } }\n",
+        "pub fn evil_const_pat(x: i32) -> i32 { match x { #[cfg(test)] const { 1 } => 0, _ => Some(2).unwrap(), } }\n",
+        "pub fn evil_union_var(union: i32) -> i32 { match union { #[cfg(test)] union if union < 10 => 1, _ => Some(2).unwrap(), } }\n",
+        "pub const X: i32 = { #[cfg(test)] if 1 < 2 { 0 } else { 1 } #[cfg(not(test))] { Some(1).unwrap() } };\n",
+        "#[cfg_attr(unix, cfg(test))]\npub fn win_prod() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg_attr(test, cfg(test))]\npub fn prod_noop_cfg_attr() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg_attr(unix, test)]\npub fn win_prod_test() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg_attr(test, test)]\npub fn prod_noop_test() { let _ = Some(1).unwrap(); }\n",
+        "#[test]\n#[ignore]\nfn bare_ignored_test() { assert_eq!(1, 1); }\n",
+        '#[test]\nfn bare_soft_skip_test() { if std::env::var("X").is_err() { return; } assert_eq!(1, 1); }\n',
+        "#[cfg_attr(all(), cfg(test))]\nmod m { #[test]\n#[ignore]\nfn ign() {} }\n",
+        '#[cfg_attr(all(), cfg(test))]\nmod m2 { #[test]\nfn sk() { if std::env::var("X").is_err() { return; } } }\n',
+    ):
+        assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2 violation for {r2_bad!r}"
+
+    # Companion zero-false-positive checks on valid #[cfg(test)] if/else, struct-pattern match arms, bare #[test] & where clauses:
+    for r2_ok in (
+        "#[cfg(test)]\nfn test_where<T, U>() where T: Clone, U: Copy { let _ = Some(1).unwrap(); }\n",
+        "pub fn ok_if(c: bool) { #[cfg(test)] if c { let _ = Some(1).unwrap(); } else { let _ = Some(2).unwrap(); } }\n",
+        "pub fn ok_pat(p: Pair) -> i32 { match p { #[cfg(test)] Pair { a: 0 } => Some(1).unwrap(), _ => 2 } }\n",
+        "#[cfg_attr(all(), cfg(test))]\nmod ok_m { #[test]\nfn ok() { let _ = Some(1).unwrap(); } }\n",
+        "#[test]\nfn bare_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+        "#[cfg_attr(all(), test)]\nfn cfg_attr_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+    ):
+        assert scan_production_source("crates/x/src/lib.rs", r2_ok) == [], f"unexpected FP for {r2_ok!r}"
 
     r3_inline = (
         "#[allow(dead_code)] #[cfg(test)]\n"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified Mechanical Anti-Bloat Gate for omni-cua.
 
-Replaces `scripts/check-file-size.py` and reuses `scripts/rust_lexer.py` to enforce six
+Replaces `scripts/check-file-size.py` and reuses `scripts/rust_lexer.py` + `scripts/rust_syntax.py` to enforce six
 structural anti-bloat redlines with a tamper-proof `merge-base` bidirectional ratchet ledger:
   1. Hard char caps on AGENTS.md (<=5500), omni-cua-pr-gate/SKILL.md (<=8000), other SKILL.md (<=4000).
   2. Single-file line caps (prod Rust <=800L, test Rust <=1000L, scripts <=500L) with ratchet-down debt ceilings.
@@ -29,13 +29,13 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from rust_lexer import (  # noqa: E402
-    PUB_USE_BLOCK_RE,
+from rust_lexer import IDENT_RE, PUB_USE_BLOCK_RE, strip_rust_comments  # noqa: E402
+from rust_syntax import (  # noqa: E402
+    body_calls_fn,
     extract_oversized_prod_fns,
     extract_oversized_tests,
     extract_prod_pub_fn_spans,
     find_block_end,
-    strip_rust_comments,
 )
 
 AGENTS_CHAR_CAP = 5500
@@ -134,7 +134,7 @@ def scan_workspace(root: Path) -> dict:
             clean = strip_rust_comments(text, mask_literals=True)
             clines = clean.splitlines()
             cleaned_rs_text[rel] = clean
-            ident_counts.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", PUB_USE_BLOCK_RE.sub(" ", clean)))
+            ident_counts.update(IDENT_RE.findall(PUB_USE_BLOCK_RE.sub(" ", clean)))
             for key, span in extract_oversized_tests(rel, clines, TEST_FN_LINE_CAP):
                 oversized_test_fns[key] = max(oversized_test_fns.get(key, 0), span)
             if rel.startswith("crates/") and "/src/" in rel and not rel.startswith("crates/omni-cua-harness-tests/"):
@@ -152,7 +152,7 @@ def scan_workspace(root: Path) -> dict:
         for name, _sl, _el, start_off, end_off in fns:
             if name in SKIP_PUB_FN_NAMES:
                 continue
-            self_occ = len(re.findall(rf"\b{re.escape(name)}\b", clean[start_off:end_off]))
+            self_occ = sum(1 for tok in IDENT_RE.findall(clean[start_off:end_off]) if tok == name)
             if ident_counts[name] <= self_occ:
                 zero_caller_pub_fns.append(f"{rel}::{name}")
 
@@ -288,7 +288,7 @@ def check_dual_track_diff(root: Path, merge_base: str, scan: dict) -> list[str]:
             for base_rel, b_start, b_end, b_so, b_eo in crate_fns.get(crate, {}).get(base_name, []):
                 b_span = b_end - b_start + 1
                 b_body = scan["cleaned_rs_text"][base_rel][b_so:b_eo]
-                if not (b_span <= 12 and re.search(rf"\b{re.escape(new_name)}\s*(?:::\s*<[^;{{}}]*>\s*)?\(", b_body)):
+                if not (b_span <= 12 and body_calls_fn(b_body, new_name)):
                     errors.append(
                         f"DUAL-TRACK VIOLATION in {rel}: newly added `pub fn {new_name}` coexists with "
                         f"non-delegating `pub fn {base_name}` ({base_rel}, {b_span}L). Replace/delete `{base_name}` in the same PR."

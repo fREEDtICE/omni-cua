@@ -1,8 +1,8 @@
-"""Shared single-pass Rust lexical & structural scanner for omni-cua harness scripts.
+"""Shared Rust lexical scanner, tokenizer, and 3-valued `cfg`/`cfg_attr` classifier.
 
-Reused by both `scripts/check-anti-cheat.py` and `scripts/check-anti-bloat.py` as the
-single character-offset source of truth for Rust comment/literal stripping, 3-valued
-`#[cfg(...)]` evaluation, multi-attribute chains, and balanced item/block boundaries.
+Reused by `scripts/rust_syntax.py`, `scripts/check-anti-cheat.py`, and `scripts/check-anti-bloat.py`
+as the single source of truth for Rust comment/literal stripping, tokenizing (preserving `r#ident`),
+and Kleene 3-valued attribute predicate evaluation.
 """
 
 from __future__ import annotations
@@ -12,29 +12,25 @@ import sys
 
 sys.dont_write_bytecode = True
 
+Tok = tuple[str, str, int, int]  # (kind: ID|STR|P, text, start_off, end_off)
 _CFG_F, _CFG_U, _CFG_T = 0, 1, 2
-_CFG_OUTER_RE = re.compile(r"^cfg\s*\(([\s\S]*)\)$")
-TEST_ATTR_BODY_RE = re.compile(r"^(?:[a-zA-Z0-9_:]+::)?test(?:\s*\([\s\S]*\))?$")
-PUB_USE_BLOCK_RE = re.compile(r"\bpub(?:\([^)]*\))?\s+use\b[^;]*;", re.DOTALL)
-FN_DECL_START_RE = re.compile(
-    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern)\s+)*fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b"
+_TWO_CHAR_OPS = frozenset(("::", "->", "=>", "<=", ">=", "==", "!=", "..", "&&", "||"))
+PAIRS = {"(": ")", "[": "]", "{": "}"}
+_STRICT_TEST_PATHS = frozenset(
+    ("test", "core::prelude::v1::test", "std::prelude::v1::test", "tokio::test")
 )
-PROD_FN_DECL_RE = re.compile(
-    r"(?<![.#:\w])(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern)\s+)*fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b"
-)
-PROD_PUB_FN_RE = re.compile(
-    r"(?<![.#:\w])pub\s+(?:(?:async|const|unsafe|extern)\s+)*fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b"
-)
+PUB_USE_BLOCK_RE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\b[^;]*;", re.DOTALL)
+IDENT_RE = re.compile(r"(?<![A-Za-z0-9_#])(?:r#)?[A-Za-z_][A-Za-z0-9_]*\b")
 
 
-def _is_ident_char(ch: str) -> bool:
+def _is_id(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
 def try_scan_raw_string(code: str, i: int) -> int | None:
     """Return end index if a Rust raw string (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) starts at `i`."""
     n = len(code)
-    if i > 0 and _is_ident_char(code[i - 1]):
+    if i > 0 and _is_id(code[i - 1]):
         return None
     if code[i] in ("b", "c") and i + 1 < n and code[i + 1] == "r":
         j = i + 2
@@ -42,11 +38,11 @@ def try_scan_raw_string(code: str, i: int) -> int | None:
         j = i + 1
     else:
         return None
-    hash_start = j
+    h0 = j
     while j < n and code[j] == "#":
         j += 1
     if j < n and code[j] == '"':
-        closing = '"' + "#" * (j - hash_start)
+        closing = '"' + "#" * (j - h0)
         end = code.find(closing, j + 1)
         return n if end == -1 else end + len(closing)
     return None
@@ -56,7 +52,7 @@ def try_scan_string(code: str, i: int) -> int | None:
     """Return end index if a Rust quoted string (`"..."`, `b"..."`, `c"..."`) starts at `i`."""
     n, j = len(code), i
     if code[j] in ("b", "c"):
-        if (i > 0 and _is_ident_char(code[i - 1])) or j + 1 >= n or code[j + 1] != '"':
+        if (i > 0 and _is_id(code[i - 1])) or j + 1 >= n or code[j + 1] != '"':
             return None
         j += 1
     elif code[j] != '"':
@@ -76,7 +72,7 @@ def try_scan_char_literal(code: str, i: int) -> int | None:
     """Return end index if a Rust char/byte-char literal starts at `i` (never matches lifetimes `'a`)."""
     n, j = len(code), i
     if code[j] == "b":
-        if (i > 0 and _is_ident_char(code[i - 1])) or j + 1 >= n or code[j + 1] != "'":
+        if (i > 0 and _is_id(code[i - 1])) or j + 1 >= n or code[j + 1] != "'":
             return None
         j += 1
     elif code[j] != "'":
@@ -90,23 +86,21 @@ def try_scan_char_literal(code: str, i: int) -> int | None:
                 return k + 1
             k += 1
         return None
-    if j + 2 < n and code[j + 1] not in ("'", "\n", "\r") and code[j + 2] == "'":
-        return j + 3
-    return None
+    return j + 3 if (j + 2 < n and code[j + 1] not in ("'", "\n", "\r") and code[j + 2] == "'") else None
 
 
 def try_scan_literal(code: str, i: int) -> int | None:
-    for scanner in (try_scan_raw_string, try_scan_string, try_scan_char_literal):
-        end = scanner(code, i)
+    for fn in (try_scan_raw_string, try_scan_string, try_scan_char_literal):
+        end = fn(code, i)
         if end is not None:
             return end
     return None
 
 
 def strip_rust_comments(code: str, mask_literals: bool = False) -> str:
-    """Strip Rust `//` and nested `/* */` comments preserving exact offsets, line numbers, and token separation.
+    """Strip Rust `//` and nested `/* */` comments preserving exact offsets and line numbers.
 
-    INVARIANT: `mask_literals=False` and `mask_literals=True` return identical length and newline offsets.
+    INVARIANT: `mask_literals=False` and `mask_literals=True` return identical length & newline offsets.
     """
     out: list[str] = []
     i, n = 0, len(code)
@@ -145,72 +139,131 @@ def strip_rust_comments(code: str, mask_literals: bool = False) -> str:
     return "".join(out)
 
 
-def _tokenize_cfg(expr: str) -> list[tuple[str, str]] | None:
-    tokens: list[tuple[str, str]] = []
-    i, n = 0, len(expr)
+def tokenize_rust(code: str) -> list[Tok]:
+    """Tokenize comment-stripped Rust source (masked or unmasked) preserving `r#ident` and byte offsets."""
+    toks: list[Tok] = []
+    i, n = 0, len(code)
     while i < n:
-        ch = expr[i]
+        ch = code[i]
         if ch.isspace():
             i += 1
             continue
-        lit_end = try_scan_raw_string(expr, i)
-        if lit_end is None:
-            lit_end = try_scan_string(expr, i)
+        lit_end = try_scan_literal(code, i)
         if lit_end is not None:
-            tokens.append(("STR", expr[i:lit_end]))
+            toks.append(("STR", code[i:lit_end], i, lit_end))
             i = lit_end
-        elif expr[i : i + 2] == "::":
-            tokens.append(("::", "::"))
-            i += 2
-        elif ch in "(),=":
-            tokens.append((ch, ch))
-            i += 1
+        elif code[i : i + 2] == "r#" and i + 2 < n and (code[i + 2].isalpha() or code[i + 2] == "_"):
+            j = i + 3
+            while j < n and _is_id(code[j]):
+                j += 1
+            toks.append(("ID", code[i:j], i, j))
+            i = j
         elif ch.isalpha() or ch == "_":
             j = i + 1
-            while j < n and _is_ident_char(expr[j]):
+            while j < n and _is_id(code[j]):
                 j += 1
-            tokens.append(("ID", expr[i:j]))
+            toks.append(("ID", code[i:j], i, j))
             i = j
+        elif code[i : i + 2] in _TWO_CHAR_OPS:
+            toks.append(("P", code[i : i + 2], i, i + 2))
+            i += 2
         else:
-            return None
-    return tokens
+            toks.append(("P", ch, i, i + 1))
+            i += 1
+    return toks
 
 
-def _eval_cfg_tokens(tokens: list[tuple[str, str]], test_val: int) -> int | None:
-    pos, n = 0, len(tokens)
+def skip_pair(toks: list[Tok], i: int) -> int:
+    op = toks[i][1]
+    cl = PAIRS[op]
+    depth, i, n = 1, i + 1, len(toks)
+    while i < n and depth > 0:
+        t = toks[i][1]
+        depth += (t == op) - (t == cl)
+        i += 1
+    return i
 
-    def parse_pred() -> int | None:
+
+def skip_angles(toks: list[Tok], i: int) -> int:
+    depth, i, n = 1, i + 1, len(toks)
+    while i < n and depth > 0:
+        t = toks[i][1]
+        if t in PAIRS:
+            i = skip_pair(toks, i)
+        elif t == "<":
+            depth, i = depth + 1, i + 1
+        elif t == ">":
+            depth, i = depth - 1, i + 1
+        elif t == ";":
+            break
+        else:
+            i += 1
+    return i
+
+
+def scan_attr_chain(toks: list[Tok], i: int) -> tuple[list[list[Tok]], int] | None:
+    """Scan consecutive outer `# [ ... ]` attributes starting at `#` token index `i` (skips `#![...]`)."""
+    n, attrs, cur = len(toks), [], i
+    while cur + 1 < n and toks[cur][1] == "#" and toks[cur + 1][1] == "[":
+        end = skip_pair(toks, cur + 1)
+        attrs.append(toks[cur + 2 : end - 1])
+        cur = end
+    return (attrs, cur) if attrs else None
+
+
+def _split_top_commas(toks: list[Tok]) -> list[list[Tok]]:
+    parts, cur, i, n = [], [], 0, len(toks)
+    while i < n:
+        if toks[i][1] in PAIRS:
+            end = skip_pair(toks, i)
+            cur.extend(toks[i:end])
+            i = end
+        elif toks[i][1] == ",":
+            parts.append(cur)
+            cur, i = [], i + 1
+        else:
+            cur.append(toks[i])
+            i += 1
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def _eval_cfg_toks(toks: list[Tok], test_val: int) -> int | None:
+    pos, n = 0, len(toks)
+
+    def pred() -> int | None:
         nonlocal pos
-        if pos >= n or tokens[pos][0] != "ID":
+        if pos >= n or toks[pos][0] != "ID":
             return None
-        name, has_path = tokens[pos][1], False
+        name, has_path = toks[pos][1], False
         pos += 1
-        while pos < n and tokens[pos][0] == "::":
+        while pos < n and toks[pos][1] == "::":
             pos += 1
-            if pos >= n or tokens[pos][0] != "ID":
+            if pos >= n or toks[pos][0] != "ID":
                 return None
             pos, has_path = pos + 1, True
-        if pos < n and tokens[pos][0] == "=":
+        if pos < n and toks[pos][1] == "=":
             pos += 1
-            if pos < n and tokens[pos][0] == "STR":
+            if pos < n and toks[pos][0] == "STR":
                 pos += 1
-            elif pos < n and tokens[pos][0] not in (",", ")"):
+            elif pos < n and toks[pos][1] not in (",", ")"):
                 return None
             return _CFG_U
-        if pos < n and tokens[pos][0] == "(":
+        if pos < n and toks[pos][1] == "(":
             if has_path or name not in ("not", "all", "any"):
                 return None
             pos, args = pos + 1, []
-            while pos < n and tokens[pos][0] != ")":
-                v = parse_pred()
+            while pos < n and toks[pos][1] != ")":
+                v = pred()
                 if v is None:
                     return None
                 args.append(v)
-                if pos < n and tokens[pos][0] == ",":
+                if pos < n and toks[pos][1] == ",":
                     pos += 1
-                elif pos < n and tokens[pos][0] != ")":
+                elif pos < n and toks[pos][1] != ")":
                     return None
-            if pos >= n or tokens[pos][0] != ")":
+            if pos >= n or toks[pos][1] != ")":
                 return None
             pos += 1
             if name == "not":
@@ -224,243 +277,45 @@ def _eval_cfg_tokens(tokens: list[tuple[str, str]], test_val: int) -> int | None
             return test_val if name == "test" else (_CFG_T if name == "true" else (_CFG_F if name == "false" else _CFG_U))
         return _CFG_U
 
-    val = parse_pred()
+    val = pred()
     return val if (val is not None and pos == n) else None
 
 
-def is_cfg_test_attr(attr_text: str) -> bool:
-    """Return True iff `#[cfg(...)]` is strictly test-only (FALSE when `test=FALSE`, non-FALSE when `test=TRUE`)."""
-    m = _CFG_OUTER_RE.match(attr_text.strip())
-    if not m:
-        return False
-    tokens = _tokenize_cfg(m.group(1))
-    if not tokens:
-        return False
-    return _eval_cfg_tokens(tokens, _CFG_F) == _CFG_F and _eval_cfg_tokens(tokens, _CFG_T) in (_CFG_T, _CFG_U)
-
-
-def _scan_outer_attr(masked: str, pos: int) -> tuple[str, int] | None:
-    """Parse one balanced outer `# [ ... ]` attribute starting at `#` offset `pos` (skips `#![...]`)."""
-    n = len(masked)
-    if pos >= n or masked[pos] != "#":
-        return None
-    j = pos + 1
-    while j < n and masked[j].isspace():
+def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
+    """Return `(is_strict_cfg_test, is_uncond_test_attr, is_possible_test_attr)` for tokens inside `#[...]`."""
+    if not inner or inner[0][0] != "ID":
+        return False, False, False
+    n = len(inner)
+    if inner[0][1] == "cfg" and n >= 3 and inner[1][1] == "(" and skip_pair(inner, 1) == n:
+        p = inner[2 : n - 1]
+        return (_eval_cfg_toks(p, _CFG_F) == _CFG_F and _eval_cfg_toks(p, _CFG_T) in (_CFG_T, _CFG_U)), False, False
+    if inner[0][1] == "cfg_attr" and n >= 3 and inner[1][1] == "(" and skip_pair(inner, 1) == n:
+        segs = _split_top_commas(inner[2 : n - 1])
+        if len(segs) < 2 or not segs[0]:
+            return False, False, False
+        pv, tv = _eval_cfg_toks(segs[0], _CFG_F), _eval_cfg_toks(segs[0], _CFG_T)
+        if pv is None or tv is None:
+            return False, False, False
+        subs = [classify_attr(s) for s in segs[1:] if s]
+        strict_cfg = pv == _CFG_T and any(c for c, _, _ in subs)
+        uncond_tst = pv == _CFG_T and tv != _CFG_F and any(u for _, u, _ in subs)
+        poss_tst = tv != _CFG_F and any(p for _, _, p in subs)
+        return strict_cfg, uncond_tst, poss_tst
+    j, segs_id = 0, []
+    while j < n and inner[j][0] == "ID":
+        segs_id.append(inner[j][1])
         j += 1
-    if j >= n or masked[j] != "[":
-        return None
-    body_start, j, depth = j + 1, j + 1, 1
-    while j < n and depth > 0:
-        depth += (masked[j] == "[") - (masked[j] == "]")
-        if depth == 0:
-            return masked[body_start:j], j + 1
-        j += 1
-    return None
-
-
-def _scan_attr_chain(masked: str, pos: int) -> tuple[list[str], int] | None:
-    """Parse consecutive whitespace-separated outer `# [ ... ]` attributes starting at `pos`."""
-    first = _scan_outer_attr(masked, pos)
-    if first is None:
-        return None
-    attrs, cur, n = [first[0]], first[1], len(masked)
-    while True:
-        ws = cur
-        while ws < n and masked[ws].isspace():
-            ws += 1
-        nxt = _scan_outer_attr(masked, ws)
-        if nxt is None:
-            return attrs, cur
-        attrs.append(nxt[0])
-        cur = nxt[1]
-
-
-def find_item_end_offset(masked: str, start_pos: int) -> int:
-    """Return exclusive char offset of item/block end starting at `start_pos` in literal-masked Rust code."""
-    n, pos = len(masked), start_pos
-    body_depth = br_depth = pa_depth = an_depth = nested_brace = 0
-    started = wait_for_semi = seen_item_token = in_where = False
-
-    while pos < n:
-        ch = masked[pos]
-        if started:
-            body_depth += (ch == "{") - (ch == "}")
-            if body_depth == 0:
-                return pos + 1
-            pos += 1
-            continue
-
-        if masked[pos : pos + 2] in ("->", "=>", "==", "!=", "<=", ">="):
-            pos += 2
-            continue
-        if nested_brace > 0:
-            nested_brace += (ch == "{") - (ch == "}")
-            pos += 1
-            continue
-
-        top = br_depth == 0 and pa_depth == 0 and an_depth == 0
-        if ch == "[":
-            br_depth += 1
-        elif ch == "]":
-            if br_depth == 0:
-                return pos
-            br_depth -= 1
-        elif ch == "(":
-            pa_depth += 1
-        elif ch == ")":
-            if pa_depth == 0:
-                return pos
-            pa_depth -= 1
-        elif br_depth == 0 and pa_depth == 0 and not wait_for_semi and ch in "<>":
-            an_depth = an_depth + 1 if ch == "<" else max(0, an_depth - 1)
-        elif ch == "{":
-            if top and not wait_for_semi:
-                body_depth, started = 1, True
-            else:
-                nested_brace = 1
-        elif ch == "}":
-            return pos
-        elif ch == ";" and top:
-            return pos + 1
-        elif ch == "," and top and not in_where:
-            return pos + 1
-        elif ch == "=" and top:
-            wait_for_semi = True
-        elif top and (ch.isalpha() or ch == "_"):
-            j = pos + 1
-            while j < n and _is_ident_char(masked[j]):
-                j += 1
-            word = masked[pos:j]
-            raw_ident = pos > 0 and masked[pos - 1] == "#"
-            if not raw_ident and word == "where":
-                in_where = True
-            elif not seen_item_token and not wait_for_semi and not raw_ident:
-                if word in ("use", "let"):
-                    wait_for_semi, seen_item_token = True, True
-                elif word != "pub":
-                    seen_item_token = True
-            pos = j
-            continue
-        pos += 1
-    return n
-
-
-def find_block_end(clean_lines: list[str], start_idx: int) -> int:
-    """Return 0-based closing line of `{ ... }` (or top-level `;` prototype) starting at `start_idx`."""
-    if start_idx >= len(clean_lines):
-        return max(0, len(clean_lines) - 1)
-    tail = "\n".join(clean_lines[start_idx:])
-    end_off = find_item_end_offset(tail, 0)
-    return start_idx + tail.count("\n", 0, max(0, end_off - 1))
-
-
-def _find_cfg_test_spans(masked: str) -> list[tuple[int, int]]:
-    spans: list[tuple[int, int]] = []
-    pos, n = 0, len(masked)
-    while pos < n:
-        idx = masked.find("#", pos)
-        if idx == -1:
-            break
-        chain = _scan_attr_chain(masked, idx)
-        if chain is None:
-            pos = idx + 1
-            continue
-        attrs, chain_end = chain
-        if any(is_cfg_test_attr(a) for a in attrs):
-            item_end = max(chain_end, find_item_end_offset(masked, chain_end))
-            spans.append((idx, item_end))
-            pos = item_end
+        if j < n and inner[j][1] == "::":
+            j += 1
         else:
-            pos = chain_end
-    return spans
-
-
-def mask_cfg_test_spans(masked: str) -> str:
-    """Replace exact `#[cfg(...test...)]` character spans with spaces while preserving every newline."""
-    spans = _find_cfg_test_spans(masked)
-    if not spans:
-        return masked
-    out, cur = [], 0
-    for s, e in spans:
-        out.append(masked[cur:s])
-        out.append("".join("\n" if c == "\n" else " " for c in masked[s:e]))
-        cur = e
-    out.append(masked[cur:])
-    return "".join(out)
-
-
-def split_prod_and_cfg_test(code: str) -> tuple[str, list[tuple[int, str]]]:
-    """Split Rust source into `(prod_code_preserving_lines_and_cols, [(start_line, cfg_test_block), ...])`."""
-    keep = strip_rust_comments(code, mask_literals=False)
-    masked = strip_rust_comments(code, mask_literals=True)
-    spans = _find_cfg_test_spans(masked)
-    if not spans:
-        return keep, []
-    prod_parts, test_blocks, cur = [], [], 0
-    for s, e in spans:
-        prod_parts.append(keep[cur:s])
-        seg = keep[s:e]
-        test_blocks.append((keep.count("\n", 0, s) + 1, seg))
-        prod_parts.append("".join("\n" if c == "\n" else " " for c in seg))
-        cur = e
-    prod_parts.append(keep[cur:])
-    return "".join(prod_parts), test_blocks
-
-
-def extract_oversized_tests(rel: str, clean_lines: list[str], line_cap: int) -> list[tuple[str, int]]:
-    """Return `(rel::fn_name, span_lines)` for every `#[test]`/`#[tokio::test]` exceeding `line_cap`."""
-    masked = "\n".join(clean_lines)
-    results: list[tuple[str, int]] = []
-    pos, n = 0, len(masked)
-    while pos < n:
-        idx = masked.find("#", pos)
-        if idx == -1:
             break
-        chain = _scan_attr_chain(masked, idx)
-        if chain is None:
-            pos = idx + 1
-            continue
-        attrs, chain_end = chain
-        if any(TEST_ATTR_BODY_RE.match(a.strip()) for a in attrs):
-            ws = chain_end
-            while ws < n and masked[ws].isspace():
-                ws += 1
-            m = FN_DECL_START_RE.match(masked, ws)
-            if m:
-                fn_end = max(m.end(), find_item_end_offset(masked, m.start()))
-                span = masked.count("\n", 0, max(m.start(), fn_end - 1)) - masked.count("\n", 0, m.start()) + 1
-                if span > line_cap:
-                    results.append((f"{rel}::{m.group(1)}", span))
-                pos = fn_end
-                continue
-        pos = chain_end
-    return results
+    if segs_id and segs_id[-1] == "test":
+        if j == n or (inner[j][1] == "(" and skip_pair(inner, j) == n):
+            path_str = "::".join(segs_id)
+            return False, (path_str in _STRICT_TEST_PATHS), True
+    return False, False, False
 
 
-def extract_oversized_prod_fns(rel: str, clean_lines: list[str], line_cap: int) -> list[tuple[str, int]]:
-    """Return `(rel::fn_name, span_lines)` for every production `fn` outside strictly test-only `#[cfg(...)]`."""
-    prod_masked = mask_cfg_test_spans("\n".join(clean_lines))
-    results: list[tuple[str, int]] = []
-    for m in PROD_FN_DECL_RE.finditer(prod_masked):
-        end_off = max(m.end(), find_item_end_offset(prod_masked, m.start()))
-        span = prod_masked.count("\n", 0, max(m.start(), end_off - 1)) - prod_masked.count("\n", 0, m.start()) + 1
-        if span > line_cap:
-            results.append((f"{rel}::{m.group(1)}", span))
-    return results
-
-
-def extract_prod_pub_fn_spans(masked: str) -> list[tuple[str, int, int, int, int]]:
-    """Return `(fn_name, start_line, end_line, start_off, end_off)` for production `pub fn` items."""
-    prod_masked = mask_cfg_test_spans(masked)
-    found: list[tuple[str, int, int, int, int]] = []
-    for m in PROD_PUB_FN_RE.finditer(prod_masked):
-        end_off = max(m.end(), find_item_end_offset(prod_masked, m.start()))
-        sl = prod_masked.count("\n", 0, m.start())
-        el = prod_masked.count("\n", 0, max(m.start(), end_off - 1))
-        found.append((m.group(1), sl, el, m.start(), end_off))
-    return found
-
-
-def extract_prod_pub_fns(clean_lines: list[str]) -> list[tuple[str, int, int]]:
-    """Return `(fn_name, start_line, end_line)` for `pub fn` items outside strictly test-only `#[cfg(...)]`."""
-    return [(n, sl, el) for n, sl, el, _, _ in extract_prod_pub_fn_spans("\n".join(clean_lines))]
+def is_cfg_test_attr(attr_text: str) -> bool:
+    """Return True iff `#[cfg(...)]` or unconditional `#[cfg_attr(..., cfg(...))]` is strictly test-only."""
+    return classify_attr(tokenize_rust(attr_text))[0]
