@@ -289,8 +289,7 @@ def is_cfg_test_attr(attr_text: str) -> bool:
     return classify_attr(tokenize_rust(attr_text))[0]
 
 
-def collect_test_attr_aliases(toks: list[Tok]) -> set[str]:
-    """Collect transitive local aliases created by `use ...::<test|alias> as <alias>;` for audit-only test detection."""
+def _collect_use_alias_edges(toks: list[Tok]) -> list[tuple[str, str]]:
     edges: list[tuple[str, str]] = []
     i, n = 0, len(toks)
     while i < n:
@@ -309,26 +308,44 @@ def collect_test_attr_aliases(toks: list[Tok]) -> set[str]:
             i = end + 1
             continue
         i += 1
-    known, changed = {"test"}, True
+    return edges
+
+
+def _expand_alias_closure(seed: set[str], edges: list[tuple[str, str]]) -> set[str]:
+    known, changed = set(seed), True
     while changed:
         changed = False
         for src, dst in edges:
             if src in known and dst not in known:
                 known.add(dst)
                 changed = True
-    return known - {"test"}
+    return known
+
+
+def collect_test_attr_aliases(toks: list[Tok]) -> set[str]:
+    """Collect transitive local aliases created by `use ...::<test|alias> as <alias>;` for audit-only test detection."""
+    return _expand_alias_closure({"test"}, _collect_use_alias_edges(toks)) - {"test"}
 
 
 def is_alias_test_attr(attr_toks: list[Tok], aliases: set[str]) -> bool:
-    if not aliases:
+    if not aliases or not attr_toks:
         return False
     segs, j = parse_attr_path(attr_toks)
-    return bool(segs) and segs[-1] in aliases and (j == len(attr_toks) or (attr_toks[j][1] == "(" and skip_pair(attr_toks, j) == len(attr_toks)))
+    if not segs:
+        return False
+    n, path_str = len(attr_toks), "::".join(segs)
+    if path_str in _CFG_ATTR_PATHS and j + 2 <= n and attr_toks[j][1] == "(" and skip_pair(attr_toks, j) == n:
+        parts = _split_top_commas(attr_toks[j + 1 : n - 1])
+        if len(parts) < 2 or not parts[0] or _eval_cfg_toks(parts[0], _CFG_T) == _CFG_F:
+            return False
+        return any(is_alias_test_attr(sub, aliases) for sub in parts[1:] if sub)
+    return segs[-1] in aliases and (j == n or (attr_toks[j][1] == "(" and skip_pair(attr_toks, j) == n))
 
 
 def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -> set[str]:
-    """Collect transitive local `macro_rules!` names emitting `#[test]`, aliased test attrs, or test-sensitive `#[cfg]`."""
+    """Collect transitive local `macro_rules!` names (incl. `use as` & `$m!` dispatchers) emitting tests."""
     al = aliases or set()
+    edges = _collect_use_alias_edges(toks)
     defs: list[tuple[str, list[Tok]]] = []
     i, n = 0, len(toks)
     while i + 3 < n:
@@ -359,13 +376,21 @@ def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -
     changed = True
     while changed:
         changed = False
+        expanded = _expand_alias_closure(names, edges)
+        if len(expanded) > len(names):
+            names, changed = expanded, True
         for mac, body in defs:
-            if mac in names:
+            if mac in names or not names:
                 continue
-            if any(
+            calls_known = any(
                 body[k][0] == "ID" and norm_ident(body[k][1]) in names and k + 1 < len(body) and body[k + 1][1] == "!"
                 for k in range(len(body))
-            ):
+            )
+            calls_ho = any(
+                body[k][1] == "$" and k + 2 < len(body) and body[k + 1][0] == "ID" and body[k + 2][1] == "!"
+                for k in range(len(body))
+            )
+            if calls_known or calls_ho:
                 names.add(mac)
                 changed = True
     return names

@@ -302,12 +302,14 @@ def _iter_test_macro_calls(toks: list[Tok], test_macros: set[str]) -> list[tuple
         return []
     calls, i, n = [], 0, len(toks)
     while i + 2 < n:
-        if toks[i][0] == "ID" and norm_ident(toks[i][1]) in test_macros and toks[i + 1][1] == "!" and toks[i + 2][1] in PAIRS:
+        if toks[i][0] == "ID" and toks[i][1] != "macro_rules" and toks[i + 1][1] == "!" and toks[i + 2][1] in PAIRS:
             if not (i >= 2 and toks[i - 2][1] == "macro_rules" and toks[i - 1][1] == "!"):
                 end = skip_pair(toks, i + 2)
-                calls.append((norm_ident(toks[i][1]), toks[i][2], toks[end - 1][3]))
-                i = end
-                continue
+                mac = norm_ident(toks[i][1])
+                if mac in test_macros or any(t[0] == "ID" and norm_ident(t[1]) in test_macros for t in toks[i + 3 : end - 1]):
+                    calls.append((mac, toks[i][2], toks[end - 1][3]))
+                    i = end
+                    continue
         i += 1
     return calls
 

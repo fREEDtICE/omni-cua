@@ -297,6 +297,10 @@ def run_self_test() -> int:
         'mod m { pub use core::prelude::v1::test as a; }\nuse m::a as b;\n#[b]\nfn trans_alias() { if std::env::var("OMNI_SKIP").is_err() { return; } }\n',
         'macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! wrap_t { ($n:ident, $b:block) => { mk_t!($n, $b); }; }\nwrap_t!(w, { if std::env::var("OMNI_SKIP").is_err() { return; } });\n',
         "macro_rules! apply_meta { ($m:meta, $i:item) => { #[$m] $i }; }\n",
+        # Redesign2-R5 regressions: cfg_attr(aliased_test), use-aliased test macro, and $m! higher-order macro dispatch:
+        'use core::prelude::v1::test as my_test;\n#[cfg_attr(all(), my_test)]\nfn ca_alias() { if std::env::var("NOPE").is_err() { return; } }\n',
+        'mod inner { macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\npub(crate) use mk_t as run_it; }\nuse inner::run_it;\nrun_it!(u, { if std::env::var("NOPE").is_err() { return; } });\n',
+        'macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! invoke { ($m:ident, $n:ident, $b:block) => { $m!($n, $b); }; }\ninvoke!(mk_t, ho, { if std::env::var("NOPE").is_err() { return; } });\n',
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 
