@@ -15,8 +15,31 @@ failpoints = ["omni-cua-failpoints/failpoints"]
 async-trait = { workspace = true }
 omni-cua-failpoints = { workspace = true }
 omni-cua-protocol = { workspace = true }
+plist = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
-[lints]
-workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = { version = "0.24", features = ["highsierra"] }
+
+# Per docs/03-engineering-harness.md §2.1: workspace keeps `unsafe_code = "forbid"` for all
+# non-FFI crates, while `omni-cua-action` sets crate-level `unsafe_code = "deny"` and isolates
+# minimal OS FFI exclusively inside dedicated `ffi` submodules with `// SAFETY:` proofs.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+unused_workspace_package_fields = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"
+todo = "warn"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
