@@ -28,6 +28,18 @@ _STRICT_BLOCK_ITEMS = frozenset(("mod", "struct", "enum", "trait", "impl"))
 _SEMI_ITEMS = frozenset(("use", "type", "static", "let"))
 _CTRL_KWS = frozenset(("{", "if", "while", "for", "loop", "match", "unsafe"))
 _POSTFIX_OPS = frozenset((".", "?"))
+_RUST_STRICT_KWS = frozenset(
+    (
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
+        "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+        "true", "type", "unsafe", "use", "where", "while",
+    )
+)
+
+
+def _is_ident_name(tok: Tok) -> bool:
+    return tok[0] == "ID" and tok[1] not in _RUST_STRICT_KWS
 
 
 def _scan_fn_end(toks: list[Tok], fn_idx: int) -> int:
@@ -98,12 +110,12 @@ def _is_ctrl_start(toks: list[Tok], k: int) -> bool:
         return True
     if t == "async" and k + 1 < n and (toks[k + 1][1] == "{" or (toks[k + 1][1] == "move" and k + 2 < n and toks[k + 2][1] == "{")):
         return True
-    return k + 2 < n and t == "'" and toks[k + 1][0] == "ID" and toks[k + 2][1] == ":"
+    return k + 2 < n and t == "'" and _is_ident_name(toks[k + 1]) and toks[k + 2][1] == ":"
 
 
 def _scan_control_expr(toks: list[Tok], k: int) -> int:
     n = len(toks)
-    if k + 2 < n and toks[k][1] == "'" and toks[k + 1][0] == "ID" and toks[k + 2][1] == ":":
+    if k + 2 < n and toks[k][1] == "'" and _is_ident_name(toks[k + 1]) and toks[k + 2][1] == ":":
         k += 3
     if k >= n:
         return n
@@ -149,6 +161,9 @@ def _scan_expr_or_arm(toks: list[Tok], j: int) -> int:
                 return j + 1 if (j < n and toks[j][1] == ";") else j
         elif t == "=>":
             j += 1
+            rhs_attr = scan_attr_chain(toks, j) if j < n else None
+            if rhs_attr is not None:
+                j = rhs_attr[1]
             if _is_ctrl_start(toks, j):
                 j = _scan_control_expr(toks, j)
                 if j >= n or toks[j][1] not in _POSTFIX_OPS:
@@ -195,9 +210,9 @@ def _scan_item_end(toks: list[Tok], start: int) -> int:
     if k >= n:
         return n
     kw = toks[k][1]
-    if kw == "fn" and k + 1 < n and toks[k + 1][0] == "ID":
+    if kw == "fn" and k + 1 < n and _is_ident_name(toks[k + 1]):
         return _scan_fn_end(toks, k)
-    is_union_item = kw == "union" and k + 2 < n and toks[k + 1][0] == "ID" and toks[k + 2][1] in ("<", "{", "where")
+    is_union_item = kw == "union" and k + 2 < n and _is_ident_name(toks[k + 1]) and toks[k + 2][1] in ("<", "{", "where")
     is_macro_item = kw == "macro_rules" and k + 1 < n and toks[k + 1][1] == "!"
     if kw in _STRICT_BLOCK_ITEMS or is_union_item or is_macro_item or (kw == "extern" and k + 1 < n and toks[k + 1][1] == "{"):
         while k < n:
@@ -215,7 +230,7 @@ def _scan_item_end(toks: list[Tok], start: int) -> int:
             else:
                 k += 1
         return n
-    is_const_item = kw == "const" and k + 1 < n and toks[k + 1][0] == "ID"
+    is_const_item = kw == "const" and k + 1 < n and _is_ident_name(toks[k + 1])
     if kw in _SEMI_ITEMS or is_const_item or (kw == "extern" and k + 1 < n and toks[k + 1][1] == "crate"):
         k = _skip_to_tok(toks, k, {";"})
         return k + 1 if (k < n and toks[k][1] == ";") else k
@@ -306,7 +321,7 @@ def extract_oversized_tests(rel: str, clean_lines: list[str], line_cap: int) -> 
                         k = skip_pair(toks, k + 1) if (k + 1 < n and toks[k + 1][1] == "(") else k + 1
                     while k < n and toks[k][1] in _FN_MODS:
                         k += 1
-                    if k + 1 < n and toks[k][1] == "fn" and toks[k + 1][0] == "ID":
+                    if k + 1 < n and toks[k][1] == "fn" and _is_ident_name(toks[k + 1]):
                         end_idx = _scan_fn_end(toks, k)
                         s_off, e_off = toks[cur][2], toks[end_idx - 1][3]
                         span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
@@ -334,7 +349,7 @@ def _iter_prod_fns(masked: str) -> list[tuple[str, bool, int, int, int, int]]:
             if i + 1 < n and toks[i + 1][1] == "[":
                 i = skip_pair(toks, i + 1)
                 continue
-        if toks[i][1] == "fn" and i + 1 < n and toks[i + 1][0] == "ID":
+        if toks[i][1] == "fn" and i + 1 < n and _is_ident_name(toks[i + 1]):
             j = i - 1
             while j >= 0 and toks[j][1] in _FN_MODS:
                 j -= 1
