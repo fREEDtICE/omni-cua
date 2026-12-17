@@ -19,8 +19,14 @@ PAIRS = {"(": ")", "[": "]", "{": "}"}
 _STRICT_TEST_PATHS = frozenset(
     ("test", "core::prelude::v1::test", "std::prelude::v1::test", "tokio::test")
 )
+_CFG_PATHS = frozenset(("cfg", "core::prelude::v1::cfg", "std::prelude::v1::cfg"))
+_CFG_ATTR_PATHS = frozenset(("cfg_attr", "core::prelude::v1::cfg_attr", "std::prelude::v1::cfg_attr"))
 PUB_USE_BLOCK_RE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\b[^;]*;", re.DOTALL)
 IDENT_RE = re.compile(r"(?<![A-Za-z0-9_#])(?:r#)?[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _norm_id(text: str) -> str:
+    return text[2:] if text.startswith("r#") else text
 
 
 def _is_id(ch: str) -> bool:
@@ -236,7 +242,7 @@ def _eval_cfg_toks(toks: list[Tok], test_val: int) -> int | None:
         nonlocal pos
         if pos >= n or toks[pos][0] != "ID":
             return None
-        name, has_path = toks[pos][1], False
+        name, has_path = _norm_id(toks[pos][1]), False
         pos += 1
         while pos < n and toks[pos][1] == "::":
             pos += 1
@@ -281,16 +287,29 @@ def _eval_cfg_toks(toks: list[Tok], test_val: int) -> int | None:
     return val if (val is not None and pos == n) else None
 
 
+def _parse_attr_path(inner: list[Tok]) -> tuple[list[str], int]:
+    j, n, segs = (1 if inner and inner[0][1] == "::" else 0), len(inner), []
+    while j < n and inner[j][0] == "ID":
+        segs.append(_norm_id(inner[j][1]))
+        j += 1
+        if j < n and inner[j][1] == "::":
+            j += 1
+        else:
+            break
+    return segs, j
+
+
 def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
     """Return `(is_strict_cfg_test, is_uncond_test_attr, is_possible_test_attr)` for tokens inside `#[...]`."""
-    if not inner or inner[0][0] != "ID":
+    segs_id, j = _parse_attr_path(inner)
+    if not segs_id:
         return False, False, False
-    n = len(inner)
-    if inner[0][1] == "cfg" and n >= 3 and inner[1][1] == "(" and skip_pair(inner, 1) == n:
-        p = inner[2 : n - 1]
+    n, path_str = len(inner), "::".join(segs_id)
+    if path_str in _CFG_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
+        p = inner[j + 1 : n - 1]
         return (_eval_cfg_toks(p, _CFG_F) == _CFG_F and _eval_cfg_toks(p, _CFG_T) in (_CFG_T, _CFG_U)), False, False
-    if inner[0][1] == "cfg_attr" and n >= 3 and inner[1][1] == "(" and skip_pair(inner, 1) == n:
-        segs = _split_top_commas(inner[2 : n - 1])
+    if path_str in _CFG_ATTR_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
+        segs = _split_top_commas(inner[j + 1 : n - 1])
         if len(segs) < 2 or not segs[0]:
             return False, False, False
         pv, tv = _eval_cfg_toks(segs[0], _CFG_F), _eval_cfg_toks(segs[0], _CFG_T)
@@ -301,19 +320,57 @@ def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
         uncond_tst = pv == _CFG_T and tv != _CFG_F and any(u for _, u, _ in subs)
         poss_tst = tv != _CFG_F and any(p for _, _, p in subs)
         return strict_cfg, uncond_tst, poss_tst
-    j, segs_id = 0, []
-    while j < n and inner[j][0] == "ID":
-        segs_id.append(inner[j][1])
-        j += 1
-        if j < n and inner[j][1] == "::":
-            j += 1
-        else:
-            break
-    if segs_id and segs_id[-1] == "test":
-        if j == n or (inner[j][1] == "(" and skip_pair(inner, j) == n):
-            path_str = "::".join(segs_id)
-            return False, (path_str in _STRICT_TEST_PATHS), True
+    if segs_id[-1] == "test" and (j == n or (inner[j][1] == "(" and skip_pair(inner, j) == n)):
+        return False, (path_str in _STRICT_TEST_PATHS), True
     return False, False, False
+
+
+def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) -> list[str]:
+    segs_id, j = _parse_attr_path(inner)
+    if not segs_id:
+        return []
+    n, path_str = len(inner), "::".join(segs_id)
+    if path_str in _CFG_ATTR_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
+        hits: list[str] = []
+        for sub in _split_top_commas(inner[j + 1 : n - 1])[1:]:
+            if sub:
+                hits.extend(_audit_attr_inner(sub, check_lint, check_ignore))
+        return hits
+    if check_ignore and segs_id[-1] == "ignore":
+        return ["ignore"]
+    if check_lint and segs_id[-1] in ("allow", "expect") and j < n and inner[j][1] == "(":
+        args = inner[j + 1 : skip_pair(inner, j) - 1]
+        for k, tok in enumerate(args):
+            if tok[0] != "ID":
+                continue
+            name = _norm_id(tok[1])
+            if name == "warnings" or (name == "clippy" and k + 1 < len(args) and args[k + 1][1] == "::"):
+                return ["lint"]
+    return []
+
+
+def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: bool = True) -> list[tuple[int, str, str]]:
+    """Return `(1-based line, kind: 'lint'|'ignore', snippet)` for forbidden outer `#[]` / inner `#![]` attrs."""
+    toks = tokenize_rust(masked)
+    hits: list[tuple[int, str, str]] = []
+    i, n = 0, len(toks)
+    while i < n:
+        if toks[i][1] == "#":
+            b_idx = i + 2 if (i + 2 < n and toks[i + 1][1] == "!" and toks[i + 2][1] == "[") else (
+                i + 1 if (i + 1 < n and toks[i + 1][1] == "[") else -1
+            )
+            if b_idx != -1:
+                end = skip_pair(toks, b_idx)
+                kinds = _audit_attr_inner(toks[b_idx + 1 : end - 1], check_lint, check_ignore)
+                if kinds:
+                    line = masked.count("\n", 0, toks[i][2]) + 1
+                    snip = " ".join(masked[toks[i][2] : toks[end - 1][3]].split())
+                    for kind in dict.fromkeys(kinds):
+                        hits.append((line, kind, snip))
+                i = end
+                continue
+        i += 1
+    return hits
 
 
 def is_cfg_test_attr(attr_text: str) -> bool:

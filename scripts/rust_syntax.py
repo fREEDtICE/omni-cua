@@ -27,9 +27,7 @@ _FN_MODS = frozenset(("async", "const", "unsafe", "extern"))
 _STRICT_BLOCK_ITEMS = frozenset(("mod", "struct", "enum", "trait", "impl"))
 _SEMI_ITEMS = frozenset(("use", "type", "static", "let"))
 _CTRL_KWS = frozenset(("{", "if", "while", "for", "loop", "match", "unsafe"))
-_CONT_OPS = frozenset(
-    (".", "?", "+", "-", "*", "/", "%", "&", "|", "^", "&&", "||", "==", "!=", "<", ">", "<=", ">=", "as")
-)
+_POSTFIX_OPS = frozenset((".", "?"))
 
 
 def _scan_fn_end(toks: list[Tok], fn_idx: int) -> int:
@@ -96,6 +94,8 @@ def _is_ctrl_start(toks: list[Tok], k: int) -> bool:
     t = toks[k][1]
     if t in _CTRL_KWS:
         return True
+    if t == "const" and k + 1 < n and toks[k + 1][1] == "{":
+        return True
     if t == "async" and k + 1 < n and (toks[k + 1][1] == "{" or (toks[k + 1][1] == "move" and k + 2 < n and toks[k + 2][1] == "{")):
         return True
     return k + 2 < n and t == "'" and toks[k + 1][0] == "ID" and toks[k + 2][1] == ":"
@@ -108,7 +108,7 @@ def _scan_control_expr(toks: list[Tok], k: int) -> int:
     if k >= n:
         return n
     kw = toks[k][1]
-    if kw in ("unsafe", "async"):
+    if kw in ("unsafe", "async", "const"):
         k += 1
         if kw == "async" and k < n and toks[k][1] == "move":
             k += 1
@@ -151,7 +151,7 @@ def _scan_expr_or_arm(toks: list[Tok], j: int) -> int:
             j += 1
             if _is_ctrl_start(toks, j):
                 j = _scan_control_expr(toks, j)
-                if j >= n or toks[j][1] not in _CONT_OPS:
+                if j >= n or toks[j][1] not in _POSTFIX_OPS:
                     return j + 1 if (j < n and toks[j][1] == ",") else j
             while j < n:
                 u = toks[j][1]
@@ -219,14 +219,9 @@ def _scan_item_end(toks: list[Tok], start: int) -> int:
     if kw in _SEMI_ITEMS or is_const_item or (kw == "extern" and k + 1 < n and toks[k + 1][1] == "crate"):
         k = _skip_to_tok(toks, k, {";"})
         return k + 1 if (k < n and toks[k][1] == ";") else k
-    if kw == "const" and k + 1 < n and toks[k + 1][1] == "{":
-        end = skip_pair(toks, k + 1)
-        if end >= n or (toks[end][1] != "=>" and toks[end][1] not in _CONT_OPS):
-            return end + 1 if (end < n and toks[end][1] == ";") else end
-        return _scan_expr_or_arm(toks, k)
     if _is_ctrl_start(toks, k):
         end = _scan_control_expr(toks, k)
-        if end < n and toks[end][1] in _CONT_OPS:
+        if end < n and toks[end][1] in _POSTFIX_OPS:
             return _scan_expr_or_arm(toks, end)
         return end + 1 if (end < n and toks[end][1] == ";") else end
     return _scan_expr_or_arm(toks, k)

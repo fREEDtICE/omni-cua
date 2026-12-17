@@ -210,6 +210,12 @@ class AntiBloatGateTests(unittest.TestCase):
                     "#[cfg_attr(all(), test)]",
                     "fn cfg_attr_test_giant() {",
                     body,
+                    "#[::core::prelude::v1::test]",
+                    "fn leading_colon_test_giant() {",
+                    body,
+                    "#[r#test]",
+                    "fn raw_ident_test_giant() {",
+                    body,
                 ]
             )
             write_file(tmp, "tests/invariants/attrs.rs", src)
@@ -223,6 +229,8 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("tests/invariants/attrs.rs::stacked_same_line_test_giant", joined)
             self.assertIn("tests/invariants/attrs.rs::spaced_attr_test_giant", joined)
             self.assertIn("tests/invariants/attrs.rs::cfg_attr_test_giant", joined)
+            self.assertIn("tests/invariants/attrs.rs::leading_colon_test_giant", joined)
+            self.assertIn("tests/invariants/attrs.rs::raw_ident_test_giant", joined)
 
     def test_const_blocks_cfg_disjunctions_and_same_line_attrs_cannot_bypass_prod_gates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
