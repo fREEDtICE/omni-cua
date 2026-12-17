@@ -315,6 +315,11 @@ class AntiBloatGateTests(unittest.TestCase):
                         "pub fn self_rec_fn(n: u32) -> u32 { if n == 0 { 0 } else { self_rec_fn(n - 1) } }",
                         "pub fn array_rec_dead(buf: [u8; 32]) -> u8 { array_rec_dead(buf) }",
                         "pub fn used_fn() -> u32 { 42 }",
+                        "#[cfg(test)]\nstruct Dummy<T: From<u8>=u8> { x: T }\n",
+                        "#[cfg_attr(r#true, cfg(test))]\npub fn raw_true_dead() -> u32 { 9 }\n",
+                        "pub fn after_ge_generic_dead() -> u32 { 10 }\n",
+                        "macro_rules! def_big_prod { ($n:ident) => { pub fn $n() {\n" + ("    let _ = 1;\n" * 155) + "} }; }\n",
+                        "macro_rules! def_big_test { ($n:ident) => { #[test] fn $n() {\n" + ("    let _ = 1;\n" * 205) + "} }; }\n",
                         "#[cfg(not(test))]",
                         "pub fn prod_only_dead() -> u32 { 7 }",
                         "#[cfg(not(all(test, unix)))]",
@@ -344,6 +349,10 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("crates/omni-cua-action/src/drv.rs::self_rec_fn", joined)
             self.assertIn("crates/omni-cua-action/src/drv.rs::array_rec_dead", joined)
             self.assertIn("crates/omni-cua-action/src/drv.rs::prod_only_dead", joined)
+            self.assertIn("crates/omni-cua-action/src/drv.rs::raw_true_dead", joined)
+            self.assertIn("crates/omni-cua-action/src/drv.rs::after_ge_generic_dead", joined)
+            self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/drv.rs::$n", joined)
+            self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::$n", joined)
             self.assertIn("crates/omni-cua-action/src/drv.rs::nested_not_prod_dead", joined)
             self.assertNotIn("used_fn", joined)
             self.assertNotIn("test_only_helper", joined)
@@ -371,14 +380,27 @@ class AntiBloatGateTests(unittest.TestCase):
                 any("DUAL-TRACK VIOLATION" in e and "dispatch_atoms_with_epoch" in e for e in errs), errs
             )
 
-            # Thin delegating wrapper (<=12L calling new fn, including [T; N] signature & array turbofish) is allowed
+            # Thin delegating wrapper (<=12L calling new fn, including [T; N] signature, array turbofish & r# raw ident) is allowed
             thin = (
-                "pub fn dispatch_atoms<T>(x: [u8; 32]) -> i32 {\n    dispatch_atoms_with_epoch::<[u8; 32]>(x)\n}\n"
-                "pub fn dispatch_atoms_with_epoch<T>(x: [u8; 32]) -> i32 {\n    x[0] as i32\n}\n"
+                "pub fn dispatch_atoms<T>(x: [u8; 32]) -> i32 {\n    r#dispatch_atoms_with_epoch::<[u8; 32]>(x)\n}\n"
+                "pub fn r#dispatch_atoms_with_epoch<T>(x: [u8; 32]) -> i32 {\n    x[0] as i32\n}\n"
             )
             write_file(tmp, "crates/omni-cua-action/src/drv.rs", thin)
             code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
             self.assertEqual(code, 0, errs)
+
+            # Multi-digit _v10 dual-track must also be caught, and empty --base "" must fail closed
+            write_file(
+                tmp,
+                "crates/omni-cua-action/src/drv.rs",
+                old_body + "\npub fn dispatch_atoms_v10(x: i32) -> i32 {\n    x + 10\n}\n",
+            )
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("DUAL-TRACK VIOLATION" in e and "dispatch_atoms_v10" in e for e in errs), errs)
+            code_empty, errs_empty, _ = ab.evaluate(tmp, bp, base_ref="")
+            self.assertEqual(code_empty, 1)
+            self.assertTrue(any("Invalid or unfetched base ref" in e for e in errs_empty), errs_empty)
 
     def test_deletion_wave_requires_net_deletions_excluding_cargo_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td:

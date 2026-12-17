@@ -29,7 +29,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from rust_lexer import IDENT_RE, PUB_USE_BLOCK_RE, strip_rust_comments  # noqa: E402
+from rust_lexer import IDENT_RE, PUB_USE_BLOCK_RE, norm_ident, strip_rust_comments  # noqa: E402
 from rust_syntax import (  # noqa: E402
     body_calls_fn,
     extract_oversized_prod_fns,
@@ -70,7 +70,7 @@ SKIP_PUB_FN_NAMES = {
     "run",
 }
 DUAL_TRACK_SUFFIX_RE = re.compile(
-    r"^([a-z][a-z0-9_]{2,})_(with_[a-z0-9_]+|v[1-9]|new|old|detached|strict|atomic|safe|checked|honest|legacy|compat|next|alt|impl)$"
+    r"^([a-z][a-z0-9_]{2,})_(with_[a-z0-9_]+|v[1-9]\d*|new|old|detached|strict|atomic|safe|checked|honest|legacy|compat|next|alt|impl)$"
 )
 GENERATED_OR_LOCK_FILES = {"Cargo.lock"}
 
@@ -134,7 +134,7 @@ def scan_workspace(root: Path) -> dict:
             clean = strip_rust_comments(text, mask_literals=True)
             clines = clean.splitlines()
             cleaned_rs_text[rel] = clean
-            ident_counts.update(IDENT_RE.findall(PUB_USE_BLOCK_RE.sub(" ", clean)))
+            ident_counts.update(norm_ident(tok) for tok in IDENT_RE.findall(PUB_USE_BLOCK_RE.sub(" ", clean)))
             for key, span in extract_oversized_tests(rel, clines, TEST_FN_LINE_CAP):
                 oversized_test_fns[key] = max(oversized_test_fns.get(key, 0), span)
             if rel.startswith("crates/") and "/src/" in rel and not rel.startswith("crates/omni-cua-harness-tests/"):
@@ -150,9 +150,9 @@ def scan_workspace(root: Path) -> dict:
         fns = extract_prod_pub_fn_spans(clean)
         prod_pub_fn_map[rel] = fns
         for name, _sl, _el, start_off, end_off in fns:
-            if name in SKIP_PUB_FN_NAMES:
+            if name in SKIP_PUB_FN_NAMES or name.startswith("$"):
                 continue
-            self_occ = sum(1 for tok in IDENT_RE.findall(clean[start_off:end_off]) if tok == name)
+            self_occ = sum(1 for tok in IDENT_RE.findall(clean[start_off:end_off]) if norm_ident(tok) == name)
             if ident_counts[name] <= self_occ:
                 zero_caller_pub_fns.append(f"{rel}::{name}")
 
@@ -174,7 +174,7 @@ def resolve_merge_base(root: Path, base_ref: str) -> str | None:
     ):
         return None
     mb = subprocess.run(["git", "merge-base", base_ref, "HEAD"], cwd=root, capture_output=True, text=True)
-    return mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else base_ref
+    return mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else None
 
 
 def parse_baseline_json(raw: str, source_label: str) -> tuple[dict | None, list[str]]:
@@ -336,7 +336,7 @@ def evaluate(
 ) -> tuple[int, list[str], str]:
     """Run all anti-bloat gates against `root` and `baseline_path`."""
     merge_base: str | None = None
-    if base_ref:
+    if base_ref is not None:
         merge_base = resolve_merge_base(root, base_ref)
         if not merge_base:
             return 1, [f"Invalid or unfetched base ref: '{base_ref}' (refusing to fail-open)."], ""

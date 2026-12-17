@@ -21,8 +21,10 @@ sys.dont_write_bytecode = True
 
 from rust_lexer import (  # noqa: E402
     PAIRS,
+    RUST_STRICT_KWS,
     Tok,
     classify_attr,
+    norm_ident,
     scan_attr_chain,
     skip_angles,
     skip_pair,
@@ -34,23 +36,25 @@ _FN_MODS = frozenset(("async", "const", "unsafe", "extern", "safe"))
 _CONTAINERS = frozenset(("mod", "trait", "impl"))
 _DATA_ITEMS = frozenset(("struct", "enum"))
 _SEMI_ITEMS = frozenset(("use", "type", "static"))
-_RUST_STRICT_KWS = frozenset(
-    (
-        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-        "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
-        "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
-        "true", "type", "unsafe", "use", "where", "while",
-    )
-)
 
 
 def _is_ident_name(tok: Tok) -> bool:
-    return tok[0] == "ID" and tok[1] not in _RUST_STRICT_KWS
+    return tok[0] == "ID" and tok[1] not in RUST_STRICT_KWS
+
+
+def _match_fn_name(toks: list[Tok], idx: int, limit: int) -> tuple[str, int] | None:
+    """Match a function name identifier or `macro_rules!` `$name` metavariable after `fn`."""
+    if idx < limit and _is_ident_name(toks[idx]):
+        return norm_ident(toks[idx][1]), idx + 1
+    if idx + 1 < limit and toks[idx][1] == "$" and _is_ident_name(toks[idx + 1]):
+        return f"${toks[idx + 1][1]}", idx + 2
+    return None
 
 
 def _scan_fn_end(toks: list[Tok], fn_idx: int, limit: int) -> int:
-    """Return exclusive end token index of `fn <id>[<...>](...) [-> ...] [where ...] ({ ... } | ;)`."""
-    k = fn_idx + 2
+    """Return exclusive end token index of `fn <id|$id>[<...>](...) [-> ...] [where ...] ({ ... } | ;)`."""
+    matched = _match_fn_name(toks, fn_idx + 1, limit)
+    k = matched[1] if matched is not None else fn_idx + 2
     if k < limit and toks[k][1] == "<":
         k = min(limit, skip_angles(toks, k))
     if k < limit and toks[k][1] == "(":
@@ -164,7 +168,7 @@ def _parse_item_after_attrs(toks: list[Tok], k: int, limit: int) -> tuple[str, i
         return "unknown", -1, limit
 
     kw = toks[k][1]
-    if kw == "fn" and k + 1 < limit and _is_ident_name(toks[k + 1]):
+    if kw == "fn" and _match_fn_name(toks, k + 1, limit) is not None:
         return "fn", -1, _scan_fn_end(toks, k, limit)
 
     is_extern_block = kw == "extern" and (
@@ -199,9 +203,20 @@ def _walk_items(
     limit: int,
     strict_spans: list[tuple[int, int]],
     audit_spans: list[tuple[int, int]],
+    container_span: tuple[int, int] | None = None,
 ) -> None:
     """Recursively walk top-level / `mod` / `impl` / `trait` / `extern` items to collect test spans."""
     i = start
+    inner_strict_cfg = False
+    while i + 2 < limit and toks[i][1] == "#" and toks[i + 1][1] == "!" and toks[i + 2][1] == "[":
+        end_attr = min(limit, skip_pair(toks, i + 2))
+        if classify_attr(toks[i + 3 : end_attr - 1])[0]:
+            inner_strict_cfg = True
+        i = end_attr
+    if inner_strict_cfg and container_span is not None:
+        strict_spans.append(container_span)
+        audit_spans.append(container_span)
+        return
     while i < limit:
         if toks[i][1] == ";":
             i += 1
@@ -237,7 +252,14 @@ def _walk_items(
             if kind == "fn" and is_poss_test:
                 audit_spans.append((toks[item_start][2], toks[end - 1][3]))
             if kind == "container" and brace != -1 and end - 1 > brace + 1:
-                _walk_items(toks, brace + 1, end - 1, strict_spans, audit_spans)
+                _walk_items(
+                    toks,
+                    brace + 1,
+                    end - 1,
+                    strict_spans,
+                    audit_spans,
+                    (toks[item_start][2], toks[end - 1][3]),
+                )
         i = end
 
 
@@ -266,9 +288,10 @@ def _iter_possible_test_fns(toks: list[Tok]) -> list[tuple[str, int, int, int]]:
                 attrs, cur = chain
                 if any(classify_attr(a)[2] for a in attrs):
                     k = _skip_fn_mods_forward(toks, cur, n)
-                    if k + 1 < n and toks[k][1] == "fn" and _is_ident_name(toks[k + 1]):
+                    matched = _match_fn_name(toks, k + 1, n) if (k < n and toks[k][1] == "fn") else None
+                    if matched is not None:
                         end_idx = _scan_fn_end(toks, k, n)
-                        found.append((toks[k + 1][1], toks[i][2], toks[cur][2], toks[end_idx - 1][3]))
+                        found.append((matched[0], toks[i][2], toks[cur][2], toks[end_idx - 1][3]))
                         i = end_idx
                         continue
                 i = cur
@@ -282,7 +305,8 @@ def _collect_test_spans(masked: str) -> tuple[list[tuple[int, int]], list[tuple[
     toks = tokenize_rust(masked)
     strict_spans: list[tuple[int, int]] = []
     audit_spans: list[tuple[int, int]] = []
-    _walk_items(toks, 0, len(toks), strict_spans, audit_spans)
+    file_span = (toks[0][2], toks[-1][3]) if toks else None
+    _walk_items(toks, 0, len(toks), strict_spans, audit_spans, file_span)
     for _, attr_s, _, end_o in _iter_possible_test_fns(toks):
         if not any(es <= attr_s and end_o <= ee for es, ee in audit_spans):
             audit_spans.append((attr_s, end_o))
@@ -348,7 +372,8 @@ def _iter_prod_fns(masked: str) -> list[tuple[str, bool, int, int, int, int]]:
             if i + 1 < n and toks[i + 1][1] == "[":
                 i = skip_pair(toks, i + 1)
                 continue
-        if toks[i][1] == "fn" and i + 1 < n and _is_ident_name(toks[i + 1]):
+        matched = _match_fn_name(toks, i + 1, n) if toks[i][1] == "fn" else None
+        if matched is not None:
             j = i - 1
             while j >= 0:
                 if toks[j][0] == "STR" and j > 0 and toks[j - 1][1] == "extern":
@@ -363,7 +388,7 @@ def _iter_prod_fns(masked: str) -> list[tuple[str, bool, int, int, int, int]]:
             s_off, e_off = toks[start_tok][2], toks[end_idx - 1][3]
             sl = prod.count("\n", 0, s_off)
             el = prod.count("\n", 0, max(s_off, e_off - 1))
-            found.append((toks[i + 1][1], is_pub, sl, el, s_off, e_off))
+            found.append((matched[0], is_pub, sl, el, s_off, e_off))
         i += 1
     return found
 
@@ -384,11 +409,12 @@ def extract_prod_pub_fns(clean_lines: list[str]) -> list[tuple[str, int, int]]:
 
 
 def body_calls_fn(masked_body: str, callee: str) -> bool:
-    """Return True if `masked_body` invokes `callee(...)` or `callee::<...>(...)` (including `[T; N]` turbofish)."""
+    """Return True if `masked_body` invokes `callee(...)` or `callee::<...>(...)` (including `[T; N]` & `r#` raw idents)."""
+    target = norm_ident(callee)
     toks = tokenize_rust(masked_body)
     n = len(toks)
     for i, (kind, text, _, _) in enumerate(toks):
-        if kind != "ID" or text != callee:
+        if kind != "ID" or norm_ident(text) != target:
             continue
         k = i + 1
         if k + 1 < n and toks[k][1] == "::" and toks[k + 1][1] == "<":

@@ -272,6 +272,14 @@ def run_self_test() -> int:
         "pub fn evil_const_generic<#[cfg(test)] const N: usize>() -> i32 { Some(2).unwrap() }\n",
         "pub struct S<#[cfg(test)] const N: usize = 1> { pub x: i32 }\npub fn after_s() -> i32 { Some(2).unwrap() }\n",
         "pub struct K<const N: usize>([u8; N]);\nimpl<#[cfg(test)] const N: usize> K<N> { pub fn bad() -> i32 { Some(2).unwrap() } }\n",
+        # Redesign2-R1 regressions: `>=` in generic default bound, `r#true` in cfg_attr, inner `#![cfg(test)]`, `cfg_attr(not(test), cfg(any()))`, macro metavars:
+        "#[cfg(test)]\nstruct Dummy<T: From<u8>=u8> { x: T }\npub fn after_ge_generic() -> u8 { Some(2u8).unwrap() }\n",
+        "#[cfg_attr(r#true, cfg(test))]\npub fn raw_true_cfg_bypass() -> u8 { Some(2u8).unwrap() }\n",
+        "#[cfg_attr(r#true, test)]\npub fn raw_true_test_bypass() -> u8 { Some(2u8).unwrap() }\n",
+        'mod inner_cfg_mod { #![cfg(test)]\nfn h() { if std::env::var("X").is_err() { return; } } }\n',
+        '#[cfg_attr(not(test), cfg(any()))]\nmod sneaky_tests { fn h() { if std::env::var("X").is_err() { return; } } }\n',
+        "macro_rules! def_allow { ($tool:ident) => { #[allow($tool::unwrap_used)] pub fn f() {} }; }\n",
+        'macro_rules! def_skip { ($n:ident) => { #[test] fn $n() { if std::env::var("X").is_err() { return; } } }; }\n',
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 
@@ -371,7 +379,7 @@ def main() -> int:
         return run_self_test()
 
     base_ref = sys.argv[1] if len(sys.argv) > 1 else None
-    if base_ref:
+    if base_ref is not None:
         try:
             git_run(["rev-parse", "--verify", f"{base_ref}^{{commit}}"])
         except RuntimeError:

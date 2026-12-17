@@ -30,8 +30,25 @@ PUB_USE_BLOCK_RE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\b[^;]*;", re.DOTALL
 IDENT_RE = re.compile(r"(?<![A-Za-z0-9_#])(?:r#)?[A-Za-z_][A-Za-z0-9_]*\b")
 
 
-def _norm_id(text: str) -> str:
-    return text[2:] if text.startswith("r#") else text
+RUST_STRICT_KWS = frozenset(
+    (
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
+        "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+        "true", "type", "unsafe", "use", "where", "while",
+    )
+)
+
+
+def norm_ident(text: str) -> str:
+    """Normalize `r#ident` to `ident` iff `ident` is not a Rust strict keyword (preserves `r#match`/`r#true`)."""
+    if text.startswith("r#"):
+        bare = text[2:]
+        return text if bare in RUST_STRICT_KWS else bare
+    return text
+
+
+_norm_id = norm_ident
 
 
 def _is_id(ch: str) -> bool:
@@ -203,7 +220,7 @@ def skip_angles(toks: list[Tok], i: int) -> int:
             i = skip_pair(toks, i)
         elif t == "<":
             depth, i = depth + 1, i + 1
-        elif t == ">":
+        elif t in (">", ">="):
             depth, i = depth - 1, i + 1
         elif t == ";":
             break
@@ -247,7 +264,8 @@ def _eval_cfg_toks(toks: list[Tok], test_val: int) -> int | None:
         nonlocal pos
         if pos >= n or toks[pos][0] != "ID":
             return None
-        name, has_path = _norm_id(toks[pos][1]), False
+        raw = toks[pos][1]
+        name, has_path = norm_ident(raw), False
         pos += 1
         while pos < n and toks[pos][1] == "::":
             pos += 1
@@ -285,7 +303,11 @@ def _eval_cfg_toks(toks: list[Tok], test_val: int) -> int | None:
                 return _CFG_F if _CFG_F in args else (_CFG_T if all(a == _CFG_T for a in args) else _CFG_U)
             return _CFG_T if _CFG_T in args else (_CFG_F if all(a == _CFG_F for a in args) else _CFG_U)
         if not has_path:
-            return test_val if name == "test" else (_CFG_T if name == "true" else (_CFG_F if name == "false" else _CFG_U))
+            if raw == "true":
+                return _CFG_T
+            if raw == "false":
+                return _CFG_F
+            return test_val if name == "test" else _CFG_U
         return _CFG_U
 
     val = pred()
@@ -304,15 +326,56 @@ def _parse_attr_path(inner: list[Tok]) -> tuple[list[str], int]:
     return segs, j
 
 
+def _cfg_and(a: int, b: int) -> int:
+    return _CFG_F if (a == _CFG_F or b == _CFG_F) else (_CFG_T if (a == _CFG_T and b == _CFG_T) else _CFG_U)
+
+
+def _gate_effect(pred_val: int, sub_val: int) -> int:
+    if pred_val == _CFG_F:
+        return _CFG_T
+    if pred_val == _CFG_T:
+        return sub_val
+    return _CFG_T if sub_val == _CFG_T else _CFG_U
+
+
+def _eval_cfg_effect(inner: list[Tok]) -> tuple[int, int]:
+    """Return `(prod_enabled, test_enabled)` Kleene values for `cfg(...)` or nested `cfg_attr(...)`."""
+    segs_id, j = _parse_attr_path(inner)
+    if not segs_id:
+        return _CFG_T, _CFG_T
+    n, path_str = len(inner), "::".join(segs_id)
+    if path_str in _CFG_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
+        p = inner[j + 1 : n - 1]
+        pv, tv = _eval_cfg_toks(p, _CFG_F), _eval_cfg_toks(p, _CFG_T)
+        return (_CFG_U, _CFG_U) if (pv is None or tv is None) else (pv, tv)
+    if path_str in _CFG_ATTR_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
+        segs = _split_top_commas(inner[j + 1 : n - 1])
+        if len(segs) < 2 or not segs[0]:
+            return _CFG_U, _CFG_U
+        pv, tv = _eval_cfg_toks(segs[0], _CFG_F), _eval_cfg_toks(segs[0], _CFG_T)
+        if pv is None or tv is None:
+            return _CFG_U, _CFG_U
+        eff_p, eff_t = _CFG_T, _CFG_T
+        for sub in segs[1:]:
+            if not sub:
+                continue
+            sp, st = _eval_cfg_effect(sub)
+            eff_p = _cfg_and(eff_p, _gate_effect(pv, sp))
+            eff_t = _cfg_and(eff_t, _gate_effect(tv, st))
+        return eff_p, eff_t
+    return _CFG_T, _CFG_T
+
+
 def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
     """Return `(is_strict_cfg_test, is_uncond_test_attr, is_possible_test_attr)` for tokens inside `#[...]`."""
     segs_id, j = _parse_attr_path(inner)
     if not segs_id:
         return False, False, False
     n, path_str = len(inner), "::".join(segs_id)
+    eff_p, eff_t = _eval_cfg_effect(inner)
+    strict_cfg = eff_p == _CFG_F and eff_t in (_CFG_T, _CFG_U)
     if path_str in _CFG_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
-        p = inner[j + 1 : n - 1]
-        return (_eval_cfg_toks(p, _CFG_F) == _CFG_F and _eval_cfg_toks(p, _CFG_T) in (_CFG_T, _CFG_U)), False, False
+        return strict_cfg, False, False
     if path_str in _CFG_ATTR_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
         segs = _split_top_commas(inner[j + 1 : n - 1])
         if len(segs) < 2 or not segs[0]:
@@ -321,7 +384,6 @@ def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
         if pv is None or tv is None:
             return False, False, False
         subs = [classify_attr(s) for s in segs[1:] if s]
-        strict_cfg = pv == _CFG_T and any(c for c, _, _ in subs)
         uncond_tst = pv == _CFG_T and tv != _CFG_F and any(u for _, u, _ in subs)
         poss_tst = tv != _CFG_F and any(p for _, _, p in subs)
         return strict_cfg, uncond_tst, poss_tst
@@ -346,9 +408,11 @@ def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) ->
     if check_lint and segs_id[-1] in ("allow", "expect") and j < n and inner[j][1] == "(":
         args = inner[j + 1 : skip_pair(inner, j) - 1]
         for k, tok in enumerate(args):
+            if tok[1] == "$" and k + 1 < len(args) and args[k + 1][0] == "ID":
+                return ["lint"]
             if tok[0] != "ID":
                 continue
-            name = _norm_id(tok[1])
+            name = norm_ident(tok[1])
             if name == "warnings" or (name == "clippy" and k + 1 < len(args) and args[k + 1][1] == "::"):
                 return ["lint"]
     return []
