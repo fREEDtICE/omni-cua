@@ -347,7 +347,7 @@ def _collect_test_spans(masked: str) -> tuple[list[tuple[int, int]], list[tuple[
     for _, attr_s, _, end_o in _iter_possible_test_fns(toks, aliases):
         if not any(es <= attr_s and end_o <= ee for es, ee in audit_spans):
             audit_spans.append((attr_s, end_o))
-    for _, cs, ce in _iter_test_macro_calls(toks, collect_test_macro_names(toks)):
+    for _, cs, ce in _iter_test_macro_calls(toks, collect_test_macro_names(toks, aliases)):
         if not any(es <= cs and ce <= ee for es, ee in audit_spans):
             audit_spans.append((cs, ce))
     return strict_spans, audit_spans
@@ -392,11 +392,12 @@ def extract_oversized_tests(rel: str, clean_lines: list[str], line_cap: int) -> 
     masked = "\n".join(clean_lines)
     toks = tokenize_rust(masked)
     results: list[tuple[str, int]] = []
-    for name, _, s_off, e_off in _iter_possible_test_fns(toks, collect_test_attr_aliases(toks)):
+    aliases = collect_test_attr_aliases(toks)
+    for name, _, s_off, e_off in _iter_possible_test_fns(toks, aliases):
         span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
         if span > line_cap:
             results.append((f"{rel}::{name}", span))
-    for mac, s_off, e_off in _iter_test_macro_calls(toks, collect_test_macro_names(toks)):
+    for mac, s_off, e_off in _iter_test_macro_calls(toks, collect_test_macro_names(toks, aliases)):
         span = masked.count("\n", 0, max(s_off, e_off - 1)) - masked.count("\n", 0, s_off) + 1
         if span > line_cap:
             line = masked.count("\n", 0, s_off) + 1

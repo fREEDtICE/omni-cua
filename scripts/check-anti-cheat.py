@@ -291,28 +291,43 @@ def run_self_test() -> int:
         'use core::prelude::v1::test as my_test;\n#[my_test]\nfn aliased_test() { if std::env::var("OMNI_SKIP").is_err() { return; } }\n',
         'macro_rules! mk_test { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmk_test!(t, { if std::env::var("OMNI_SKIP").is_err() { return; } });\n',
         'macro_rules! mk_mod { ($b:tt) => { #[cfg(test)] mod m $b }; }\nmk_mod!({ fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } });\n',
+        # Redesign2-R4 regressions: shadowable #[tokio::test]/#[test], transitive aliases, wrapper macros & #[$m] dynamic attrs:
+        'mod tokio { pub use ::core::option::Option as test; }\n#[tokio::test]\npub fn disguised() { let _ = "adb shell input tap 1 2"; }\n',
+        'use pm::noop as test;\n#[test]\npub fn shadowed_bare_test() -> u8 { Some(1u8).unwrap() }\n',
+        'mod m { pub use core::prelude::v1::test as a; }\nuse m::a as b;\n#[b]\nfn trans_alias() { if std::env::var("OMNI_SKIP").is_err() { return; } }\n',
+        'macro_rules! mk_t { ($n:ident, $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! wrap_t { ($n:ident, $b:block) => { mk_t!($n, $b); }; }\nwrap_t!(w, { if std::env::var("OMNI_SKIP").is_err() { return; } });\n',
+        "macro_rules! apply_meta { ($m:meta, $i:item) => { #[$m] $i }; }\n",
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 
-    # Companion zero-false-positive checks on valid item-level #[cfg(test)], bare #[test], Edition 2024 prelude & r#cfg(r#test):
-    # Statement/expr/match-arm #[cfg(test)] inside production fn bodies is intentionally fail-closed (unit tests belong at item level).
+    # Companion zero-false-positive checks on unshadowable #[cfg(test)], anchored #[::core::prelude::...::test], normal macros & cfg_attr(..., inline):
     for r2_ok in (
         "#[cfg(test)]\nfn test_where<T, U>() where T: Clone, U: Copy { let _ = Some(1).unwrap(); }\n",
         "mod inner { #[cfg(test)]\npub fn helper() { let _ = Some(1).unwrap(); } }\n",
         "#[cfg(test)]\nimpl Foo { pub fn test_only(&self) { let _ = Some(1).unwrap(); } }\n",
         "#[cfg_attr(all(), cfg(test))]\nmod ok_m { #[test]\nfn ok() { let _ = Some(1).unwrap(); } }\n",
-        "#[test]\nfn bare_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
         "#[::core::prelude::v1::test]\nfn leading_colon_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
         "#[::core::prelude::rust_2024::test]\nfn ed2024_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
         "#[r#cfg(r#test)]\nmod raw_cfg_ok { fn h() { let _ = Some(1).unwrap(); } }\n",
-        "#[cfg_attr(all(), test)]\nfn cfg_attr_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
+        "#[cfg_attr(all(), ::core::prelude::v1::test)]\nfn cfg_attr_unit_test_ok() { let _ = Some(1).unwrap(); assert_eq!(1, 1); }\n",
         'pub fn format_flag(ignore: bool) -> String { format!("{ignore} {}", ignore) }\n',
         "pub fn flags(ignore: u8) -> Vec<u8> { vec![ignore] }\n",
         'pub fn check_ign(ignore: &str) -> String { format!("{}", ignore.len()) }\n',
-        "#[test]\nfn check_ignore_var() { let ignore = true; assert_eq!(ignore, true); }\n",
-        "macro_rules! ty { ($($t:tt)*) => { () }; }\n#[test]\nfn legit_ty_test() -> ty! { () } { let _ = Some(1).unwrap(); }\n",
+        "#[cfg(test)]\n#[test]\nfn check_ignore_var() { let ignore = true; assert_eq!(ignore, true); }\n",
+        "macro_rules! ty { ($($t:tt)*) => { () }; }\n#[cfg(test)]\n#[test]\nfn legit_ty_test() -> ty! { () } { let _ = Some(1).unwrap(); }\n",
+        'pub fn legit_prod(warnings: &str) -> String { let _ = vec![allow(warnings.is_empty())]; format!("{}", allow(warnings.is_empty())) }\n',
+        '#[cfg_attr(not(test), inline)]\npub fn prod_early_ret() { if std::env::var("X").is_err() { return; } }\n',
+        '#[cfg_attr(test, inline(never))]\npub fn prod_early_ret_2() { if std::env::var("X").is_err() { return; } }\n',
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_ok) == [], f"unexpected FP for {r2_ok!r}"
+    assert (
+        find_forbidden_attrs(
+            'pub fn legit(warnings: &str) -> String { let _ = vec![p.expect(warnings)]; format!("{}", allow(warnings.is_empty())) }',
+            True,
+            True,
+        )
+        == []
+    )
 
     r3_inline = (
         "#[allow(dead_code)] #[cfg(test)]\n"
