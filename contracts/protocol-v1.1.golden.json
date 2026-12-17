@@ -1,0 +1,205 @@
+{
+  "atom_op_names": [
+    "pointer_move",
+    "pointer_down",
+    "pointer_up",
+    "wheel",
+    "key_down",
+    "key_up",
+    "text_input",
+    "clipboard_set",
+    "clipboard_get",
+    "scan_device",
+    "scan_apps",
+    "os_open",
+    "sleep"
+  ],
+  "atom_ops": [
+    {
+      "op": "pointer_move",
+      "pointer_id": 0,
+      "x": 0.5,
+      "y": 0.25
+    },
+    {
+      "button": "left",
+      "op": "pointer_down",
+      "pointer_id": 0
+    },
+    {
+      "button": "left",
+      "op": "pointer_up",
+      "pointer_id": 0
+    },
+    {
+      "dx": 0,
+      "dy": -120,
+      "op": "wheel"
+    },
+    {
+      "key": "primary",
+      "op": "key_down"
+    },
+    {
+      "key": "primary",
+      "op": "key_up"
+    },
+    {
+      "op": "text_input",
+      "text": "omni-cua"
+    },
+    {
+      "op": "clipboard_set",
+      "text": "clip"
+    },
+    {
+      "op": "clipboard_get"
+    },
+    {
+      "op": "scan_device"
+    },
+    {
+      "op": "scan_apps",
+      "query": "browser"
+    },
+    {
+      "op": "os_open",
+      "target": {
+        "kind": "url",
+        "value": "https://example.com"
+      }
+    },
+    {
+      "ms": 30,
+      "op": "sleep"
+    }
+  ],
+  "atom_primitive_count": 13,
+  "device_endpoints": [
+    {
+      "kind": "local_desktop"
+    },
+    {
+      "adb_target": "emulator-5554",
+      "control_addr": "127.0.0.1:27184",
+      "kind": "android_scrcpy",
+      "video_addr": "127.0.0.1:27183"
+    },
+    {
+      "kind": "ios_wda",
+      "mjpeg_stream_url": "http://127.0.0.1:9100",
+      "udid": "00008110-DEMO",
+      "wda_base_url": "http://127.0.0.1:8100"
+    }
+  ],
+  "protocol_version": "1.1",
+  "sse_events": [
+    {
+      "deploy_mode": "local",
+      "device_profile": {
+        "default_browser": {
+          "category": "browser",
+          "id": "com.apple.Safari",
+          "name": "Safari"
+        },
+        "display": {
+          "logical_size": [
+            1512,
+            982
+          ],
+          "origin": [
+            0,
+            0
+          ],
+          "physical_size": [
+            3024,
+            1964
+          ],
+          "rotation": 0,
+          "scale_factor": 2.0
+        },
+        "foreground": {
+          "app_id": "com.apple.finder",
+          "title": "Desktop"
+        },
+        "installed_apps": [],
+        "os": "macos"
+      },
+      "event": "session_ready",
+      "session_id": "sess_01"
+    },
+    {
+      "changed_ratio": 1.0,
+      "dirty_rects": [
+        {
+          "height": 1.0,
+          "width": 1.0,
+          "x": 0.0,
+          "y": 0.0
+        }
+      ],
+      "event": "frame_delta",
+      "frame_seq": 1,
+      "is_keyframe": true,
+      "ts_ms": 1000
+    },
+    {
+      "atoms": [
+        {
+          "ms": 10,
+          "op": "sleep"
+        }
+      ],
+      "event": "action_planned",
+      "raw_macro": "click(0.5, 0.5)",
+      "step": 1
+    },
+    {
+      "elapsed_ms": 10,
+      "event": "action_executed",
+      "foreground_app": "com.apple.Safari",
+      "receipts": [
+        {
+          "elapsed_ms": 10,
+          "index": 0,
+          "ok": true,
+          "op": "sleep"
+        }
+      ],
+      "step": 1
+    },
+    {
+      "completion_tokens": 40,
+      "event": "usage_update",
+      "prompt_cache_hit_tokens": 800,
+      "prompt_tokens": 1000,
+      "ttft_ms": 120
+    },
+    {
+      "event": "task_completed",
+      "reason": "done",
+      "summary": "ok",
+      "total_elapsed_ms": 150,
+      "total_steps": 1
+    },
+    {
+      "error_code": "DEVICE_DISCONNECTED",
+      "event": "task_failed",
+      "reason": "disconnect",
+      "total_elapsed_ms": 150,
+      "total_steps": 1
+    },
+    {
+      "event": "task_cancelled",
+      "reason": "emergency_stop",
+      "total_elapsed_ms": 25,
+      "total_steps": 1
+    },
+    {
+      "event": "task_stagnated",
+      "reason": "no UI delta",
+      "total_elapsed_ms": 900,
+      "total_steps": 3
+    }
+  ]
+}

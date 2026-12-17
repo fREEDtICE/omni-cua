@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/omni-cua-failpoints",
+    "crates/omni-cua-protocol",
+    "crates/omni-cua-capture",
+    "crates/omni-cua-action",
+    "crates/omni-cua-model",
+    "crates/omni-cua-node-server",
+    "crates/omni-cua-runtime",
+    "crates/omni-cua-harness-tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+repository = "https://github.com/fREEDtICE/omni-cua"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+unused_workspace_package_fields = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"
+todo = "warn"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+async-trait = "0.1"
+fail = "0.5"
+hex = "0.4"
+proptest = "1.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
+
+omni-cua-failpoints = { path = "crates/omni-cua-failpoints" }
+omni-cua-protocol = { path = "crates/omni-cua-protocol" }
+omni-cua-capture = { path = "crates/omni-cua-capture" }
+omni-cua-action = { path = "crates/omni-cua-action" }
+omni-cua-model = { path = "crates/omni-cua-model" }
+omni-cua-runtime = { path = "crates/omni-cua-runtime" }

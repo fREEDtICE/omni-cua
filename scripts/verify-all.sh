@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# T2 Full Pre-PR Mechanical Gate for omni-cua (zero warnings, zero fake-green).
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export RUSTFLAGS="-D warnings"
+export RUSTDOCFLAGS="-D warnings"
+
+echo "=== [1/11] Formatting check ==="
+cargo fmt --all -- --check
+
+echo "=== [2/11] Strict Clippy & Cargo Manifest Lints (default + feature matrix) ==="
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p omni-cua-harness-tests --features failpoints --all-targets -- -D warnings
+cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
+cargo clippy -p omni-cua-harness-tests --features live-model --tests -- -D warnings
+
+echo "=== [3/11] Architectural dependency boundaries, affected-crates & anti-god-file guard ==="
+python3 scripts/check-arch-deps.py
+python3 scripts/affected-crates.py --self-test
+python3 scripts/check-file-size.py --self-test
+python3 scripts/check-file-size.py
+
+echo "=== [4/11] Dependency & license policy check (cargo-deny) ==="
+if ! command -v cargo-deny >/dev/null 2>&1; then
+  echo "[FAIL] cargo-deny is not installed. Install via 'brew install cargo-deny' or 'cargo install --locked cargo-deny'." >&2
+  exit 1
+fi
+cargo deny --all-features check bans sources licenses
+
+echo "=== [5/11] Unit tests (lib + bins) & compile_fail doctests ==="
+cargo test --workspace --lib --bins
+cargo test --workspace --doc
+
+echo "=== [6/11] Build real workspace binaries for black-box acceptance ==="
+cargo build -p omni-cua-runtime -p omni-cua-node-server
+
+echo "=== [7/11] Protected invariants, golden contracts, default failpoints & black-box acceptance ==="
+cargo test -p omni-cua-harness-tests --no-run
+cargo test -p omni-cua-harness-tests --test invariants
+cargo test -p omni-cua-harness-tests --test contracts
+cargo test -p omni-cua-harness-tests --test failpoints
+cargo test -p omni-cua-harness-tests --test acceptance_blackbox
+
+echo "=== [8/11] Deterministic Failpoints injection suite (--features failpoints) ==="
+cargo test -p omni-cua-harness-tests --features failpoints --test failpoints -- --test-threads=1
+
+echo "=== [9/11] Default Release build (zero failpoints overhead) ==="
+cargo build --release -p omni-cua-runtime -p omni-cua-node-server
+
+echo "=== [10/11] Upgraded Anti-cheat & static guardrail scan (self-test + working tree + branch diff) ==="
+bash scripts/check-anti-cheat.sh --self-test
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  bash scripts/check-anti-cheat.sh origin/main
+fi
+bash scripts/check-anti-cheat.sh
+
+echo "=== [11/11] Knowledge layer governance gate (K0-K4 metadata & cross-layer co-change guard) ==="
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  bash scripts/check-knowledge-layers.sh origin/main
+fi
+bash scripts/check-knowledge-layers.sh
+
+echo "=== ALL T2 HARNESS GATES PASSED ==="

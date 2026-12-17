@@ -20,3 +20,7 @@ Thumbs.db
 runs/
 *.log
 *.jsonl
+
+# Python bytecode
+__pycache__/
+*.py[cod]

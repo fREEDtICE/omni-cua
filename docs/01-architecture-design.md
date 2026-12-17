@@ -1,3 +1,8 @@
+---
+layer: K1
+authority: architecture
+---
+
 # omni-cua 系统架构设计文档（v1.1 定稿）
 
 > **版本**：v1.1（架构定稿）  

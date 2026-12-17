@@ -1,0 +1,37 @@
+[package]
+name = "omni-cua-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "omni-cua"
+path = "src/main.rs"
+
+[features]
+default = []
+failpoints = [
+    "omni-cua-failpoints/failpoints",
+    "omni-cua-action/failpoints",
+    "omni-cua-capture/failpoints",
+    "omni-cua-model/failpoints",
+]
+
+[dependencies]
+async-trait = { workspace = true }
+hex = { workspace = true }
+omni-cua-action = { workspace = true }
+omni-cua-capture = { workspace = true }
+omni-cua-failpoints = { workspace = true }
+omni-cua-model = { workspace = true }
+omni-cua-protocol = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
