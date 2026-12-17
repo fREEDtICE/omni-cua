@@ -55,6 +55,9 @@ BANNED_FOR_CAPTURE = {
 }
 
 # Thin model transport layer MUST remain zero-capture, zero-action, and zero OS GUI FFI.
+# Note: `tokio`/`mio`/`socket2`/`ring` transitively use `windows-sys` for WinSock/BCrypt on Windows,
+# so `windows-sys` is banned as a direct dep of `omni-cua-model` and any transitive `Win32_UI_*` or
+# `Win32_Graphics_*` GUI feature on `windows-sys` is rejected below.
 BANNED_FOR_MODEL = {
     "omni-cua-capture",
     "omni-cua-action",
@@ -63,8 +66,10 @@ BANNED_FOR_MODEL = {
     "core-graphics",
     "x11rb",
     "windows",
-    "windows-sys",
 }
+
+BANNED_DIRECT_FOR_MODEL = {"windows-sys"}
+BANNED_MODEL_WINDOWS_GUI_PREFIXES = ("Win32_UI_", "Win32_Graphics_")
 
 
 def transitive_deps(resolve_nodes: dict, root_id: str) -> set[str]:
@@ -123,6 +128,24 @@ def main() -> int:
     check_boundary("omni-cua-action", BANNED_FOR_ACTION, name_to_id, pkgs, resolve_nodes, errors)
     check_boundary("omni-cua-capture", BANNED_FOR_CAPTURE, name_to_id, pkgs, resolve_nodes, errors)
     check_boundary("omni-cua-model", BANNED_FOR_MODEL, name_to_id, pkgs, resolve_nodes, errors)
+
+    model_id = name_to_id.get("omni-cua-model")
+    if model_id:
+        direct_names = {pkgs[d["pkg"]] for d in resolve_nodes.get(model_id, {}).get("deps", [])}
+        bad_direct = sorted(direct_names & BANNED_DIRECT_FOR_MODEL)
+        if bad_direct:
+            errors.append(f"BOUNDARY VIOLATION: omni-cua-model directly depends on {bad_direct}")
+        for dep_id in transitive_deps(resolve_nodes, model_id):
+            if pkgs.get(dep_id) == "windows-sys":
+                gui_feats = sorted(
+                    f
+                    for f in resolve_nodes.get(dep_id, {}).get("features", [])
+                    if f.startswith(BANNED_MODEL_WINDOWS_GUI_PREFIXES)
+                )
+                if gui_feats:
+                    errors.append(
+                        f"BOUNDARY VIOLATION: omni-cua-model transitively enables windows-sys GUI features {gui_feats}"
+                    )
 
     if errors:
         for err in errors:

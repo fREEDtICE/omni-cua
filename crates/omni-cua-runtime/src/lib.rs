@@ -5,16 +5,26 @@
 //! - L2 Prefix KV Cache `AppendOnlySession` immutability (`SealedPrefix`)
 //! - `StagnationGuard` (never misreports `TaskCompleted`)
 //! - `SseStreamTerminus` (every stream closes with an explicit terminal event)
+//! - Single-trunk `SessionBrain` execute-while-streaming + HTTP/SSE API (`docs/01` §8)
 //! - Secret redaction (`redact_secrets`)
 
+pub mod config;
 pub mod device_node;
+pub mod http_server;
 pub mod prefix_cache;
 pub mod redact;
+pub mod session_brain;
 pub mod sse_guard;
 pub mod stagnation;
+mod task_context;
 
+pub use config::parse_model_config_toml;
 pub use device_node::{DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode};
+pub use http_server::{
+    DeviceFactory, DeviceFactoryError, HonestUnwiredDeviceFactory, build_router,
+};
 pub use prefix_cache::{AppendOnlySession, PrefixError, SealedPrefix, SessionEntry};
 pub use redact::redact_secrets;
+pub use session_brain::{SessionBrain, TaskRequest};
 pub use sse_guard::{SseStreamTerminus, run_task_stream_with_terminus};
 pub use stagnation::StagnationGuard;

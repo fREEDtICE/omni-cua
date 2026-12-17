@@ -1,3 +1,5 @@
+mod session_brain;
+
 use omni_cua_action::{ActiveState, AtomComposer, CoordMapper, VirtualDesktopBounds};
 use omni_cua_capture::{TileDiffConfig, TileDiffGate};
 use omni_cua_model::{model_coord_to_normalized, validate_model_config};

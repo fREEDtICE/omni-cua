@@ -112,3 +112,161 @@ fn blackbox_node_server_binary_reports_healthy_device_node_role() {
     assert_eq!(json["atom_primitive_count"], 13);
     assert_eq!(json["failpoints_enabled"], false);
 }
+
+struct ChildKillGuard(std::process::Child);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn blackbox_omni_cua_serve_health_validation_and_honest_unwired_rejection() {
+    use std::io::{BufRead, BufReader};
+    let bin = require_binary("omni-cua");
+    let mut child = Command::new(&bin)
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn omni-cua serve");
+
+    let stdout = child.stdout.take().expect("capture serve stdout");
+    let _guard = ChildKillGuard(child);
+    let mut reader = BufReader::new(stdout);
+    let mut banner = String::new();
+    reader
+        .read_line(&mut banner)
+        .expect("read server listening banner");
+    let base_url = banner
+        .trim()
+        .strip_prefix("omni-cua listening on ")
+        .expect("expected listening URL banner")
+        .to_string();
+
+    let client = reqwest::Client::new();
+    let health_resp = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .expect("GET /health");
+    assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+    let health: Value = health_resp.json().await.expect("parse health JSON");
+    assert_eq!(health["binary"], "omni-cua");
+    assert_eq!(health["protocol_version"], "1.1");
+    assert_eq!(health["atom_primitive_count"], 13);
+    assert_eq!(health["failpoints_enabled"], false);
+
+    // 1. Raw secret in api_key_env must be rejected with 400 and never echoed back.
+    let bad_resp = client
+        .post(format!("{base_url}/v1/sessions"))
+        .json(&serde_json::json!({
+            "endpoint": { "kind": "local_desktop" },
+            "model": {
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key_env": "sk-rawsecret999999999",
+                "coord_space": "normalized_1000",
+                "image_max_long_edge": 1280,
+                "stream": true
+            }
+        }))
+        .send()
+        .await
+        .expect("POST /v1/sessions invalid secret");
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_body = bad_resp.text().await.unwrap();
+    assert!(!bad_body.contains("sk-rawsecret999999999"));
+
+    // 2. Valid config against unwired LocalDesktop must honestly return 501 (zero fake success).
+    let unwired_resp = client
+        .post(format!("{base_url}/v1/sessions"))
+        .json(&serde_json::json!({
+            "endpoint": { "kind": "local_desktop" },
+            "model": {
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key_env": "DEEPSEEK_API_KEY",
+                "coord_space": "normalized_1000",
+                "image_max_long_edge": 1280,
+                "stream": true
+            }
+        }))
+        .send()
+        .await
+        .expect("POST /v1/sessions unwired endpoint");
+    assert_eq!(unwired_resp.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+    let unwired_json: Value = unwired_resp.json().await.unwrap();
+    assert_eq!(unwired_json["error_code"], "UNSUPPORTED_ON_PLATFORM");
+
+    // 3. Unknown session must return 404.
+    let missing_resp = client
+        .post(format!("{base_url}/v1/sessions/sess_missing/stop"))
+        .send()
+        .await
+        .expect("POST /v1/sessions/sess_missing/stop");
+    assert_eq!(missing_resp.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn blackbox_omni_cua_validates_deepseek_qwen_byom_toml_configs() {
+    let bin = require_binary("omni-cua");
+    let tmp_dir = std::env::temp_dir().join(format!("omni_cua_bb_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cases = [
+        (
+            "deepseek.toml",
+            "[model]\nprovider = \"deepseek\"\nmodel = \"deepseek-flash\"\nbase_url = \"https://api.deepseek.com/v1\"\napi_key_env = \"DEEPSEEK_API_KEY\"\ncoord_space = \"normalized_1000\"\nimage_max_long_edge = 1280\nstream = true\n",
+            "deepseek",
+        ),
+        (
+            "qwen.toml",
+            "[model]\nprovider = \"qwen\"\nmodel = \"qwen3-vl-flash\"\nbase_url = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"\napi_key_env = \"DASHSCOPE_API_KEY\"\ncoord_space = \"normalized_1000\"\nimage_max_long_edge = 1280\nstream = true\n",
+            "qwen",
+        ),
+        (
+            "byom.toml",
+            "[model]\nprovider = \"openai_compatible\"\nmodel = \"custom-vl\"\nbase_url = \"http://127.0.0.1:8000/v1\"\ncoord_space = \"pixel_resized\"\nimage_max_long_edge = 1280\nstream = false\n",
+            "openai_compatible",
+        ),
+    ];
+
+    for (file, content, expected_provider) in cases {
+        let path = tmp_dir.join(file);
+        std::fs::write(&path, content).unwrap();
+        let output = Command::new(&bin)
+            .arg("--validate-model-config")
+            .arg(&path)
+            .output()
+            .expect("spawn --validate-model-config");
+        assert!(
+            output.status.success(),
+            "expected valid config for {file}, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["provider"], expected_provider);
+    }
+
+    let bad_path = tmp_dir.join("bad_secret.toml");
+    std::fs::write(
+        &bad_path,
+        "[model]\nprovider = \"deepseek\"\nmodel = \"deepseek-flash\"\nbase_url = \"https://api.deepseek.com/v1\"\napi_key_env = \"sk-plaintext123456789\"\ncoord_space = \"normalized_1000\"\nimage_max_long_edge = 1280\nstream = true\n",
+    )
+    .unwrap();
+    let bad_out = Command::new(&bin)
+        .arg("--validate-model-config")
+        .arg(&bad_path)
+        .output()
+        .expect("spawn --validate-model-config bad");
+    assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(!stderr.contains("sk-plaintext123456789"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

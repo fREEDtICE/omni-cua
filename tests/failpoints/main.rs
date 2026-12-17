@@ -1,3 +1,5 @@
+mod session_brain_failpoints;
+
 #[cfg(not(feature = "failpoints"))]
 #[test]
 fn default_build_disables_failpoints_with_zero_overhead() {
