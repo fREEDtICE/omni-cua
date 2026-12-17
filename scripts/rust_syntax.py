@@ -24,6 +24,7 @@ from rust_lexer import (  # noqa: E402
     RUST_STRICT_KWS,
     Tok,
     classify_attr,
+    is_test_audit_cfg,
     norm_ident,
     scan_attr_chain,
     skip_angles,
@@ -152,7 +153,9 @@ def _parse_item_after_attrs(toks: list[Tok], k: int, limit: int) -> tuple[str, i
             k += 1
         elif t == "const" and k + 1 < limit and toks[k + 1][1] in ("fn", "unsafe", "extern"):
             k += 1
-        elif t in ("async", "unsafe") and k + 1 < limit and toks[k + 1][1] in ("fn", "unsafe", "extern", "trait", "impl"):
+        elif t == "async" and k + 1 < limit and toks[k + 1][1] in ("fn", "unsafe", "extern"):
+            k += 1
+        elif t == "unsafe" and k + 1 < limit and toks[k + 1][1] in ("fn", "unsafe", "extern", "trait", "impl", "static"):
             k += 1
         elif t == "safe" and k + 1 < limit and toks[k + 1][1] in ("fn", "static"):
             k += 1
@@ -207,16 +210,21 @@ def _walk_items(
 ) -> None:
     """Recursively walk top-level / `mod` / `impl` / `trait` / `extern` items to collect test spans."""
     i = start
-    inner_strict_cfg = False
+    inner_strict_cfg, inner_audit_cfg = False, False
     while i + 2 < limit and toks[i][1] == "#" and toks[i + 1][1] == "!" and toks[i + 2][1] == "[":
         end_attr = min(limit, skip_pair(toks, i + 2))
-        if classify_attr(toks[i + 3 : end_attr - 1])[0]:
+        inner_toks = toks[i + 3 : end_attr - 1]
+        if classify_attr(inner_toks)[0]:
             inner_strict_cfg = True
+        elif is_test_audit_cfg(inner_toks):
+            inner_audit_cfg = True
         i = end_attr
     if inner_strict_cfg and container_span is not None:
         strict_spans.append(container_span)
         audit_spans.append(container_span)
         return
+    if inner_audit_cfg and container_span is not None:
+        audit_spans.append(container_span)
     while i < limit:
         if toks[i][1] == ";":
             i += 1
@@ -231,10 +239,11 @@ def _walk_items(
             attrs, cur = chain
             cls = [classify_attr(a) for a in attrs]
             is_cfg = any(c for c, _, _ in cls)
+            is_audit_cfg = any(is_test_audit_cfg(a) for a in attrs)
             is_uncond_test = any(u for _, u, _ in cls)
             is_poss_test = any(p for _, _, p in cls)
         else:
-            cur, is_cfg, is_uncond_test, is_poss_test = i, False, False, False
+            cur, is_cfg, is_audit_cfg, is_uncond_test, is_poss_test = i, False, False, False, False
 
         if cur >= limit:
             break
@@ -249,7 +258,7 @@ def _walk_items(
             strict_spans.append(span)
             audit_spans.append(span)
         else:
-            if kind == "fn" and is_poss_test:
+            if (kind != "unknown" and is_audit_cfg) or (kind == "fn" and is_poss_test):
                 audit_spans.append((toks[item_start][2], toks[end - 1][3]))
             if kind == "container" and brace != -1 and end - 1 > brace + 1:
                 _walk_items(

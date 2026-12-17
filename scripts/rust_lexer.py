@@ -239,14 +239,14 @@ def scan_attr_chain(toks: list[Tok], i: int) -> tuple[list[list[Tok]], int] | No
     return (attrs, cur) if attrs else None
 
 
-def _split_top_commas(toks: list[Tok]) -> list[list[Tok]]:
+def _split_top_commas(toks: list[Tok], seps: tuple[str, ...] = (",",)) -> list[list[Tok]]:
     parts, cur, i, n = [], [], 0, len(toks)
     while i < n:
         if toks[i][1] in PAIRS:
             end = skip_pair(toks, i)
             cur.extend(toks[i:end])
             i = end
-        elif toks[i][1] == ",":
+        elif toks[i][1] in seps:
             parts.append(cur)
             cur, i = [], i + 1
         else:
@@ -366,6 +366,12 @@ def _eval_cfg_effect(inner: list[Tok]) -> tuple[int, int]:
     return _CFG_T, _CFG_T
 
 
+def is_test_audit_cfg(inner: list[Tok]) -> bool:
+    """Return True when `cfg`/`cfg_attr` enables an item under `test` differently from prod (audit-only)."""
+    eff_p, eff_t = _eval_cfg_effect(inner)
+    return eff_p != eff_t and eff_t != _CFG_F
+
+
 def classify_attr(inner: list[Tok]) -> tuple[bool, bool, bool]:
     """Return `(is_strict_cfg_test, is_uncond_test_attr, is_possible_test_attr)` for tokens inside `#[...]`."""
     segs_id, j = _parse_attr_path(inner)
@@ -400,7 +406,14 @@ def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) ->
     if path_str in _CFG_ATTR_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
         hits: list[str] = []
         for sub in _split_top_commas(inner[j + 1 : n - 1])[1:]:
-            if sub:
+            if not sub:
+                continue
+            if sub[0][1] == "$":
+                if check_lint:
+                    hits.append("lint")
+                if check_ignore:
+                    hits.append("ignore")
+            else:
                 hits.extend(_audit_attr_inner(sub, check_lint, check_ignore))
         return hits
     if check_ignore and segs_id[-1] == "ignore":
@@ -418,11 +431,36 @@ def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) ->
     return []
 
 
+def _audit_macro_args(args: list[Tok], check_lint: bool, check_ignore: bool, has_meta_attr: bool) -> list[str]:
+    hits: list[str] = []
+    for seg in _split_top_commas(args, (",", ";")):
+        if seg:
+            hits.extend(_audit_attr_inner(seg, check_lint, check_ignore))
+    for k, tok in enumerate(args):
+        if tok[0] != "ID":
+            continue
+        name = norm_ident(tok[1])
+        if check_lint and name in ("allow", "expect", "cfg_attr") and k + 1 < len(args) and args[k + 1][1] == "(":
+            hits.extend(_audit_attr_inner(args[k : skip_pair(args, k + 1)], True, False))
+        elif check_ignore and has_meta_attr and name == "ignore":
+            hits.append("ignore")
+    return hits
+
+
 def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: bool = True) -> list[tuple[int, str, str]]:
-    """Return `(1-based line, kind: 'lint'|'ignore', snippet)` for forbidden outer `#[]` / inner `#![]` attrs."""
+    """Return `(1-based line, kind: 'lint'|'ignore', snippet)` for forbidden outer `#[]` / inner `#![]` & macro attrs."""
     toks = tokenize_rust(masked)
     hits: list[tuple[int, str, str]] = []
-    i, n = 0, len(toks)
+
+    def record(start_idx: int, end_idx: int, kinds: list[str]) -> None:
+        if not kinds:
+            return
+        line = masked.count("\n", 0, toks[start_idx][2]) + 1
+        snip = " ".join(masked[toks[start_idx][2] : toks[end_idx - 1][3]].split())
+        for kind in dict.fromkeys(kinds):
+            hits.append((line, kind, snip))
+
+    has_meta_attr, i, n = False, 0, len(toks)
     while i < n:
         if toks[i][1] == "#":
             b_idx = i + 2 if (i + 2 < n and toks[i + 1][1] == "!" and toks[i + 2][1] == "[") else (
@@ -430,15 +468,15 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
             )
             if b_idx != -1:
                 end = skip_pair(toks, b_idx)
-                kinds = _audit_attr_inner(toks[b_idx + 1 : end - 1], check_lint, check_ignore)
-                if kinds:
-                    line = masked.count("\n", 0, toks[i][2]) + 1
-                    snip = " ".join(masked[toks[i][2] : toks[end - 1][3]].split())
-                    for kind in dict.fromkeys(kinds):
-                        hits.append((line, kind, snip))
+                has_meta_attr = has_meta_attr or (b_idx + 1 < end - 1 and toks[b_idx + 1][1] == "$")
+                record(i, end, _audit_attr_inner(toks[b_idx + 1 : end - 1], check_lint, check_ignore))
                 i = end
                 continue
         i += 1
+    for i in range(max(0, n - 2)):
+        if toks[i][0] == "ID" and toks[i][1] != "macro_rules" and toks[i + 1][1] == "!" and toks[i + 2][1] in PAIRS:
+            end = skip_pair(toks, i + 2)
+            record(i, end, _audit_macro_args(toks[i + 3 : end - 1], check_lint, check_ignore, has_meta_attr))
     return hits
 
 

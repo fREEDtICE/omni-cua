@@ -280,6 +280,12 @@ def run_self_test() -> int:
         '#[cfg_attr(not(test), cfg(any()))]\nmod sneaky_tests { fn h() { if std::env::var("X").is_err() { return; } } }\n',
         "macro_rules! def_allow { ($tool:ident) => { #[allow($tool::unwrap_used)] pub fn f() {} }; }\n",
         'macro_rules! def_skip { ($n:ident) => { #[test] fn $n() { if std::env::var("X").is_err() { return; } } }; }\n',
+        # Redesign2-R2 regressions: test-sensitive cfg audit_spans + macro-synthesized #[$a:meta] attrs:
+        '#[cfg(any(test, all(unix, not(unix))))]\nmod sneaky { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
+        '#[cfg(any(test, unix))]\n#[cfg(any(test, not(unix)))]\nmod sneaky2 { fn h() { if std::env::var("OMNI_SKIP").is_err() { return; } } #[test] fn t() { h(); } }\n',
+        "macro_rules! wrap { ($a:meta) => { #[$a] pub fn f() -> u8 { 1 } }; }\nwrap!(allow(clippy::unwrap_used));\n",
+        "macro_rules! wrap { ($a:meta) => { #[$a] #[test] fn t() {} }; }\nwrap!(ignore);\n",
+        "macro_rules! wrap_cfg { ($a:meta) => { #[cfg_attr(all(), $a)] pub fn f() {} }; }\n",
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 
