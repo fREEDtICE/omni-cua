@@ -33,7 +33,7 @@ from rust_lexer import (  # noqa: E402
     PUB_USE_BLOCK_RE,
     extract_oversized_prod_fns,
     extract_oversized_tests,
-    extract_prod_pub_fns,
+    extract_prod_pub_fn_spans,
     find_block_end,
     strip_rust_comments,
 )
@@ -103,7 +103,7 @@ def scan_workspace(root: Path) -> dict:
     oversized_files: dict[str, int] = {}
     oversized_test_fns: dict[str, int] = {}
     oversized_prod_fns: dict[str, int] = {}
-    cleaned_rs_lines: dict[str, list[str]] = {}
+    cleaned_rs_text: dict[str, str] = {}
     ident_counts: Counter[str] = Counter()
 
     for rel in files:
@@ -133,7 +133,7 @@ def scan_workspace(root: Path) -> dict:
         if rel.endswith(".rs"):
             clean = strip_rust_comments(text, mask_literals=True)
             clines = clean.splitlines()
-            cleaned_rs_lines[rel] = clines
+            cleaned_rs_text[rel] = clean
             ident_counts.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", PUB_USE_BLOCK_RE.sub(" ", clean)))
             for key, span in extract_oversized_tests(rel, clines, TEST_FN_LINE_CAP):
                 oversized_test_fns[key] = max(oversized_test_fns.get(key, 0), span)
@@ -142,17 +142,17 @@ def scan_workspace(root: Path) -> dict:
                     oversized_prod_fns[key] = max(oversized_prod_fns.get(key, 0), span)
 
     zero_caller_pub_fns: list[str] = []
-    prod_pub_fn_map: dict[str, list[tuple[str, int, int]]] = {}
-    for rel, clines in sorted(cleaned_rs_lines.items()):
+    prod_pub_fn_map: dict[str, list[tuple[str, int, int, int, int]]] = {}
+    for rel, clean in sorted(cleaned_rs_text.items()):
         parts = rel.split("/")
         if len(parts) < 3 or parts[0] != "crates" or parts[1] not in INTERNAL_CRATES or parts[2] != "src":
             continue
-        fns = extract_prod_pub_fns(clines)
+        fns = extract_prod_pub_fn_spans(clean)
         prod_pub_fn_map[rel] = fns
-        for name, start_idx, end_idx in fns:
+        for name, _sl, _el, start_off, end_off in fns:
             if name in SKIP_PUB_FN_NAMES:
                 continue
-            self_occ = len(re.findall(rf"\b{re.escape(name)}\b", "\n".join(clines[start_idx : end_idx + 1])))
+            self_occ = len(re.findall(rf"\b{re.escape(name)}\b", clean[start_off:end_off]))
             if ident_counts[name] <= self_occ:
                 zero_caller_pub_fns.append(f"{rel}::{name}")
 
@@ -162,7 +162,7 @@ def scan_workspace(root: Path) -> dict:
         "oversized_test_fns": dict(sorted(oversized_test_fns.items())),
         "oversized_prod_fns": dict(sorted(oversized_prod_fns.items())),
         "zero_caller_pub_fns": sorted(set(zero_caller_pub_fns)),
-        "cleaned_rs_lines": cleaned_rs_lines,
+        "cleaned_rs_text": cleaned_rs_text,
         "prod_pub_fn_map": prod_pub_fn_map,
     }
 
@@ -262,11 +262,11 @@ def check_dual_track_diff(root: Path, merge_base: str, scan: dict) -> list[str]:
         text=True,
     )
     touched = sorted({p for p in (diff_out + "\n" + untracked_out).splitlines() if p.endswith(".rs")})
-    crate_fns: dict[str, dict[str, list[tuple[str, int, int]]]] = {}
+    crate_fns: dict[str, dict[str, list[tuple[str, int, int, int, int]]]] = {}
     for rel, fns in scan["prod_pub_fn_map"].items():
         bucket = crate_fns.setdefault(rel.split("/")[1], {})
-        for name, s, e in fns:
-            bucket.setdefault(name, []).append((rel, s, e))
+        for name, sl, el, so, eo in fns:
+            bucket.setdefault(name, []).append((rel, sl, el, so, eo))
 
     errors: list[str] = []
     for rel in touched:
@@ -275,20 +275,20 @@ def check_dual_track_diff(root: Path, merge_base: str, scan: dict) -> list[str]:
         crate = rel.split("/")[1]
         pre = subprocess.run(["git", "show", f"{merge_base}:{rel}"], cwd=root, capture_output=True, text=True)
         pre_fns = (
-            {n for n, _, _ in extract_prod_pub_fns(strip_rust_comments(pre.stdout, mask_literals=True).splitlines())}
+            {n for n, _, _, _, _ in extract_prod_pub_fn_spans(strip_rust_comments(pre.stdout, mask_literals=True))}
             if pre.returncode == 0
             else set()
         )
-        cur_file_fns = {n for n, _, _ in scan["prod_pub_fn_map"][rel]}
+        cur_file_fns = {n for n, _, _, _, _ in scan["prod_pub_fn_map"][rel]}
         for new_name in sorted(cur_file_fns - pre_fns):
             m = DUAL_TRACK_SUFFIX_RE.match(new_name)
             if not m:
                 continue
             base_name = m.group(1)
-            for base_rel, b_start, b_end in crate_fns.get(crate, {}).get(base_name, []):
+            for base_rel, b_start, b_end, b_so, b_eo in crate_fns.get(crate, {}).get(base_name, []):
                 b_span = b_end - b_start + 1
-                b_body = "\n".join(scan["cleaned_rs_lines"][base_rel][b_start : b_end + 1])
-                if not (b_span <= 12 and re.search(rf"\b{re.escape(new_name)}\s*\(", b_body)):
+                b_body = scan["cleaned_rs_text"][base_rel][b_so:b_eo]
+                if not (b_span <= 12 and re.search(rf"\b{re.escape(new_name)}\s*(?:::\s*<[^;{{}}]*>\s*)?\(", b_body)):
                     errors.append(
                         f"DUAL-TRACK VIOLATION in {rel}: newly added `pub fn {new_name}` coexists with "
                         f"non-delegating `pub fn {base_name}` ({base_rel}, {b_span}L). Replace/delete `{base_name}` in the same PR."

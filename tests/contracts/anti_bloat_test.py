@@ -201,6 +201,12 @@ class AntiBloatGateTests(unittest.TestCase):
                     body,
                     "#[test] fn inline_attr_giant() {",
                     body,
+                    "#[cfg(unix)] #[test]",
+                    "fn stacked_same_line_test_giant() -> Result<(), [u8; const { 1 }]> {",
+                    body,
+                    "# [test]",
+                    "fn spaced_attr_test_giant() {",
+                    body,
                 ]
             )
             write_file(tmp, "tests/invariants/attrs.rs", src)
@@ -211,6 +217,43 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("tests/invariants/attrs.rs::multiline_attr_giant", joined)
             self.assertIn("tests/invariants/attrs.rs::cfg_between_giant", joined)
             self.assertIn("tests/invariants/attrs.rs::inline_attr_giant", joined)
+            self.assertIn("tests/invariants/attrs.rs::stacked_same_line_test_giant", joined)
+            self.assertIn("tests/invariants/attrs.rs::spaced_attr_test_giant", joined)
+
+    def test_const_blocks_cfg_disjunctions_and_same_line_attrs_cannot_bypass_prod_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            body_160 = "    let _ = 1;\n" * 160
+            src = "\n".join(
+                [
+                    "pub struct Arr<const N: usize>([u8; N]);",
+                    "pub fn giant_const_param(a: [u8; const { 1 }]) {",
+                    "    if a[0] > 0 { giant_const_param([a[0] - 1]); }",
+                    body_160 + "}",
+                    "#[inline] pub fn giant_const_generic() -> Arr<{ 1 + 1 }> {",
+                    body_160 + "    Arr([0; 2])",
+                    "}",
+                    "#[cfg(any(test, unix))]",
+                    "pub fn cfg_any_prod_dead() -> i32 { 1 }",
+                    '#[cfg(test = "x")]',
+                    "pub fn cfg_kv_prod_dead() -> i32 { 2 }",
+                    "#[cfg(test)] fn _t() {} pub fn same_line_after_cfg_test_dead() -> i32 { 3 }",
+                ]
+            ) + "\n"
+            write_file(tmp, "crates/omni-cua-action/src/sneaky.rs", src)
+            bp = empty_baseline(tmp)
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 1)
+            joined = "\n".join(errs)
+            self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/sneaky.rs::giant_const_param", joined)
+            self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/sneaky.rs::giant_const_generic", joined)
+            self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::giant_const_param", joined)
+            self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::cfg_any_prod_dead", joined)
+            self.assertIn("NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::cfg_kv_prod_dead", joined)
+            self.assertIn(
+                "NEW ZERO-CALLER PUB FN: crates/omni-cua-action/src/sneaky.rs::same_line_after_cfg_test_dead", joined
+            )
 
     def test_zero_caller_pub_fn_catches_reexported_self_recursive_and_cfg_not_test_dead_fns(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -286,10 +329,10 @@ class AntiBloatGateTests(unittest.TestCase):
                 any("DUAL-TRACK VIOLATION" in e and "dispatch_atoms_with_epoch" in e for e in errs), errs
             )
 
-            # Thin delegating wrapper (<=12L calling new fn, including [T; N] signature) is allowed
+            # Thin delegating wrapper (<=12L calling new fn, including [T; N] signature & turbofish) is allowed
             thin = (
-                "pub fn dispatch_atoms(x: [u8; 32]) -> i32 {\n    dispatch_atoms_with_epoch(x)\n}\n"
-                "pub fn dispatch_atoms_with_epoch(x: [u8; 32]) -> i32 {\n    x[0] as i32\n}\n"
+                "pub fn dispatch_atoms<T>(x: [u8; 32]) -> i32 {\n    dispatch_atoms_with_epoch::<T>(x)\n}\n"
+                "pub fn dispatch_atoms_with_epoch<T>(x: [u8; 32]) -> i32 {\n    x[0] as i32\n}\n"
             )
             write_file(tmp, "crates/omni-cua-action/src/drv.rs", thin)
             code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)

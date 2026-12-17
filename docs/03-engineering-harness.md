@@ -73,7 +73,7 @@ authority: architecture
 - **T0 / T1 增量快速回归（`bash scripts/verify-fast.sh`）**：由 `scripts/affected-crates.py` 解析 `cargo metadata` + `git diff` 计算所有直接及传递受影响 crate，仅重跑受影响 crate 的 Clippy 与单测 + `invariants` + `contracts` + 静态门禁，支撑高频开发循环；
 - **T2 全量提 PR 门禁（`bash scripts/verify-all.sh`）**：全特性矩阵 Clippy、依赖边界、统一反膨胀门禁与 `merge-base` 棘轮、`cargo-deny`、全量单测/doctest、不变量、契约锁、默认 & `failpoints` 故障注入、真黑盒二进制验收、Release 零开销构建、反作弊（含 `--self-test`）与 K0–K4 知识治理；
 - **T3 定时与跨端矩阵（`.github/workflows/ci.yml` + `scheduled-audit.yml`）**：Linux / macOS / Windows 三 OS 平台编译与核心测试 + 每周 RustSec 漏洞巡检 + `cargo-mutants` 变异测试；
-- **统一反膨胀门禁（`scripts/check-anti-bloat.py` + `scripts/rust_lexer.py` + `scripts/anti-bloat-baseline.json`）**：取代原单一文件行数脚本，并与 `scripts/check-anti-cheat.py` 共享唯一 Rust 词法扫描器（门禁脚本自身去冗余），从文档体积、单文件、单函数、零调用公开符号与双轨并存五个维度锁死膨胀（详见证第 3 节）。
+- **统一反膨胀门禁（`scripts/check-anti-bloat.py` + `scripts/rust_lexer.py` + `scripts/anti-bloat-baseline.json`）**：取代原单一文件行数脚本，并与 `scripts/check-anti-cheat.py` 共享唯一 Rust 词法扫描器（门禁脚本自身去冗余），从文档体积、单文件、单函数、零调用公开符号与双轨并存五个维度锁死膨胀（详见第 3 节）。
 
 ### 第 6 层：零共享上下文独立对抗审查（Red-Team PR Gate）
 - 详见 `.agents/skills/omni-cua-pr-gate/SKILL.md`：机械门禁归零后，启动零共享上下文独立 Reviewer 按 `omni-cua` 高危面（OS FFI `// SAFETY:`、坐标与 DPI/旋转、异步取消与防卡键、L2 KV Cache 前缀不可变、SSE 终态、远端/本地等价、敏感凭据脱敏、反膨胀与单轨实现）做结构化对抗审查，配套 2 轮重设计熔断与透明覆盖边界报告。

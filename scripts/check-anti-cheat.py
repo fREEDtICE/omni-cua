@@ -218,6 +218,38 @@ def run_self_test() -> int:
     )
     assert errs_not_test and "unwrap" in errs_not_test[0], errs_not_test
 
+    # 1b. R1 regressions: cfg disjunctions/kv are production; same-line cfg(test) must not erase prod;
+    #     non-leading/spaced #[cfg(test)] must still be scanned as test blocks; param-level #[cfg(test)] cannot swallow body.
+    for prod_cfg in (
+        "#[cfg(any(test, unix))]\npub fn f() { let _ = Some(1).unwrap(); }\n",
+        "#[cfg(any(test, not(test)))]\n#[allow(clippy::unwrap_used)]\npub fn f() { let _ = Some(1).unwrap(); }\n",
+        '#[cfg(test = "x")]\npub fn f() { let _ = Some(1).unwrap(); }\n',
+        "#[cfg(test)] fn _t() {} pub fn prod() { let _ = Some(1).unwrap(); }\n",
+        '#[cfg(test)] use std::fmt::{self, Debug}; pub fn p2() { let _ = Command::new("adb").arg("shell").arg("input"); }\n',
+        "pub fn param_cfg(#[cfg(test)] _x: i32) { let _ = Some(1).unwrap(); }\n",
+        "pub fn call_arg_cfg() { foo(#[cfg(test)] Some(1).unwrap(), Some(2).unwrap()); }\n",
+        "pub fn struct_field_cfg() { let _ = S { #[cfg(test)] a: Some(1).unwrap(), b: Some(2).unwrap() }; }\n",
+        "pub fn match_arm_cfg(x: i32) { match x { #[cfg(test)] 0 => Some(1).unwrap(), _ => Some(2).unwrap() }; }\n",
+    ):
+        errs_r1 = scan_production_source("crates/x/src/lib.rs", prod_cfg)
+        assert errs_r1, f"expected violation for {prod_cfg!r}"
+
+    # Verify #[cfg(test)] fn with multi-bound `where` clause (containing top-level `,`) still masks cleanly.
+    where_cfg_test = (
+        "#[cfg(test)]\n"
+        "fn test_where<T, U>() where T: Clone, U: Copy { let _ = Some(1).unwrap(); }\n"
+    )
+    assert scan_production_source("crates/x/src/lib.rs", where_cfg_test) == []
+
+    r3_inline = (
+        "#[allow(dead_code)] #[cfg(test)]\n"
+        "mod t1 { #[ignore]\n#[test]\nfn s1() {} }\n"
+        "# [cfg(test)]\n"
+        'mod t2 { #[test]\nfn s2() { if std::env::var("X").is_err() { return; } } }\n'
+    )
+    errs_r3 = scan_production_source("crates/x/src/lib.rs", r3_inline)
+    assert len(errs_r3) == 2 and any("ignore" in e for e in errs_r3) and any("soft-skip" in e for e in errs_r3), errs_r3
+
     # 2. Char literal `'"'` must NOT swallow rest of file.
     errs_cq = scan_production_source(
         "crates/x/src/lib.rs",
@@ -279,7 +311,7 @@ def run_self_test() -> int:
     assert errs_bb and "black-box" in errs_bb[0], errs_bb
 
     print(
-        "[ANTI-CHEAT SELF-TEST PASS] 7/7 lexer (char/raw-str/lifetime/cfg-not-test/block-comment), "
+        "[ANTI-CHEAT SELF-TEST PASS] 8/8 lexer (char/raw-str/lifetime/3-valued-cfg/same-line/spaced-attr/block-comment), "
         "multi-line bypass, inline #[cfg(test)] ignore, domain red-line, soft-skip & black-box cases passed."
     )
     return 0
