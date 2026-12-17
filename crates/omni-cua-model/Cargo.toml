@@ -13,9 +13,14 @@ failpoints = ["omni-cua-failpoints/failpoints"]
 
 [dependencies]
 async-trait = { workspace = true }
+futures-util = { workspace = true }
 omni-cua-failpoints = { workspace = true }
 omni-cua-protocol = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

@@ -2,10 +2,32 @@
 //!
 //! Zero dependencies on `omni-cua-capture`, `omni-cua-action`, or OS GUI FFI crates.
 
+mod action_parser;
+pub mod http_transport;
+
 use async_trait::async_trait;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::{AtomOp, CoordError, CoordSpace, ModelConfig, NormalizedCoord};
 use thiserror::Error;
+use tokio::sync::mpsc;
+
+pub use http_transport::OpenAiCompatibleTransport;
+
+/// Append-only conversation message passed to `ModelTransport::stream_turn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Request payload for a single model turn, keeping the L2 static prefix strictly immutable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTurnRequest {
+    pub static_prefix_json: String,
+    pub messages: Vec<ModelMessage>,
+    pub resized_width: u32,
+    pub resized_height: u32,
+}
 
 /// Errors emitted by model config validation or streaming model transport.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -43,6 +65,22 @@ pub trait ModelTransport: Send + Sync {
 
     /// Streams one model turn into normalized events.
     async fn next_turn(&self) -> Result<Vec<ModelEvent>, ModelTransportError>;
+
+    /// Streams normalized events incrementally into `tx` as the model emits them
+    /// (`E2E-08`: execute-while-streaming).
+    async fn stream_turn(
+        &self,
+        request: &ModelTurnRequest,
+        tx: mpsc::Sender<ModelEvent>,
+    ) -> Result<(), ModelTransportError> {
+        let _ = request;
+        for ev in self.next_turn().await? {
+            if tx.send(ev).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Validates a `ModelConfig` before use, ensuring `api_key_env` holds an env var name
