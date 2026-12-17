@@ -232,12 +232,36 @@ def _args_have_forbidden_lint(args: list[Tok]) -> bool:
     return False
 
 
+def is_dynamic_cfg_attr(inner: list[Tok]) -> bool:
+    segs_id, j = parse_attr_path(inner)
+    if not segs_id or "::".join(segs_id) not in _CFG_ATTR_PATHS or j + 2 > len(inner) or inner[j][1] != "(" or skip_pair(inner, j) != len(inner):
+        return False
+    arg_toks = inner[j + 1 : len(inner) - 1]
+    segs = _split_top_commas(arg_toks)
+    depth, has_top_rep = 0, False
+    for k, tok in enumerate(arg_toks):
+        if depth == 0 and tok[1] == "$" and k + 1 < len(arg_toks) and arg_toks[k + 1][1] == "(":
+            has_top_rep = True
+            break
+        if tok[1] in PAIRS:
+            depth += 1
+        elif tok[1] in (")", "]", "}"):
+            depth = max(0, depth - 1)
+    return (
+        (len(segs) < 2 and any(t[1] == "$" for t in arg_toks))
+        or has_top_rep
+        or any(sub and (sub[0][1] == "$" or is_dynamic_cfg_attr(sub)) for sub in segs[1:])
+    )
+
+
 def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) -> list[str]:
     for tok in inner:
         if tok[1] in ("(", "="):
             break
         if tok[1] == "$":
             return (["lint"] if check_lint else []) + (["ignore"] if check_ignore else [])
+    if is_dynamic_cfg_attr(inner):
+        return (["lint"] if check_lint else []) + (["ignore"] if check_ignore else [])
     segs_id, j = parse_attr_path(inner)
     if not segs_id:
         return []
@@ -245,14 +269,7 @@ def _audit_attr_inner(inner: list[Tok], check_lint: bool, check_ignore: bool) ->
     if path_str in _CFG_ATTR_PATHS and j + 2 <= n and inner[j][1] == "(" and skip_pair(inner, j) == n:
         hits: list[str] = []
         for sub in _split_top_commas(inner[j + 1 : n - 1])[1:]:
-            if not sub:
-                continue
-            if sub[0][1] == "$":
-                if check_lint:
-                    hits.append("lint")
-                if check_ignore:
-                    hits.append("ignore")
-            else:
+            if sub:
                 hits.extend(_audit_attr_inner(sub, check_lint, check_ignore))
         return hits
     if check_ignore and segs_id[-1] == "ignore":
@@ -283,9 +300,19 @@ def find_forbidden_attrs(masked: str, check_lint: bool = True, check_ignore: boo
                         hits.append((line, kind, snip))
                 i = end
                 continue
-            line = masked.count("\n", 0, toks[i][2]) + 1
-            for kind in (["lint"] if check_lint else []) + (["ignore"] if check_ignore else []):
-                hits.append((line, kind, "# (standalone macro attr token)"))
+            is_bare_hash_arg = (
+                (i + 1 < n and toks[i + 1][1] in (",", ")", "]", "}", ";"))
+                or (i + 2 < n and toks[i + 1][1] == "!" and toks[i + 2][1] in (",", ")", "]", "}", ";"))
+            )
+            is_hash_attr_head = (
+                i + 1 < n
+                and toks[i + 1][0] == "ID"
+                and norm_ident(toks[i + 1][1]) in ("allow", "expect", "ignore", "cfg_attr", "cfg", "test")
+            )
+            if is_bare_hash_arg or is_hash_attr_head:
+                line = masked.count("\n", 0, toks[i][2]) + 1
+                for kind in (["lint"] if check_lint else []) + (["ignore"] if check_ignore else []):
+                    hits.append((line, kind, "# (standalone macro attr token)"))
         i += 1
     return hits
 
@@ -373,7 +400,10 @@ def collect_test_macro_names(toks: list[Tok], aliases: set[str] | None = None) -
         while k < len(body):
             chain = scan_attr_chain(body, k) if body[k][1] == "#" else None
             if chain is not None:
-                if any(classify_attr(a)[2] or is_test_audit_cfg(a) or is_alias_test_attr(a, al) for a in chain[0]):
+                if any(
+                    classify_attr(a)[2] or is_test_audit_cfg(a) or is_alias_test_attr(a, al) or is_dynamic_cfg_attr(a)
+                    for a in chain[0]
+                ):
                     names.add(mac)
                     break
                 k = chain[1]

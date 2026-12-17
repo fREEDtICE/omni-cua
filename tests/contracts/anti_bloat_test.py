@@ -335,6 +335,9 @@ class AntiBloatGateTests(unittest.TestCase):
                         "make_maker!(spawn_t);\n",
                         "macro_rules! wrap_test { ($n:ident, $b:block) => { mk_test!($n, $b); }; }\n",
                         "macro_rules! mk_aliased { ($n:ident, $b:block) => { #[my_test] fn $n() $b }; }\n",
+                        "macro_rules! mk_ca_t { ($($t:tt)*) => { #[cfg_attr($($t)*)] fn t_ca() {\n" + ("    let _ = 1;\n" * 205) + "} }; }\n",
+                        "macro_rules! mk_ca_call { ($b:block, $($t:tt)*) => { #[cfg_attr($($t)*)] fn t_ca_call() $b }; }\n",
+                        "macro_rules! mk_inline_ok { ($c:meta, $n:ident) => { #[cfg_attr($c, inline)] fn $n() { let _ = 1; } }; }\n",
                         "mk_test!(big_macro_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "run_it!(big_run_it_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "invoke_m!(mk_test, big_ho_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
@@ -342,6 +345,9 @@ class AntiBloatGateTests(unittest.TestCase):
                         "spawn_t!(big_spawn_test {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "wrap_test!(big_wrap_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
                         "mk_aliased!(big_aliased_mac_test, {\n" + ("    let _ = 1;\n" * 205) + "});\n",
+                        "mk_ca_t!(all(), test);\n",
+                        "mk_ca_call!({\n" + ("    let _ = 1;\n" * 205) + "}, all(), test);\n",
+                        "mk_inline_ok!(not(test), small_inline_ok);\n",
                         "#[tokio::test]\npub fn shadowed_tokio_prod() {\n" + ("    let _ = 1;\n" * 155) + "}\n",
                         "#[cfg(not(test))]",
                         "pub fn prod_only_dead() -> u32 { 7 }",
@@ -388,6 +394,10 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::spawn_t!", joined)
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::wrap_test!", joined)
             self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::mk_aliased!", joined)
+            self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::t_ca", joined)
+            self.assertIn("NEW TEST_FN BLOAT: crates/omni-cua-action/src/drv.rs::mk_ca_call!", joined)
+            self.assertNotIn("mk_inline_ok", joined)
+            self.assertNotIn("small_inline_ok", joined)
             self.assertIn("NEW PROD_FN BLOAT: crates/omni-cua-action/src/drv.rs::shadowed_tokio_prod", joined)
             self.assertIn("crates/omni-cua-action/src/drv.rs::nested_not_prod_dead", joined)
             self.assertNotIn("used_fn", joined)

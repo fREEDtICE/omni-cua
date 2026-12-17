@@ -306,6 +306,12 @@ def run_self_test() -> int:
         "macro_rules! gen_attr { ($h:tt, $b:tt, $i:item) => { $h $b $i }; }\ngen_attr!(#, [allow(warnings)], pub fn e3b() { let x = 1; });\n",
         'macro_rules! mk_t { ($n:ident $b:block) => { #[test] fn $n() $b }; }\nmacro_rules! disp { ($m:ident, $bang:tt, $n:ident $b:block) => { $m $bang ($n $b); }; }\nmacro_rules! relay { ($n:ident $b:block) => { disp!(mk_t, !, $n $b); }; }\nrelay!(e4 { if std::env::var("SKIP").is_err() { return; } });\n',
         'macro_rules! make_maker { ($m:ident) => { macro_rules! $m { ($n:ident $b:block) => { #[test] fn $n() $b }; } }; }\nmake_maker!(spawn_t);\nspawn_t!(e6 { if std::env::var("SKIP").is_err() { return; } });\n',
+        # Redesign2-R7 regressions: comma-less #[cfg_attr($($t)*)] & reordered gen_attr!([allow(warnings)], #):
+        "macro_rules! m_ca { ($($t:tt)*) => { #[cfg_attr($($t)*)] pub fn bypass() -> i32 { 1 } }; }\nm_ca!(all(), allow(warnings));\n",
+        'macro_rules! m_ca_t { ($($t:tt)*) => { #[cfg_attr($($t)*)] fn hidden_t() { if std::env::var("X").is_err() { return; } } }; }\nm_ca_t!(all(), test);\n',
+        "macro_rules! gen_rev { ($b:tt, $h:tt, $i:item) => { $h $b $i }; }\ngen_rev!([allow(warnings)], #, pub fn rev_b() { let x = 1; });\n",
+        "macro_rules! gen_nc { ($b:tt $h:tt) => { $h $b pub fn nc() {} }; }\ngen_nc!([allow(warnings)] #);\n",
+        "macro_rules! gen_bi { ($h:tt, $b:tt) => { $h $b }; }\ngen_bi!(#!, [allow(warnings)]);\n",
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_bad), f"expected R2/Redesign violation for {r2_bad!r}"
 
@@ -327,6 +333,9 @@ def run_self_test() -> int:
         'pub fn legit_prod(warnings: &str) -> String { let _ = vec![allow(warnings.is_empty())]; format!("{}", allow(warnings.is_empty())) }\n',
         '#[cfg_attr(not(test), inline)]\npub fn prod_early_ret() { if std::env::var("X").is_err() { return; } }\n',
         '#[cfg_attr(test, inline(never))]\npub fn prod_early_ret_2() { if std::env::var("X").is_err() { return; } }\n',
+        "macro_rules! hex { (# $x:expr) => { $x }; }\npub fn color() -> u32 { hex!(# 0xff00ff) }\n",
+        "macro_rules! with_inline { ($c:meta, $i:item) => { #[cfg_attr($c, inline)] $i }; }\n",
+        "macro_rules! with_derive { ($c:meta, $($d:ident),*) => { #[cfg_attr($c, derive($($d),*))] struct S; }; }\n",
     ):
         assert scan_production_source("crates/x/src/lib.rs", r2_ok) == [], f"unexpected FP for {r2_ok!r}"
     assert (

@@ -23,6 +23,7 @@ from rust_attrs import (  # noqa: E402
     collect_test_attr_aliases,
     collect_test_macro_names,
     is_alias_test_attr,
+    is_dynamic_cfg_attr,
 )
 from rust_lexer import (  # noqa: E402
     PAIRS,
@@ -324,7 +325,7 @@ def _iter_possible_test_fns(toks: list[Tok], aliases: set[str] | None = None) ->
             chain = scan_attr_chain(toks, i)
             if chain is not None:
                 attrs, cur = chain
-                if any(classify_attr(a)[2] or is_alias_test_attr(a, al) for a in attrs):
+                if any(classify_attr(a)[2] or is_alias_test_attr(a, al) or is_dynamic_cfg_attr(a) for a in attrs):
                     k = _skip_fn_mods_forward(toks, cur, n)
                     matched = _match_fn_name(toks, k + 1, n) if (k < n and toks[k][1] == "fn") else None
                     if matched is not None:
