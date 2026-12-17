@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Self-test suite for scripts/check-anti-bloat.py, scripts/rust_lexer.py, and CI/verify wiring."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "check-anti-bloat.py"
+
+spec = importlib.util.spec_from_file_location("check_anti_bloat", SCRIPT_PATH)
+assert spec and spec.loader
+ab = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ab)
+
+
+def init_git_repo(tmp: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+    subprocess.run(["git", "config", "user.email", "test@omni-cua.local"], cwd=tmp, check=True)
+    subprocess.run(["git", "config", "user.name", "omni-cua Test"], cwd=tmp, check=True)
+
+
+def git_commit_all(tmp: Path, msg: str) -> str:
+    subprocess.run(["git", "add", "-A"], cwd=tmp, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", msg], cwd=tmp, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp, text=True).strip()
+
+
+def write_file(base: Path, rel: str, text: str) -> None:
+    p = base / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def empty_baseline(tmp: Path, **overrides) -> Path:
+    data = {
+        "oversized_files": {},
+        "oversized_test_fns": {},
+        "oversized_prod_fns": {},
+        "zero_caller_pub_fns": [],
+    }
+    data.update(overrides)
+    bp = tmp / "scripts" / "anti-bloat-baseline.json"
+    write_file(tmp, "scripts/anti-bloat-baseline.json", json.dumps(data, indent=2) + "\n")
+    return bp
+
+
+class AntiBloatGateTests(unittest.TestCase):
+    def test_rust_lexer_handles_char_literals_raw_strings_nested_comments_and_block_glue(self) -> None:
+        src = "\n".join(
+            [
+                '/* outer /* inner "fake }" */ still comment */',
+                "pub fn keep_me(buf: [u8; 32]) -> char {",
+                "    let q = '\"';",
+                "    let bq = b'\"';",
+                "    let esc = ['\\'', '}'];",
+                "    let besc = [b'\\'', b'}'];",
+                '    match/*c*/r#"{ not a brace }"# { _ => {} }',
+                '    let s = "escaped \\" } brace";',
+                "    let _ = (buf, bq, esc, besc, s);",
+                "    q",
+                "}",
+            ]
+        )
+        clean = ab.strip_rust_comments(src, mask_literals=True)
+        clines = clean.splitlines()
+        self.assertEqual(len(clines), 11)
+        self.assertEqual(ab.find_block_end(clines, 1), 10)
+
+    def test_hard_char_caps_reject_oversized_agents_and_skill_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            bp = empty_baseline(tmp)
+            write_file(tmp, "AGENTS.md", "x" * (ab.AGENTS_CHAR_CAP + 1))
+            write_file(tmp, ".agents/skills/omni-cua-pr-gate/SKILL.md", "y" * (ab.PR_GATE_SKILL_CHAR_CAP + 1))
+            write_file(tmp, ".agents/skills/other/SKILL.md", "z" * (ab.OTHER_SKILL_CHAR_CAP + 1))
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 1)
+            joined = "\n".join(errs)
+            self.assertIn("AGENTS.md", joined)
+            self.assertIn(".agents/skills/omni-cua-pr-gate/SKILL.md", joined)
+            self.assertIn(".agents/skills/other/SKILL.md", joined)
+
+    def test_file_test_fn_and_prod_fn_caps_with_bidirectional_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            big_test = "#[tokio::test]\nasync fn giant_test() {\n" + ("    let _x = 1;\n" * 205) + "}\n"
+            big_prod = "pub fn giant_prod() {\n" + ("    let _x = 1;\n" * 155) + "}\n"
+            write_file(tmp, "tests/invariants/sample.rs", big_test + "fn c() { giant_prod(); }\n")
+            write_file(tmp, "crates/omni-cua-action/src/big.rs", big_prod)
+            write_file(tmp, "scripts/huge.py", "# line\n" * 505)
+            bp = empty_baseline(tmp)
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("NEW FILE BLOAT: scripts/huge.py" in e and "500L" in e for e in errs), errs)
+            self.assertTrue(any("NEW TEST_FN BLOAT: tests/invariants/sample.rs::giant_test" in e for e in errs), errs)
+            self.assertTrue(
+                any("NEW PROD_FN BLOAT: crates/omni-cua-action/src/big.rs::giant_prod" in e for e in errs), errs
+            )
+
+            # Frozen ceiling passes at exact count, fails on +1L, fails when shrunk >=20L or below cap
+            bp = empty_baseline(
+                tmp,
+                oversized_files={"scripts/huge.py": 505},
+                oversized_test_fns={"tests/invariants/sample.rs::giant_test": 207},
+                oversized_prod_fns={"crates/omni-cua-action/src/big.rs::giant_prod": 157},
+            )
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 0, errs)
+
+            write_file(tmp, "scripts/huge.py", "# line\n" * 506)
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("FILE CEILING GREW: scripts/huge.py" in e for e in errs), errs)
+
+            write_file(tmp, "scripts/huge.py", "# line\n" * 400)
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("STALE FILE BASELINE: scripts/huge.py" in e for e in errs), errs)
+
+    def test_baseline_ratchet_blocks_tamper_via_merge_base_and_bad_types(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            write_file(tmp, "scripts/huge.py", "# line\n" * 505)
+            bp = empty_baseline(tmp, oversized_files={"scripts/huge.py": 505})
+            base_sha = git_commit_all(tmp, "base")
+
+            # Growing frozen file + adding oversized prod/test fns & dead pub fn + editing baseline MUST fail
+            write_file(tmp, "scripts/huge.py", "# line\n" * 600)
+            write_file(tmp, "crates/omni-cua-action/src/lib.rs", "pub fn brand_new_dead() {}\n")
+            write_file(tmp, "tests/invariants/g.rs", "#[test]\nfn new_huge() {\n" + ("    let _ = 1;\n" * 205) + "}\n")
+            bp = empty_baseline(
+                tmp,
+                oversized_files={"scripts/huge.py": 600},
+                oversized_test_fns={"tests/invariants/g.rs::new_huge": 207},
+                zero_caller_pub_fns=["crates/omni-cua-action/src/lib.rs::brand_new_dead"],
+            )
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
+            self.assertEqual(code, 1)
+            joined = "\n".join(errs)
+            self.assertIn("BASELINE TAMPER (FILE): scripts/huge.py", joined)
+            self.assertIn("BASELINE TAMPER (TEST_FN): tests/invariants/g.rs::new_huge", joined)
+            self.assertIn("BASELINE TAMPER (ZERO-CALLER): crates/omni-cua-action/src/lib.rs::brand_new_dead", joined)
+
+            # Reject bool / non-int ceilings fail-closed
+            bp = empty_baseline(tmp, oversized_files={"scripts/huge.py": True})
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("INVALID BASELINE" in e for e in errs), errs)
+
+            # Legitimate shrinking + ratcheting baseline down MUST pass
+            (tmp / "crates/omni-cua-action/src/lib.rs").unlink()
+            (tmp / "tests/invariants/g.rs").unlink()
+            write_file(tmp, "scripts/huge.py", "# line\n" * 502)
+            bp = empty_baseline(tmp, oversized_files={"scripts/huge.py": 502})
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
+            self.assertEqual(code, 0, errs)
+
+    def test_new_baseline_file_refuses_seeding_debt_on_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            write_file(tmp, "scripts/ok.py", "# ok\n")
+            base_sha = git_commit_all(tmp, "base without baseline")
+
+            write_file(tmp, "scripts/huge.py", "# line\n" * 505)
+            bp = empty_baseline(tmp, oversized_files={"scripts/huge.py": 505})
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("BASELINE TAMPER (FILE): scripts/huge.py" in e for e in errs), errs)
+
+    def test_multiline_test_attrs_and_escaped_quotes_cannot_bypass_test_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            body = "    let _x = ['\\'', '}'];\n" + ("    let _y = 1;\n" * 205) + "}\n"
+            src = "\n".join(
+                [
+                    "#[tokio::test(",
+                    '    flavor = "multi_thread",',
+                    "    worker_threads = 4,",
+                    ")]",
+                    "async fn multiline_attr_giant() {",
+                    body,
+                    "#[tokio::test]",
+                    "#[cfg(all(",
+                    '    feature = "failpoints",',
+                    "))]",
+                    "async fn cfg_between_giant() {",
+                    body,
+                    "#[test] fn inline_attr_giant() {",
+                    body,
+                ]
+            )
+            write_file(tmp, "tests/invariants/attrs.rs", src)
+            bp = empty_baseline(tmp)
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 1)
+            joined = "\n".join(errs)
+            self.assertIn("tests/invariants/attrs.rs::multiline_attr_giant", joined)
+            self.assertIn("tests/invariants/attrs.rs::cfg_between_giant", joined)
+            self.assertIn("tests/invariants/attrs.rs::inline_attr_giant", joined)
+
+    def test_zero_caller_pub_fn_catches_reexported_self_recursive_and_cfg_not_test_dead_fns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            write_file(
+                tmp,
+                "crates/omni-cua-action/src/lib.rs",
+                "pub mod drv;\npub use drv::{\n    orphan_fn,\n    self_rec_fn,\n    used_fn,\n};\n",
+            )
+            write_file(
+                tmp,
+                "crates/omni-cua-action/src/drv.rs",
+                "\n".join(
+                    [
+                        "pub fn orphan_fn() -> u32 { 1 }",
+                        "pub fn self_rec_fn(n: u32) -> u32 { if n == 0 { 0 } else { self_rec_fn(n - 1) } }",
+                        "pub fn array_rec_dead(buf: [u8; 32]) -> u8 { array_rec_dead(buf) }",
+                        "pub fn used_fn() -> u32 { 42 }",
+                        "#[cfg(not(test))]",
+                        "pub fn prod_only_dead() -> u32 { 7 }",
+                        "#[cfg(not(all(test, unix)))]",
+                        "pub fn nested_not_prod_dead() -> u32 { 8 }",
+                        '#[cfg(all(test, feature = "default"))]',
+                        "mod tests {",
+                        "    pub fn test_only_helper() {}",
+                        "}",
+                        "#[cfg(all(",
+                        "    test,",
+                        '    feature = "failpoints",',
+                        "))]",
+                        "mod multiline_tests {",
+                        "    pub fn multiline_test_helper() {}",
+                        "}",
+                    ]
+                )
+                + "\n",
+            )
+            write_file(tmp, "crates/omni-cua-runtime/src/lib.rs", "pub fn entry() -> u32 { omni_cua_action::used_fn() }\n")
+            write_file(tmp, "tests/invariants/call.rs", "fn t() { let _ = omni_cua_runtime::entry(); }\n")
+            bp = empty_baseline(tmp)
+            code, errs, _ = ab.evaluate(tmp, bp)
+            self.assertEqual(code, 1)
+            joined = "\n".join(errs)
+            self.assertIn("crates/omni-cua-action/src/drv.rs::orphan_fn", joined)
+            self.assertIn("crates/omni-cua-action/src/drv.rs::self_rec_fn", joined)
+            self.assertIn("crates/omni-cua-action/src/drv.rs::array_rec_dead", joined)
+            self.assertIn("crates/omni-cua-action/src/drv.rs::prod_only_dead", joined)
+            self.assertIn("crates/omni-cua-action/src/drv.rs::nested_not_prod_dead", joined)
+            self.assertNotIn("used_fn", joined)
+            self.assertNotIn("test_only_helper", joined)
+            self.assertNotIn("multiline_test_helper", joined)
+
+    def test_dual_track_guard_blocks_non_delegating_and_allows_thin_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            old_body = "pub fn dispatch_atoms(x: i32) -> i32 {\n" + ("    let _ = x;\n" * 15) + "    x + 1\n}\n"
+            write_file(tmp, "crates/omni-cua-action/src/drv.rs", old_body)
+            write_file(tmp, "tests/invariants/use.rs", "fn t() { dispatch_atoms(1); dispatch_atoms_with_epoch(1); }\n")
+            bp = empty_baseline(tmp)
+            base_sha = git_commit_all(tmp, "base")
+
+            # Non-delegating dual-track must fail
+            write_file(
+                tmp,
+                "crates/omni-cua-action/src/drv.rs",
+                old_body + "\npub fn dispatch_atoms_with_epoch(x: i32) -> i32 {\n    x + 2\n}\n",
+            )
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
+            self.assertEqual(code, 1)
+            self.assertTrue(
+                any("DUAL-TRACK VIOLATION" in e and "dispatch_atoms_with_epoch" in e for e in errs), errs
+            )
+
+            # Thin delegating wrapper (<=12L calling new fn, including [T; N] signature) is allowed
+            thin = (
+                "pub fn dispatch_atoms(x: [u8; 32]) -> i32 {\n    dispatch_atoms_with_epoch(x)\n}\n"
+                "pub fn dispatch_atoms_with_epoch(x: [u8; 32]) -> i32 {\n    x[0] as i32\n}\n"
+            )
+            write_file(tmp, "crates/omni-cua-action/src/drv.rs", thin)
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha)
+            self.assertEqual(code, 0, errs)
+
+    def test_deletion_wave_requires_net_deletions_excluding_cargo_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            init_git_repo(tmp)
+            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {\n" + ("    let _ = 1;\n" * 30) + "}\n")
+            write_file(tmp, "tests/invariants/u.rs", "fn t() { live(); }\n")
+            write_file(tmp, "Cargo.lock", "lock\n" * 100)
+            bp = empty_baseline(tmp)
+            base_sha = git_commit_all(tmp, "base")
+
+            # Deleting only Cargo.lock while adding source lines must STILL fail deletion-wave
+            write_file(tmp, "Cargo.lock", "lock\n")
+            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {\n" + ("    let _ = 1;\n" * 35) + "}\n")
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha, deletion_wave=True)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("DELETION-WAVE VIOLATION" in e for e in errs), errs)
+
+            # Real source net deletion must pass
+            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {}\n")
+            code, errs, summary = ab.evaluate(tmp, bp, base_ref=base_sha, deletion_wave=True)
+            self.assertEqual(code, 0, errs)
+            self.assertIn("deletion-wave", summary)
+
+    def test_verify_scripts_and_ci_actively_wire_anti_bloat_gate(self) -> None:
+        verify_all = (REPO_ROOT / "scripts" / "verify-all.sh").read_text(encoding="utf-8")
+        verify_fast = (REPO_ROOT / "scripts" / "verify-fast.sh").read_text(encoding="utf-8")
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        def active_lines(text: str) -> list[str]:
+            return [l.split("#", 1)[0].strip() for l in text.splitlines() if l.split("#", 1)[0].strip()]
+
+        va_lines = active_lines(verify_all)
+        vf_lines = active_lines(verify_fast)
+        c_lines = active_lines(ci_yml)
+        self.assertTrue(any("scripts/check-anti-bloat.py --self-test" in l for l in va_lines))
+        self.assertTrue(any("scripts/check-anti-bloat.py" in l and "--self-test" not in l for l in va_lines))
+        self.assertTrue(any("scripts/check-anti-bloat.py" in l for l in vf_lines))
+        self.assertTrue(any("scripts/check-anti-bloat.py --self-test" in l for l in c_lines))
+        self.assertTrue(any("scripts/check-anti-bloat.py" in l and "--base" in l for l in c_lines))
+        self.assertTrue(any("DELETION_WAVE:" in l and "deletion-wave" in l for l in c_lines))
+        self.assertTrue(any("ALLOW_PROTECTED_TEST_EDIT:" in l and "deletion-wave" in l for l in c_lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

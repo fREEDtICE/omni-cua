@@ -2,6 +2,6 @@
 set -euo pipefail
 
 # Optional local pre-commit hook (enable once via: git config core.hooksPath .githooks)
-python3 scripts/check-file-size.py
+python3 scripts/check-anti-bloat.py
 bash scripts/check-anti-cheat.sh
 bash scripts/check-knowledge-layers.sh

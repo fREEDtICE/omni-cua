@@ -38,9 +38,13 @@ echo "=== [Fast 3/5] Protected invariants & golden contract locks ==="
 cargo test -p omni-cua-harness-tests --test invariants
 cargo test -p omni-cua-harness-tests --test contracts
 
-echo "=== [Fast 4/5] Architectural boundaries & anti-god-file guard ==="
+echo "=== [Fast 4/5] Architectural boundaries & unified anti-bloat guard ==="
 python3 scripts/check-arch-deps.py
-python3 scripts/check-file-size.py
+if [[ -n "$BASE_REF" ]]; then
+  python3 scripts/check-anti-bloat.py --base "$BASE_REF"
+else
+  python3 scripts/check-anti-bloat.py
+fi
 
 echo "=== [Fast 5/5] Anti-cheat & K0-K4 knowledge governance ==="
 bash scripts/check-anti-cheat.sh

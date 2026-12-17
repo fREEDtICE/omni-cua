@@ -5,7 +5,9 @@ use omni_cua_protocol::{
     AppInfo, AtomOp, CoordSpace, DeviceProfile, DisplayInfo, ForegroundInfo, KeyCode, ModelConfig,
     ModelProvider, NormalizedCoord, OpenTarget, PointerButton, Rotation, SseEvent, TargetOs,
 };
-use omni_cua_runtime::{AppendOnlySession, PrefixError, StagnationGuard, redact_secrets};
+use omni_cua_runtime::{
+    AppendOnlySession, PrefixError, SseStreamTerminus, StagnationGuard, redact_secrets,
+};
 use proptest::prelude::*;
 
 fn arb_norm() -> impl Strategy<Value = NormalizedCoord> {
@@ -283,13 +285,42 @@ fn l2_prefix_rejects_volatile_markers_and_strips_live_foreground_title() {
 fn stagnation_guard_emits_task_stagnated_and_never_task_completed() {
     let mut guard = StagnationGuard::new(3, 0.0025);
     assert!(guard.observe_step(0.0, 1, 100).is_none());
+    assert_eq!(guard.consecutive_stagnant(), 1);
     assert!(guard.observe_step(0.001, 2, 200).is_none());
+    assert_eq!(guard.consecutive_stagnant(), 2);
     let tripped = guard.observe_step(0.0, 3, 300).unwrap();
     assert!(matches!(
         tripped,
         SseEvent::TaskStagnated { total_steps: 3, .. }
     ));
     assert!(!matches!(tripped, SseEvent::TaskCompleted { .. }));
+}
+
+#[test]
+fn sse_stream_terminus_enforces_single_terminal_and_synthesizes_on_silent_eof() {
+    let mut term = SseStreamTerminus::new();
+    assert!(!term.is_terminated());
+    assert!(term.push(SseEvent::TaskCompleted {
+        reason: "done".to_string(),
+        summary: None,
+        total_steps: 1,
+        total_elapsed_ms: 10,
+    }));
+    assert!(term.is_terminated());
+    assert!(!term.push(SseEvent::TaskFailed {
+        reason: "late duplicate".to_string(),
+        error_code: None,
+        total_steps: 1,
+        total_elapsed_ms: 12,
+    }));
+    let events = term.finish(1, 12);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], SseEvent::TaskCompleted { .. }));
+
+    // Silent EOF without any terminal event MUST synthesize TaskFailed.
+    let eof_events = SseStreamTerminus::new().finish(2, 50);
+    assert_eq!(eof_events.len(), 1);
+    assert!(matches!(eof_events[0], SseEvent::TaskFailed { .. }));
 }
 
 #[test]

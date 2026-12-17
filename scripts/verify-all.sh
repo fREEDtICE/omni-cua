@@ -15,11 +15,15 @@ cargo clippy -p omni-cua-harness-tests --features failpoints --all-targets -- -D
 cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
 cargo clippy -p omni-cua-harness-tests --features live-model --tests -- -D warnings
 
-echo "=== [3/11] Architectural dependency boundaries, affected-crates & anti-god-file guard ==="
+echo "=== [3/11] Architectural dependency boundaries, affected-crates & unified anti-bloat guard ==="
 python3 scripts/check-arch-deps.py
 python3 scripts/affected-crates.py --self-test
-python3 scripts/check-file-size.py --self-test
-python3 scripts/check-file-size.py
+python3 scripts/check-anti-bloat.py --self-test
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  python3 scripts/check-anti-bloat.py --base origin/main
+else
+  python3 scripts/check-anti-bloat.py
+fi
 
 echo "=== [4/11] Dependency & license policy check (cargo-deny) ==="
 if ! command -v cargo-deny >/dev/null 2>&1; then
