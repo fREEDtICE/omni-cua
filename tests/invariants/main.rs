@@ -1,3 +1,4 @@
+mod macos_action;
 mod session_brain;
 
 use omni_cua_action::{ActiveState, AtomComposer, CoordMapper, VirtualDesktopBounds};
