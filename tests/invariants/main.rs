@@ -1,5 +1,6 @@
 mod capture_pipeline;
 mod macos_action;
+mod mcp_server;
 mod remote_dual_mode;
 mod session_brain;
 

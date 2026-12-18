@@ -124,7 +124,7 @@ pub(crate) enum FrameWaitOutcome {
     Disconnected,
 }
 
-async fn wait_single_cancel(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_single_cancel(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }

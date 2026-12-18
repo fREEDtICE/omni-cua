@@ -2,6 +2,7 @@ use omni_cua_failpoints::failpoints_enabled;
 use omni_cua_protocol::{AtomOp, ModelProvider, PROTOCOL_VERSION};
 use omni_cua_runtime::{
     NativeDesktopDeviceFactory, build_router, parse_model_config_toml, redact_secrets,
+    serve_mcp_stdio,
 };
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -20,11 +21,12 @@ fn main() -> ExitCode {
         Some("--redact-stdin") => redact_stdin(),
         Some("--validate-model-config") => validate_model_config_cmd(args.get(1)),
         Some("serve") => serve_cmd(&args[1..]),
+        Some("mcp") => mcp_cmd(&args[1..]),
         Some("--help") | Some("-h") | None => {
             println!("omni-cua — Cross-platform Computer Use core runtime");
             println!(
                 "Usage: omni-cua [--version | --check-contract | --redact-stdin | \
-                 --validate-model-config <toml> | serve [--bind <addr>] | --help]"
+                 --validate-model-config <toml> | serve [--bind <addr>] | mcp | --help]"
             );
             ExitCode::SUCCESS
         }
@@ -164,4 +166,28 @@ fn serve_cmd(args: &[String]) -> ExitCode {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+fn mcp_cmd(args: &[String]) -> ExitCode {
+    if let Some(other) = args.first() {
+        eprintln!("unknown mcp argument: {other}");
+        return ExitCode::from(2);
+    }
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed creating async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async move {
+        if let Err(err) = serve_mcp_stdio(Arc::new(NativeDesktopDeviceFactory)).await {
+            eprintln!("MCP server error: {err}");
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
+    })
 }

@@ -512,3 +512,174 @@ async fn blackbox_dual_process_omni_cua_to_node_server_remote_lifecycle() {
     let dead_json: Value = dead_resp.json().await.unwrap();
     assert_eq!(dead_json["error_code"], "DEVICE_DISCONNECTED");
 }
+
+#[test]
+fn blackbox_omni_cua_mcp_stdio_handshake_tools_and_dual_process_remote_session() {
+    use std::io::{BufRead, BufReader};
+
+    let (node_url, _node_guard) = spawn_listening_binary(
+        "omni-cua-node-server",
+        &["serve", "--bind", "127.0.0.1:0"],
+        "omni-cua-node-server listening on ",
+    );
+
+    let bin = require_binary("omni-cua");
+    let mut child = Command::new(&bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn omni-cua mcp");
+
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let stdout = child.stdout.take().expect("mcp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    fn send_rpc(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        line: &str,
+    ) -> Value {
+        writeln!(stdin, "{line}").expect("write mcp stdin");
+        stdin.flush().expect("flush mcp stdin");
+        let mut resp = String::new();
+        let n = reader.read_line(&mut resp).expect("read mcp stdout");
+        assert!(n > 0, "unexpected EOF from omni-cua mcp stdout");
+        serde_json::from_str(resp.trim()).expect("valid JSON-RPC response")
+    }
+
+    // 1. MCP initialize + notification + ping + tools/list
+    let init = send_rpc(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init["result"]["serverInfo"]["name"], "omni-cua");
+    assert_eq!(
+        init["result"]["serverInfo"]["omniCuaProtocolVersion"],
+        "1.1"
+    );
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let ping = send_rpc(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    );
+    assert_eq!(ping["id"], 2);
+    assert!(ping["result"].is_object());
+
+    let tools = send_rpc(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+    );
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "create_session",
+            "scan_device",
+            "execute_atoms",
+            "run_task",
+            "stop_session",
+            "delete_session"
+        ]
+    );
+
+    // 2. Raw secret in api_key_env must be rejected & redacted.
+    let bad_secret = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "create_session",
+                "arguments": {
+                    "endpoint": { "kind": "local_desktop" },
+                    "model": {
+                        "provider": "deepseek",
+                        "model": "deepseek-flash",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "api_key_env": "sk-mcpsecret999999999",
+                        "coord_space": "normalized_1000",
+                        "image_max_long_edge": 1280,
+                        "stream": true
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(bad_secret["result"]["isError"], true);
+    assert!(!bad_secret.to_string().contains("sk-mcpsecret999999999"));
+
+    // 3. Real dual-process remote call (omni-cua mcp -> omni-cua-node-server) with unwired android_scrcpy.
+    let unwired = send_rpc(
+        &mut stdin,
+        &mut reader,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "create_session",
+                "arguments": {
+                    "remote_node_url": node_url,
+                    "endpoint": {
+                        "kind": "android_scrcpy",
+                        "video_addr": "127.0.0.1:27183",
+                        "control_addr": "127.0.0.1:27184",
+                        "adb_target": "emulator-5554"
+                    },
+                    "model": {
+                        "provider": "deepseek",
+                        "model": "deepseek-flash",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "api_key_env": "DEEPSEEK_API_KEY",
+                        "coord_space": "normalized_1000",
+                        "image_max_long_edge": 1280,
+                        "stream": true
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(unwired["result"]["isError"], true);
+    assert_eq!(
+        unwired["result"]["structuredContent"]["error_code"],
+        "UNSUPPORTED_ON_PLATFORM"
+    );
+
+    // 4. Unknown method (-32601) and malformed JSON (-32700).
+    let unknown = send_rpc(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":6,"method":"nonexistent/method"}"#,
+    );
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    let parse_err = send_rpc(&mut stdin, &mut reader, "{not valid json");
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    // 5. Close stdin EOF -> real `omni-cua mcp` process exits cleanly with code 0.
+    drop(stdin);
+    let status = child.wait().expect("wait omni-cua mcp exit");
+    assert!(status.success(), "omni-cua mcp exited with {status}");
+}
