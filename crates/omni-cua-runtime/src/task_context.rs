@@ -311,8 +311,8 @@ pub(crate) fn snapshot_latest_frame_seq(frame_rx: &mut FrameReceiver, last_seq: 
 }
 
 const SMALL_CONTROL_MAX_THRESHOLD: f32 = 0.005;
-const SMALL_CONTROL_MIN_RATIO: f32 = 0.001;
-const SMALL_CONTROL_MIN_DENSITY: f32 = 0.20;
+const SMALL_CONTROL_MIN_RATIO: f32 = 0.0007;
+const SMALL_CONTROL_MIN_DENSITY: f32 = 0.12;
 
 pub(crate) fn frame_has_visual_change(frame: &FramePacket, diff_threshold: f32) -> bool {
     if frame.is_keyframe || frame.changed_ratio > diff_threshold {
@@ -573,6 +573,7 @@ pub(crate) async fn emit_dry_run_receipts(
 pub(crate) async fn handle_batch_result(
     exec_result: Result<Vec<AtomReceipt>, DeviceNodeError>,
     atoms: &[AtomOp],
+    raw_macro: Option<&str>,
     exec_elapsed: u64,
     session: &mut AppendOnlySession,
     ctx: &mut TaskContext<'_>,
@@ -580,9 +581,17 @@ pub(crate) async fn handle_batch_result(
     match exec_result {
         Ok(receipts) => {
             let summary = serde_json::to_string(&receipts).unwrap_or_default();
+            let macro_tag = raw_macro
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
             session.append_turn(
                 "user",
-                format!("action_receipts step={}: {summary}", ctx.total_steps),
+                format!(
+                    "action_receipts step={}{macro_tag}: {summary}",
+                    ctx.total_steps
+                ),
             );
             ctx.emit(SseEvent::ActionExecuted {
                 step: ctx.total_steps,

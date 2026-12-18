@@ -475,7 +475,14 @@ async fn post_action_coalescing_delivers_final_frame_and_scan_apps_feeds_back_re
 
     let all_turns = seen_msgs.lock().unwrap().clone();
     assert_eq!(all_turns.len(), 3);
-    // Turn 2 must have received real `scan_apps_result(Freeform)` + assistant `planned_batch`!
+    // Turn 2 must have received real `scan_apps_result(Freeform)` + `action_receipts`
+    // WITHOUT synthetic `assistant` messages that could poison model format or coord_space.
+    assert!(
+        all_turns[1]
+            .iter()
+            .all(|m| m["role"].as_str() != Some("assistant")),
+        "runtime must not inject synthetic assistant turns that can poison coord_space/format"
+    );
     let turn2_joined: String = all_turns[1]
         .iter()
         .filter_map(|m| m["content"].as_str())
@@ -487,8 +494,8 @@ async fn post_action_coalescing_delivers_final_frame_and_scan_apps_feeds_back_re
         "ScanApps feedback missing in Turn 2: {turn2_joined}"
     );
     assert!(
-        turn2_joined.contains("planned_batch step=1"),
-        "assistant planned_batch missing in Turn 2: {turn2_joined}"
+        turn2_joined.contains("action_receipts step=1"),
+        "action_receipts missing in Turn 2: {turn2_joined}"
     );
 
     // Turn 3 must receive the coalesced final frame seq=3 (NOT partial mid-action seq=2).
@@ -891,4 +898,53 @@ async fn custom_high_diff_threshold_is_not_bypassed_by_dirty_rects_or_small_tile
         events.last()
     );
     vlm_srv.abort();
+}
+
+#[test]
+fn l1_downsample_detects_short_text_between_point_sample_rows_while_ignoring_single_caret() {
+    // 1280x800 frame: each 64x40 signature cell is 20x20 px; cell-center row for dy=20 is y=410.
+    // A 12px-tall word ("omni", ~44x12 px) placed at y=400..412, x=500..544 sits off-center of the
+    // old single-pixel point-sampler yet spans 2 signature cells horizontally.
+    let (w, h) = (1280u32, 800u32);
+    let stride = (w as usize) * 4;
+    let white = vec![255u8; stride * (h as usize)];
+    let mut proc = BgraFrameProcessor::new(StreamConfig::default());
+    assert!(
+        proc.process_bgra(&white, w, h, stride, 100)
+            .unwrap()
+            .is_some()
+    );
+
+    // 1. Single 2x12 blinking text caret inside 1 cell MUST still be suppressed as static.
+    let mut caret = white.clone();
+    for y in 401..413 {
+        for x in 502..504 {
+            let off = y * stride + x * 4;
+            caret[off..off + 3].fill(0);
+        }
+    }
+    assert!(
+        proc.process_bgra(&caret, w, h, stride, 150)
+            .unwrap()
+            .is_none(),
+        "single-cell blinking caret must stay suppressed by L1 diff"
+    );
+
+    // 2. Short typed word (~44x10 px) placed strictly between old cell-center rows (y=391..401,
+    //    between dy=19 center y=390 and dy=20 center y=410) MUST wake L1 diff!
+    let mut typed = white.clone();
+    for y in 391..401 {
+        for x in 500..544 {
+            if (x - 500) % 3 != 2 {
+                let off = y * stride + x * 4;
+                typed[off..off + 3].fill(20);
+            }
+        }
+    }
+    let out = proc
+        .process_bgra(&typed, w, h, stride, 200)
+        .unwrap()
+        .expect("short typed word between point-sample rows must trigger L1 FrameDelta");
+    assert!(!out.packet.dirty_rects.is_empty());
+    assert!(out.packet.changed_ratio > 0.0);
 }

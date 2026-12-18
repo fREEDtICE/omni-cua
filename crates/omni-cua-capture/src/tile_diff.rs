@@ -160,8 +160,8 @@ impl TileDiffGate {
             .filter_map(|(&c, &t)| (t > 0).then_some(c as f32 / t as f32))
             .fold(0.0f32, f32::max);
         let strong_local_tile = self.config.static_ratio_threshold <= 0.005
-            && max_tile_fraction >= 0.25
-            && total_changed_vs_ref >= 3;
+            && max_tile_fraction >= 0.125
+            && total_changed_vs_ref >= 2;
 
         if changed_ratio < self.config.static_ratio_threshold && !strong_local_tile {
             // Do NOT overwrite `reference_luma` here so slow gradual UI fade-ins accumulate

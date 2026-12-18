@@ -506,17 +506,11 @@ impl SessionBrain {
                         flags.has_mutating_op = true;
                     }
                     ctx.total_steps = ctx.total_steps.saturating_add(1);
-                    let planned_json =
-                        serde_json::to_string(&atoms).unwrap_or_else(|_| "[]".to_string());
-                    session.append_turn(
-                        "assistant",
-                        format!("planned_batch step={}: {planned_json}", ctx.total_steps),
-                    );
                     if !ctx
                         .emit(SseEvent::ActionPlanned {
                             step: ctx.total_steps,
                             atoms: atoms.clone(),
-                            raw_macro,
+                            raw_macro: raw_macro.clone(),
                         })
                         .await
                     {
@@ -525,7 +519,7 @@ impl SessionBrain {
                         return TurnOutcome::Terminated;
                     }
                     if !self
-                        .execute_planned_batch(atoms, session, ctx, &mut stream_handle)
+                        .execute_planned_batch(atoms, raw_macro, session, ctx, &mut stream_handle)
                         .await
                     {
                         turn_perf.flush(ctx);
@@ -641,6 +635,7 @@ impl SessionBrain {
     async fn execute_planned_batch(
         &self,
         atoms: Vec<AtomOp>,
+        raw_macro: Option<String>,
         session: &mut AppendOnlySession,
         ctx: &mut TaskContext<'_>,
         stream_handle: &mut StreamHandle,
@@ -686,7 +681,16 @@ impl SessionBrain {
         let exec_ok = exec_result.is_ok();
         let exec_elapsed = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         ctx.trace_action_batch(&atoms, exec_elapsed, exec_ok);
-        if !handle_batch_result(exec_result, &atoms, exec_elapsed, session, ctx).await {
+        if !handle_batch_result(
+            exec_result,
+            &atoms,
+            raw_macro.as_deref(),
+            exec_elapsed,
+            session,
+            ctx,
+        )
+        .await
+        {
             stream_handle.abort();
             return false;
         }
