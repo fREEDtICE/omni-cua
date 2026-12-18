@@ -20,6 +20,8 @@ struct ChatCompletionRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    extra_body: Option<&'a serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +86,14 @@ struct WireUsage {
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
     completion_tokens: u64,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,14 +114,20 @@ impl WireUsage {
             .prompt_cache_hit_tokens
             .or_else(|| self.prompt_tokens_details.and_then(|d| d.cached_tokens))
             .unwrap_or(0);
+        let reasoning_tokens = self
+            .completion_tokens_details
+            .and_then(|d| d.reasoning_tokens);
         ModelEvent::Usage {
             prompt_tokens: self.prompt_tokens,
             prompt_cache_hit_tokens: cache_hits,
             completion_tokens: self.completion_tokens,
+            reasoning_tokens,
             ttft_ms,
         }
     }
 }
+
+const RESERVED_EXTRA_BODY_KEYS: [&str; 4] = ["model", "messages", "stream", "stream_options"];
 
 /// Unified pure-Rust (`rustls`) streaming OpenAI-Compatible model transport
 /// supporting `DeepSeek`, `Qwen`, and arbitrary BYOM endpoints (`docs/01` §7).
@@ -120,6 +136,7 @@ pub struct OpenAiCompatibleTransport {
     config: ModelConfig,
     client: reqwest::Client,
     endpoint_url: String,
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl OpenAiCompatibleTransport {
@@ -141,7 +158,25 @@ impl OpenAiCompatibleTransport {
             config,
             client,
             endpoint_url,
+            extra_body: None,
         })
+    }
+
+    /// Attaches provider-specific top-level request fields (e.g. `{"thinking":{"type":"disabled"}}`
+    /// or `{"reasoning_effort":"low"}` per `docs/01` §7.2), rejecting reserved transport keys.
+    pub fn with_extra_body(
+        mut self,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, ModelTransportError> {
+        for key in RESERVED_EXTRA_BODY_KEYS {
+            if extra.contains_key(key) {
+                return Err(ModelTransportError::InvalidConfig(format!(
+                    "extra_body must not override reserved field '{key}'"
+                )));
+            }
+        }
+        self.extra_body = if extra.is_empty() { None } else { Some(extra) };
+        Ok(self)
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, ModelTransportError> {
@@ -212,6 +247,7 @@ impl OpenAiCompatibleTransport {
             stream_options: self.config.stream.then_some(StreamOptions {
                 include_usage: true,
             }),
+            extra_body: self.extra_body.as_ref(),
         }
     }
 

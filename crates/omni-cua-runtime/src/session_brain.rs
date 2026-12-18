@@ -1,8 +1,10 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
+use crate::perf_trace::PerfTracer;
 use crate::prefix_cache::{AppendOnlySession, default_system_prompt};
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
-    FrameWaitOutcome, TaskContext, emit_frame_delta, map_device_error, resolve_exact_secrets,
+    FrameWaitOutcome, TaskContext, TaskContextInit, TurnPerfAcc, emit_dry_run_receipts,
+    emit_frame_delta, handle_batch_result, map_device_error, resolve_exact_secrets,
     snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame,
     wait_for_post_action_frame, wait_single_cancel,
 };
@@ -56,6 +58,7 @@ pub struct SessionBrain {
     task_lock: Arc<tokio::sync::Mutex<()>>,
     active_cancels: Mutex<Vec<watch::Sender<bool>>>,
     closed_tx: watch::Sender<bool>,
+    tracer: PerfTracer,
 }
 
 impl std::fmt::Debug for SessionBrain {
@@ -102,7 +105,14 @@ impl SessionBrain {
             task_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_cancels: Mutex::new(Vec::new()),
             closed_tx: watch::channel(false).0,
+            tracer: PerfTracer::from_env(),
         }
+    }
+
+    /// Overrides the session's performance tracer (useful for deterministic profiling/tests).
+    pub fn with_perf_tracer(mut self, tracer: PerfTracer) -> Self {
+        self.tracer = tracer;
+        self
     }
 
     fn session_closed_err() -> DeviceNodeError {
@@ -206,13 +216,17 @@ impl SessionBrain {
         };
         let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
         let mut ctx = TaskContext::new(
-            &req,
-            self.device.as_ref(),
-            &sse_tx,
+            TaskContextInit {
+                session_id: &self.session_id,
+                tracer: &self.tracer,
+                req: &req,
+                device: self.device.as_ref(),
+                sse_tx: &sse_tx,
+                default_edge: self.transport.config().image_max_long_edge,
+                exact_secrets,
+            },
             &mut cancel_rx,
             &mut sdk_rx,
-            self.transport.config().image_max_long_edge,
-            exact_secrets,
         );
 
         self.run_task_loop(&mut ctx).await;
@@ -296,6 +310,7 @@ impl SessionBrain {
             return None;
         }
 
+        let scan_start = Instant::now();
         let scan_res = tokio::select! {
             biased;
             _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
@@ -307,6 +322,7 @@ impl SessionBrain {
                 app_query: None,
             }) => res,
         };
+        let scan_ms = u64::try_from(scan_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let scan = match scan_res {
             Ok(s) => s,
             Err(err) => {
@@ -326,6 +342,7 @@ impl SessionBrain {
             }
         };
 
+        let sub_start = Instant::now();
         let sub_res = tokio::select! {
             biased;
             _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
@@ -334,6 +351,7 @@ impl SessionBrain {
             }
             res = self.device.subscribe_frames(ctx.req.stream_config.clone()) => res,
         };
+        let subscribe_ms = u64::try_from(sub_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let frame_rx = match sub_res {
             Ok(rx) => rx,
             Err(err) => {
@@ -342,6 +360,7 @@ impl SessionBrain {
                 return None;
             }
         };
+        ctx.trace_init(scan_ms, subscribe_ms, &scan);
 
         if !ctx
             .emit(SseEvent::SessionReady {
@@ -430,6 +449,8 @@ impl SessionBrain {
             resized_height: ctx.last_frame_size.1,
         };
 
+        ctx.turn_count = ctx.turn_count.saturating_add(1);
+        let mut turn_perf = TurnPerfAcc::start(ctx.turn_count);
         let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
         let transport = Arc::clone(&self.transport);
         let mut stream_handle =
@@ -444,8 +465,10 @@ impl SessionBrain {
         {
             match ev {
                 ModelEvent::ActionBatch { atoms, raw_macro } => {
+                    turn_perf.note_action_batch();
                     if ctx.total_steps >= max_steps {
                         stream_handle.abort();
+                        turn_perf.flush(ctx);
                         ctx.fail_and_emit(
                             AtomErrorCode::InternalError,
                             format!("reached max_steps ({max_steps}) without completion"),
@@ -468,12 +491,14 @@ impl SessionBrain {
                         .await
                     {
                         stream_handle.abort();
+                        turn_perf.flush(ctx);
                         return TurnOutcome::Terminated;
                     }
                     if !self
                         .execute_planned_batch(atoms, session, ctx, &mut stream_handle)
                         .await
                     {
+                        turn_perf.flush(ctx);
                         return TurnOutcome::Terminated;
                     }
                 }
@@ -481,8 +506,16 @@ impl SessionBrain {
                     prompt_tokens,
                     prompt_cache_hit_tokens,
                     completion_tokens,
+                    reasoning_tokens,
                     ttft_ms,
                 } => {
+                    turn_perf.note_usage(
+                        prompt_tokens,
+                        prompt_cache_hit_tokens,
+                        completion_tokens,
+                        reasoning_tokens,
+                        ttft_ms,
+                    );
                     if !ctx
                         .emit(SseEvent::UsageUpdate {
                             prompt_tokens,
@@ -493,13 +526,18 @@ impl SessionBrain {
                         .await
                     {
                         stream_handle.abort();
+                        turn_perf.flush(ctx);
                         return TurnOutcome::Terminated;
                     }
                 }
-                ModelEvent::Done { summary } => done_summary = Some(summary),
+                ModelEvent::Done { summary } => {
+                    turn_perf.done = true;
+                    done_summary = Some(summary);
+                }
             }
         }
 
+        turn_perf.flush(ctx);
         if ctx.terminated {
             return TurnOutcome::Terminated;
         }
@@ -578,36 +616,7 @@ impl SessionBrain {
         stream_handle: &mut StreamHandle,
     ) -> bool {
         if ctx.req.dry_run {
-            let receipts: Vec<AtomReceipt> = atoms
-                .iter()
-                .enumerate()
-                .map(|(index, op)| AtomReceipt {
-                    index,
-                    op: op.op_name().to_string(),
-                    ok: true,
-                    elapsed_ms: 0,
-                    error_code: None,
-                    error_message: Some("dry_run".to_string()),
-                    clipboard_text: None,
-                })
-                .collect();
-            session.append_turn(
-                "user",
-                format!(
-                    "dry_run_receipts: step={} count={}",
-                    ctx.total_steps,
-                    receipts.len()
-                ),
-            );
-            if !ctx
-                .emit(SseEvent::ActionExecuted {
-                    step: ctx.total_steps,
-                    receipts,
-                    elapsed_ms: 0,
-                    foreground_app: None,
-                })
-                .await
-            {
+            if !emit_dry_run_receipts(&atoms, session, ctx).await {
                 stream_handle.abort();
                 return false;
             }
@@ -645,94 +654,12 @@ impl SessionBrain {
         }
 
         let exec_elapsed = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.handle_batch_result(
-            exec_result,
-            &atoms,
-            exec_elapsed,
-            session,
-            ctx,
-            stream_handle,
-        )
-        .await
-    }
-
-    async fn handle_batch_result(
-        &self,
-        exec_result: Result<Vec<AtomReceipt>, DeviceNodeError>,
-        atoms: &[AtomOp],
-        exec_elapsed: u64,
-        session: &mut AppendOnlySession,
-        ctx: &mut TaskContext<'_>,
-        stream_handle: &mut StreamHandle,
-    ) -> bool {
-        match exec_result {
-            Ok(receipts) => {
-                let summary = serde_json::to_string(&receipts).unwrap_or_default();
-                session.append_turn(
-                    "user",
-                    format!("action_receipts step={}: {summary}", ctx.total_steps),
-                );
-                if !ctx
-                    .emit(SseEvent::ActionExecuted {
-                        step: ctx.total_steps,
-                        receipts,
-                        elapsed_ms: exec_elapsed,
-                        foreground_app: None,
-                    })
-                    .await
-                {
-                    stream_handle.abort();
-                    return false;
-                }
-                true
-            }
-            Err(DeviceNodeError::ActionFailed(ActionExecError::EmergencyStopped)) => {
-                stream_handle.abort();
-                ctx.cancel_and_emit().await;
-                false
-            }
-            Err(DeviceNodeError::ActionFailed(ActionExecError::Driver {
-                code: AtomErrorCode::AppNotFound,
-                message,
-            })) => {
-                let clean = ctx.redact(&message);
-                let receipt = AtomReceipt {
-                    index: 0,
-                    op: atoms.first().map_or("os_open", AtomOp::op_name).to_string(),
-                    ok: false,
-                    elapsed_ms: exec_elapsed,
-                    error_code: Some(AtomErrorCode::AppNotFound),
-                    error_message: Some(clean.clone()),
-                    clipboard_text: None,
-                };
-                session.append_turn(
-                    "user",
-                    format!(
-                        "action_error step={}: APP_NOT_FOUND {clean}",
-                        ctx.total_steps
-                    ),
-                );
-                if !ctx
-                    .emit(SseEvent::ActionExecuted {
-                        step: ctx.total_steps,
-                        receipts: vec![receipt],
-                        elapsed_ms: exec_elapsed,
-                        foreground_app: None,
-                    })
-                    .await
-                {
-                    stream_handle.abort();
-                    return false;
-                }
-                true
-            }
-            Err(err) => {
-                stream_handle.abort();
-                let (code, msg) = map_device_error(&err);
-                ctx.fail_and_emit(code, msg).await;
-                false
-            }
+        ctx.trace_action_batch(&atoms, exec_elapsed, exec_result.is_ok());
+        if !handle_batch_result(exec_result, &atoms, exec_elapsed, session, ctx).await {
+            stream_handle.abort();
+            return false;
         }
+        true
     }
 
     async fn observe_post_turn_delta(
@@ -742,6 +669,7 @@ impl SessionBrain {
         stagnation: &mut StagnationGuard,
         ctx: &mut TaskContext<'_>,
     ) -> bool {
+        let settle_start = Instant::now();
         let maybe_frame = wait_for_post_action_frame(
             frame_rx,
             &mut ctx.last_frame_seq,
@@ -752,9 +680,11 @@ impl SessionBrain {
             ctx.deadline,
         )
         .await;
+        let settle_ms = u64::try_from(settle_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         match maybe_frame {
             FrameWaitOutcome::Ready(frame) => {
+                ctx.trace_settle(settle_ms, "frame_ready", Some(frame.changed_ratio));
                 ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
                 if let Some(stagnated) =
                     stagnation.observe_step(frame.changed_ratio, ctx.total_steps, ctx.elapsed_ms())
@@ -765,10 +695,12 @@ impl SessionBrain {
                 emit_frame_delta(ctx, session, &frame).await
             }
             FrameWaitOutcome::Cancelled => {
+                ctx.trace_settle(settle_ms, "cancelled", None);
                 ctx.cancel_and_emit().await;
                 false
             }
             FrameWaitOutcome::Disconnected => {
+                ctx.trace_settle(settle_ms, "disconnected", None);
                 ctx.fail_and_emit(
                     AtomErrorCode::DeviceDisconnected,
                     "device video frame stream closed",
@@ -777,6 +709,7 @@ impl SessionBrain {
                 false
             }
             FrameWaitOutcome::TimedOut => {
+                ctx.trace_settle(settle_ms, "timeout_no_change", Some(0.0));
                 if let Some(stagnated) =
                     stagnation.observe_step(0.0, ctx.total_steps, ctx.elapsed_ms())
                 {

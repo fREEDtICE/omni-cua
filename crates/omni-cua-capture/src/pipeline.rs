@@ -2,6 +2,7 @@ use crate::tile_diff::{TileDiffConfig, TileDiffGate};
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::{FramePacket, StreamConfig};
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 
 /// Canonical L1 grayscale signature grid dimensions (`docs/01-architecture-design.md` §3.1).
@@ -23,11 +24,60 @@ pub enum CaptureError {
     EncodeFailed(String),
 }
 
+/// Environment variable controlling live desktop capture image encoding (`png`, `jpeg`, or
+/// `jpeg:<quality>` where quality is clamped to `30..=95`). Defaults to `png`.
+pub const IMAGE_FORMAT_ENV: &str = "OMNI_CUA_IMAGE_FORMAT";
+
+/// Image encoding format used by [`BgraFrameProcessor`] for dirty/key frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameEncoding {
+    #[default]
+    Png,
+    Jpeg {
+        quality: u8,
+    },
+}
+
+impl FrameEncoding {
+    /// Parses [`IMAGE_FORMAT_ENV`]: `"jpeg"` (quality 85), `"jpeg:<q>"`, or defaults to `Png`.
+    pub fn from_env() -> Self {
+        let Ok(raw) = std::env::var(IMAGE_FORMAT_ENV) else {
+            return Self::Png;
+        };
+        Self::parse(&raw)
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "jpeg" || lower == "jpg" {
+            return Self::Jpeg { quality: 85 };
+        }
+        if let Some(q_str) = lower
+            .strip_prefix("jpeg:")
+            .or_else(|| lower.strip_prefix("jpg:"))
+            && let Ok(q) = q_str.trim().parse::<u8>()
+        {
+            return Self::Jpeg {
+                quality: q.clamp(30, 95),
+            };
+        }
+        Self::Png
+    }
+}
+
 /// Zero-copy encoded frame image payload paired with a K2 [`FramePacket`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedFrameImage {
     pub mime_type: &'static str,
     pub bytes: Arc<[u8]>,
+}
+
+/// Per-frame capture pipeline micro-timings attached to K3 [`CapturedFrame`] for observability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FramePerfMetrics {
+    pub l1_diff_us: u64,
+    pub encode_us: u64,
+    pub dropped_static_frames: u64,
 }
 
 /// Pure K3 wrapper pairing K2 [`FramePacket`] metadata with an optional encoded frame image
@@ -36,6 +86,7 @@ pub struct EncodedFrameImage {
 pub struct CapturedFrame {
     pub packet: FramePacket,
     pub image: Option<EncodedFrameImage>,
+    pub perf: Option<FramePerfMetrics>,
 }
 
 impl CapturedFrame {
@@ -43,6 +94,7 @@ impl CapturedFrame {
         Self {
             packet,
             image: None,
+            perf: None,
         }
     }
 
@@ -50,6 +102,19 @@ impl CapturedFrame {
         Self {
             packet,
             image: Some(image),
+            perf: None,
+        }
+    }
+
+    pub fn with_image_and_perf(
+        packet: FramePacket,
+        image: EncodedFrameImage,
+        perf: FramePerfMetrics,
+    ) -> Self {
+        Self {
+            packet,
+            image: Some(image),
+            perf: Some(perf),
         }
     }
 }
@@ -155,14 +220,13 @@ pub fn downsample_bgra_to_luma(
     Ok(luma)
 }
 
-/// Resizes a 32-bit BGRA frame to fit within `max_long_edge` and encodes it as fast lossless PNG.
-pub fn encode_bgra_to_png(
+fn extract_scaled_rgb(
     bgra: &[u8],
     src_w: u32,
     src_h: u32,
     bytes_per_row: usize,
     max_long_edge: u32,
-) -> Result<(u32, u32, EncodedFrameImage), CaptureError> {
+) -> Result<(u32, u32, Vec<u8>), CaptureError> {
     let (w, h) = validate_bgra_buffer(bgra, src_w, src_h, bytes_per_row)?;
     let (dst_w_u32, dst_h_u32) = compute_scaled_dimensions(src_w, src_h, max_long_edge)?;
     let dst_w = usize::try_from(dst_w_u32)
@@ -203,6 +267,19 @@ pub fn encode_bgra_to_png(
             }
         }
     }
+    Ok((dst_w_u32, dst_h_u32, rgb))
+}
+
+/// Resizes a 32-bit BGRA frame to fit within `max_long_edge` and encodes it as fast lossless PNG.
+pub fn encode_bgra_to_png(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bytes_per_row: usize,
+    max_long_edge: u32,
+) -> Result<(u32, u32, EncodedFrameImage), CaptureError> {
+    let (dst_w_u32, dst_h_u32, rgb) =
+        extract_scaled_rgb(bgra, src_w, src_h, bytes_per_row, max_long_edge)?;
 
     let mut out = Vec::new();
     {
@@ -228,18 +305,57 @@ pub fn encode_bgra_to_png(
     ))
 }
 
+/// Resizes a 32-bit BGRA frame to fit within `max_long_edge` and encodes it as compact JPEG
+/// (4x-5x smaller upload payload than lossless PNG for VLM inference).
+pub fn encode_bgra_to_jpeg(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bytes_per_row: usize,
+    max_long_edge: u32,
+    quality: u8,
+) -> Result<(u32, u32, EncodedFrameImage), CaptureError> {
+    let (dst_w_u32, dst_h_u32, rgb) =
+        extract_scaled_rgb(bgra, src_w, src_h, bytes_per_row, max_long_edge)?;
+    let w_u16 = u16::try_from(dst_w_u32)
+        .map_err(|_| CaptureError::InvalidFrame("JPEG width exceeds u16::MAX".to_string()))?;
+    let h_u16 = u16::try_from(dst_h_u32)
+        .map_err(|_| CaptureError::InvalidFrame("JPEG height exceeds u16::MAX".to_string()))?;
+
+    let mut out = Vec::with_capacity(rgb.len() / 8);
+    let encoder = jpeg_encoder::Encoder::new(&mut out, quality.clamp(30, 95));
+    encoder
+        .encode(&rgb, w_u16, h_u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|err| CaptureError::EncodeFailed(err.to_string()))?;
+
+    Ok((
+        dst_w_u32,
+        dst_h_u32,
+        EncodedFrameImage {
+            mime_type: "image/jpeg",
+            bytes: Arc::from(out),
+        },
+    ))
+}
+
 /// Stateful BGRA-to-`CapturedFrame` pipeline enforcing L1 stationary suppression (zero PNG
 /// encoding cost on static frames), dynamic geometry reset, and deterministic capture failpoints.
 #[derive(Debug)]
 pub struct BgraFrameProcessor {
     stream_config: StreamConfig,
+    encoding: FrameEncoding,
     gate: TileDiffGate,
     last_src_dims: Option<(u32, u32)>,
     next_seq: u64,
+    dropped_static_since_emit: u64,
 }
 
 impl BgraFrameProcessor {
     pub fn new(stream_config: StreamConfig) -> Self {
+        Self::with_encoding(stream_config, FrameEncoding::Png)
+    }
+
+    pub fn with_encoding(stream_config: StreamConfig, encoding: FrameEncoding) -> Self {
         let diff_cfg = TileDiffConfig {
             static_ratio_threshold: stream_config.diff_threshold,
             keyframe_ratio_threshold: stream_config.keyframe_ratio_threshold,
@@ -247,9 +363,11 @@ impl BgraFrameProcessor {
         };
         Self {
             stream_config,
+            encoding,
             gate: TileDiffGate::new(diff_cfg),
             last_src_dims: None,
             next_seq: 0,
+            dropped_static_since_emit: 0,
         }
     }
 
@@ -273,6 +391,7 @@ impl BgraFrameProcessor {
             return Err(CaptureError::Disconnected(reason));
         }
 
+        let diff_start = Instant::now();
         let luma = downsample_bgra_to_luma(
             bgra,
             width,
@@ -296,19 +415,34 @@ impl BgraFrameProcessor {
             .gate
             .evaluate(SIGNATURE_WIDTH, SIGNATURE_HEIGHT, &luma)
             .map_err(|err| CaptureError::InvalidFrame(err.to_string()))?;
+        let l1_diff_us = u64::try_from(diff_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.last_src_dims = Some((width, height));
 
         if !diff.should_emit && !injected_geom_change && !dims_changed {
+            self.dropped_static_since_emit = self.dropped_static_since_emit.saturating_add(1);
             return Ok(None);
         }
 
-        let (enc_w, enc_h, image) = encode_bgra_to_png(
-            bgra,
-            width,
-            height,
-            bytes_per_row,
-            self.stream_config.max_long_edge,
-        )?;
+        let encode_start = Instant::now();
+        let (enc_w, enc_h, image) = match self.encoding {
+            FrameEncoding::Png => encode_bgra_to_png(
+                bgra,
+                width,
+                height,
+                bytes_per_row,
+                self.stream_config.max_long_edge,
+            )?,
+            FrameEncoding::Jpeg { quality } => encode_bgra_to_jpeg(
+                bgra,
+                width,
+                height,
+                bytes_per_row,
+                self.stream_config.max_long_edge,
+                quality,
+            )?,
+        };
+        let encode_us = u64::try_from(encode_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let dropped_static_frames = std::mem::take(&mut self.dropped_static_since_emit);
         self.next_seq = self.next_seq.saturating_add(1);
         let packet = FramePacket {
             frame_seq: self.next_seq,
@@ -319,7 +453,15 @@ impl BgraFrameProcessor {
             changed_ratio: diff.changed_ratio,
             dirty_rects: diff.dirty_rects,
         };
-        Ok(Some(CapturedFrame::with_image(packet, image)))
+        Ok(Some(CapturedFrame::with_image_and_perf(
+            packet,
+            image,
+            FramePerfMetrics {
+                l1_diff_us,
+                encode_us,
+                dropped_static_frames,
+            },
+        )))
     }
 
     fn reset_gate(&mut self) {

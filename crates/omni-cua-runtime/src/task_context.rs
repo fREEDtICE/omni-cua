@@ -1,15 +1,93 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
+use crate::perf_trace::PerfTracer;
 use crate::prefix_cache::AppendOnlySession;
 use crate::session_brain::TaskRequest;
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ModelImage, redact_secrets};
-use omni_cua_protocol::{AtomErrorCode, FramePacket, SseEvent};
+use omni_cua_protocol::{AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanResult, SseEvent};
+use serde_json::json;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
+pub(crate) struct TurnPerfAcc {
+    pub(crate) turn: u32,
+    pub(crate) started: Instant,
+    pub(crate) first_action_ms: Option<u64>,
+    pub(crate) action_batches: u32,
+    pub(crate) ttft_ms: Option<u64>,
+    pub(crate) prompt_tokens: Option<u64>,
+    pub(crate) prompt_cache_hit_tokens: Option<u64>,
+    pub(crate) completion_tokens: Option<u64>,
+    pub(crate) reasoning_tokens: Option<u64>,
+    pub(crate) done: bool,
+}
+
+impl TurnPerfAcc {
+    pub(crate) fn start(turn: u32) -> Self {
+        Self {
+            turn,
+            started: Instant::now(),
+            first_action_ms: None,
+            action_batches: 0,
+            ttft_ms: None,
+            prompt_tokens: None,
+            prompt_cache_hit_tokens: None,
+            completion_tokens: None,
+            reasoning_tokens: None,
+            done: false,
+        }
+    }
+
+    pub(crate) fn note_action_batch(&mut self) {
+        if self.first_action_ms.is_none() {
+            self.first_action_ms =
+                Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+        self.action_batches = self.action_batches.saturating_add(1);
+    }
+
+    pub(crate) fn note_usage(
+        &mut self,
+        prompt_tokens: u64,
+        prompt_cache_hit_tokens: u64,
+        completion_tokens: u64,
+        reasoning_tokens: Option<u64>,
+        ttft_ms: u64,
+    ) {
+        self.prompt_tokens = Some(prompt_tokens);
+        self.prompt_cache_hit_tokens = Some(prompt_cache_hit_tokens);
+        self.completion_tokens = Some(completion_tokens);
+        self.reasoning_tokens = reasoning_tokens;
+        self.ttft_ms = Some(ttft_ms);
+    }
+
+    pub(crate) fn flush(self, ctx: &TaskContext<'_>) {
+        let turn_total_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        ctx.trace(
+            "model_turn",
+            json!({
+                "turn": self.turn,
+                "ttft_ms": self.ttft_ms,
+                "first_action_ms": self.first_action_ms,
+                "turn_total_ms": turn_total_ms,
+                "action_batches": self.action_batches,
+                "prompt_tokens": self.prompt_tokens,
+                "prompt_cache_hit_tokens": self.prompt_cache_hit_tokens,
+                "completion_tokens": self.completion_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
+                "images_in_context": ctx.turn_images.len(),
+                "latest_image_bytes": ctx.latest_image_bytes,
+                "done": self.done,
+            }),
+        );
+    }
+}
+
 pub(crate) struct TaskContext<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) tracer: &'a PerfTracer,
     pub(crate) req: &'a TaskRequest,
     pub(crate) device: &'a dyn DeviceNode,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
@@ -18,41 +96,105 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) started: Instant,
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) total_steps: u32,
+    pub(crate) turn_count: u32,
     pub(crate) last_frame_seq: u64,
     pub(crate) last_frame_size: (u32, u32),
+    pub(crate) latest_image_bytes: usize,
     pub(crate) turn_images: HashMap<u64, ModelImage>,
     pub(crate) exact_secrets: Vec<String>,
     pub(crate) terminated: bool,
 }
 
+pub(crate) struct TaskContextInit<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) tracer: &'a PerfTracer,
+    pub(crate) req: &'a TaskRequest,
+    pub(crate) device: &'a dyn DeviceNode,
+    pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
+    pub(crate) default_edge: u32,
+    pub(crate) exact_secrets: Vec<String>,
+}
+
 impl<'a> TaskContext<'a> {
     pub(crate) fn new(
-        req: &'a TaskRequest,
-        device: &'a dyn DeviceNode,
-        sse_tx: &'a mpsc::Sender<SseEvent>,
+        init: TaskContextInit<'a>,
         cancel_rx: &'a mut watch::Receiver<bool>,
         sdk_cancel_rx: &'a mut watch::Receiver<bool>,
-        default_edge: u32,
-        exact_secrets: Vec<String>,
     ) -> Self {
         let now = Instant::now();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
-        let edge = default_edge.max(1);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(init.req.timeout_ms.max(1));
+        let edge = init.default_edge.max(1);
         Self {
-            req,
-            device,
-            sse_tx,
+            session_id: init.session_id,
+            tracer: init.tracer,
+            req: init.req,
+            device: init.device,
+            sse_tx: init.sse_tx,
             cancel_rx,
             sdk_cancel_rx,
             started: now,
             deadline,
             total_steps: 0,
+            turn_count: 0,
             last_frame_seq: 0,
             last_frame_size: (edge, edge),
+            latest_image_bytes: 0,
             turn_images: HashMap::new(),
-            exact_secrets,
+            exact_secrets: init.exact_secrets,
             terminated: false,
         }
+    }
+
+    pub(crate) fn trace(&self, span: &str, fields: serde_json::Value) {
+        self.tracer.record(self.session_id, span, fields);
+    }
+
+    pub(crate) fn trace_init(&self, scan_ms: u64, subscribe_ms: u64, scan: &ScanResult) {
+        self.trace(
+            "task_init",
+            json!({
+                "scan_ms": scan_ms,
+                "subscribe_ms": subscribe_ms,
+                "installed_apps": scan.profile.installed_apps.len(),
+                "display_logical": scan.profile.display.logical_size,
+                "display_physical": scan.profile.display.physical_size,
+                "scale_factor": scan.profile.display.scale_factor,
+            }),
+        );
+    }
+
+    pub(crate) fn trace_action_batch(&self, atoms: &[AtomOp], exec_ms: u64, ok: bool) {
+        let sleep_ms: u64 = atoms
+            .iter()
+            .filter_map(|op| match op {
+                AtomOp::Sleep { ms } => Some(u64::from(*ms)),
+                _ => None,
+            })
+            .sum();
+        self.trace(
+            "action_batch",
+            json!({
+                "step": self.total_steps,
+                "atom_count": atoms.len(),
+                "exec_ms": exec_ms,
+                "sleep_ms": sleep_ms,
+                "os_exec_ms": exec_ms.saturating_sub(sleep_ms),
+                "ok": ok,
+            }),
+        );
+    }
+
+    pub(crate) fn trace_settle(&self, settle_ms: u64, outcome: &str, changed_ratio: Option<f32>) {
+        self.trace(
+            "post_action_settle",
+            json!({
+                "step": self.total_steps,
+                "settle_ms": settle_ms,
+                "outcome": outcome,
+                "changed_ratio": changed_ratio,
+            }),
+        );
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -91,8 +233,17 @@ impl<'a> TaskContext<'a> {
         if self.terminated {
             return;
         }
+        let outcome = event.terminal_outcome();
         let _ = self.device.emergency_stop().await;
         self.terminated = true;
+        self.trace(
+            "task_done",
+            json!({
+                "outcome": outcome,
+                "total_steps": self.total_steps,
+                "total_elapsed_ms": self.elapsed_ms(),
+            }),
+        );
         let _ = self.sse_tx.send(event).await;
     }
 
@@ -226,7 +377,12 @@ pub(crate) async fn emit_frame_delta(
 ) -> bool {
     let serialized = serde_json::to_string(frame).unwrap_or_default();
     let entry_seq = session.append_turn("user", format!("frame_delta: {serialized}"));
+    let mut mime_type: Option<&'static str> = None;
+    let mut image_bytes: usize = 0;
     if let Some(img) = ctx.device.latest_frame_image(frame.frame_seq).await {
+        mime_type = Some(img.mime_type);
+        image_bytes = img.bytes.len();
+        ctx.latest_image_bytes = image_bytes;
         ctx.turn_images.insert(
             entry_seq,
             ModelImage {
@@ -235,6 +391,27 @@ pub(crate) async fn emit_frame_delta(
             },
         );
     }
+    let perf = if ctx.tracer.is_enabled() {
+        ctx.device.latest_frame_perf(frame.frame_seq).await
+    } else {
+        None
+    };
+    ctx.trace(
+        "frame_delta",
+        json!({
+            "frame_seq": frame.frame_seq,
+            "is_keyframe": frame.is_keyframe,
+            "changed_ratio": frame.changed_ratio,
+            "dirty_rects": frame.dirty_rects.len(),
+            "width": frame.width,
+            "height": frame.height,
+            "mime_type": mime_type,
+            "image_bytes": image_bytes,
+            "l1_diff_us": perf.map(|p| p.l1_diff_us),
+            "encode_us": perf.map(|p| p.encode_us),
+            "dropped_static_frames": perf.map(|p| p.dropped_static_frames),
+        }),
+    );
     ctx.emit(SseEvent::FrameDelta {
         frame_seq: frame.frame_seq,
         ts_ms: frame.ts_ms,
@@ -243,6 +420,104 @@ pub(crate) async fn emit_frame_delta(
         dirty_rects: frame.dirty_rects.clone(),
     })
     .await
+}
+
+pub(crate) async fn emit_dry_run_receipts(
+    atoms: &[AtomOp],
+    session: &mut AppendOnlySession,
+    ctx: &mut TaskContext<'_>,
+) -> bool {
+    let receipts: Vec<AtomReceipt> = atoms
+        .iter()
+        .enumerate()
+        .map(|(index, op)| AtomReceipt {
+            index,
+            op: op.op_name().to_string(),
+            ok: true,
+            elapsed_ms: 0,
+            error_code: None,
+            error_message: Some("dry_run".to_string()),
+            clipboard_text: None,
+        })
+        .collect();
+    session.append_turn(
+        "user",
+        format!(
+            "dry_run_receipts: step={} count={}",
+            ctx.total_steps,
+            receipts.len()
+        ),
+    );
+    ctx.emit(SseEvent::ActionExecuted {
+        step: ctx.total_steps,
+        receipts,
+        elapsed_ms: 0,
+        foreground_app: None,
+    })
+    .await
+}
+
+pub(crate) async fn handle_batch_result(
+    exec_result: Result<Vec<AtomReceipt>, DeviceNodeError>,
+    atoms: &[AtomOp],
+    exec_elapsed: u64,
+    session: &mut AppendOnlySession,
+    ctx: &mut TaskContext<'_>,
+) -> bool {
+    match exec_result {
+        Ok(receipts) => {
+            let summary = serde_json::to_string(&receipts).unwrap_or_default();
+            session.append_turn(
+                "user",
+                format!("action_receipts step={}: {summary}", ctx.total_steps),
+            );
+            ctx.emit(SseEvent::ActionExecuted {
+                step: ctx.total_steps,
+                receipts,
+                elapsed_ms: exec_elapsed,
+                foreground_app: None,
+            })
+            .await
+        }
+        Err(DeviceNodeError::ActionFailed(ActionExecError::EmergencyStopped)) => {
+            ctx.cancel_and_emit().await;
+            false
+        }
+        Err(DeviceNodeError::ActionFailed(ActionExecError::Driver {
+            code: AtomErrorCode::AppNotFound,
+            message,
+        })) => {
+            let clean = ctx.redact(&message);
+            let receipt = AtomReceipt {
+                index: 0,
+                op: atoms.first().map_or("os_open", AtomOp::op_name).to_string(),
+                ok: false,
+                elapsed_ms: exec_elapsed,
+                error_code: Some(AtomErrorCode::AppNotFound),
+                error_message: Some(clean.clone()),
+                clipboard_text: None,
+            };
+            session.append_turn(
+                "user",
+                format!(
+                    "action_error step={}: APP_NOT_FOUND {clean}",
+                    ctx.total_steps
+                ),
+            );
+            ctx.emit(SseEvent::ActionExecuted {
+                step: ctx.total_steps,
+                receipts: vec![receipt],
+                elapsed_ms: exec_elapsed,
+                foreground_app: None,
+            })
+            .await
+        }
+        Err(err) => {
+            let (code, msg) = map_device_error(&err);
+            ctx.fail_and_emit(code, msg).await;
+            false
+        }
+    }
 }
 
 pub(crate) fn map_device_error(err: &DeviceNodeError) -> (AtomErrorCode, String) {

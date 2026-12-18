@@ -93,6 +93,7 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
                         prompt_tokens,
                         prompt_cache_hit_tokens,
                         completion_tokens,
+                        reasoning_tokens: _,
                         ttft_ms,
                     } => {
                         terminus.push(SseEvent::UsageUpdate {

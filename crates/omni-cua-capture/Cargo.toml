@@ -12,6 +12,7 @@ default = []
 failpoints = ["omni-cua-failpoints/failpoints"]
 
 [dependencies]
+jpeg-encoder = { workspace = true }
 omni-cua-failpoints = { workspace = true }
 omni-cua-protocol = { workspace = true }
 png = { workspace = true }

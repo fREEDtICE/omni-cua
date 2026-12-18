@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use omni_cua_action::{ActionDriver, ActionExecError, BatchRunner, SystemScanner};
-use omni_cua_capture::{EncodedFrameImage, LatestFrameImageReader, LatestFrameSlot};
+use omni_cua_capture::{
+    EncodedFrameImage, FramePerfMetrics, LatestFrameImageReader, LatestFrameSlot,
+};
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, StreamConfig,
 };
@@ -37,6 +39,11 @@ pub trait DeviceNode: Send + Sync {
     /// Returns the encoded frame image paired with `frame_seq` (if captured), keeping K2
     /// `FramePacket` metadata and SSE `FrameDelta` payloads lightweight.
     async fn latest_frame_image(&self, _frame_seq: u64) -> Option<EncodedFrameImage> {
+        None
+    }
+
+    /// Returns capture pipeline micro-timings paired with `frame_seq`, if available.
+    async fn latest_frame_perf(&self, _frame_seq: u64) -> Option<FramePerfMetrics> {
         None
     }
 
@@ -112,6 +119,10 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
 
     async fn latest_frame_image(&self, frame_seq: u64) -> Option<EncodedFrameImage> {
         self.image_reader.image_for_seq(frame_seq)
+    }
+
+    async fn latest_frame_perf(&self, frame_seq: u64) -> Option<FramePerfMetrics> {
+        self.image_reader.perf_for_seq(frame_seq)
     }
 
     async fn scan(&self, req: ScanRequest) -> Result<ScanResult, DeviceNodeError> {

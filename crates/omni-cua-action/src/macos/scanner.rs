@@ -61,14 +61,20 @@ impl SystemScanner for MacosSystemScanner {
         let need_apps =
             req.include_installed_apps || req.app_query.is_some() || default_browser_id.is_some();
 
-        let all_apps = if need_apps {
-            let dirs = Self::candidate_app_dirs();
-            tokio::task::spawn_blocking(move || scan_app_bundles(&dirs))
-                .await
-                .map_err(|err| ScanError::Backend(format!("app scan task failed: {err}")))?
-        } else {
-            Vec::new()
-        };
+        let (all_apps_res, foreground) = tokio::join!(
+            async {
+                if need_apps {
+                    let dirs = Self::candidate_app_dirs();
+                    tokio::task::spawn_blocking(move || scan_app_bundles(&dirs))
+                        .await
+                        .map_err(|err| ScanError::Backend(format!("app scan task failed: {err}")))
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            query_foreground_app(),
+        );
+        let all_apps = all_apps_res?;
 
         let default_browser = default_browser_id.map(|bundle_id| {
             all_apps
@@ -87,8 +93,6 @@ impl SystemScanner for MacosSystemScanner {
         } else {
             Vec::new()
         };
-
-        let foreground = query_foreground_app().await;
 
         Ok(ScanResult {
             profile: DeviceProfile {

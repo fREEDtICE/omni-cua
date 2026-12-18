@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use crate::latest_frame::LatestFrameSlot;
-use crate::pipeline::{BgraFrameProcessor, CaptureError, compute_scaled_dimensions};
+use crate::pipeline::{BgraFrameProcessor, CaptureError, FrameEncoding, compute_scaled_dimensions};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
@@ -93,11 +93,12 @@ impl Drop for PixelBufferLockGuard<'_> {
 impl CaptureOutputDelegate {
     fn new(
         stream_config: StreamConfig,
+        encoding: FrameEncoding,
         slot: Arc<LatestFrameSlot>,
         stop_tx: mpsc::SyncSender<()>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
-            processor: Mutex::new(BgraFrameProcessor::new(stream_config)),
+            processor: Mutex::new(BgraFrameProcessor::with_encoding(stream_config, encoding)),
             slot,
             started_at: Instant::now(),
             stop_tx: Mutex::new(Some(stop_tx)),
@@ -203,6 +204,15 @@ impl MacosScreenCapture {
     /// Starts a resident hardware `ScreenCaptureKit` stream targeting the primary macOS display
     /// and feeding changed frames into `slot`.
     pub fn start(slot: LatestFrameSlot, config: StreamConfig) -> Result<Self, CaptureError> {
+        Self::start_with_encoding(slot, config, FrameEncoding::Png)
+    }
+
+    /// Starts a resident hardware `ScreenCaptureKit` stream using the requested [`FrameEncoding`].
+    pub fn start_with_encoding(
+        slot: LatestFrameSlot,
+        config: StreamConfig,
+        encoding: FrameEncoding,
+    ) -> Result<Self, CaptureError> {
         if !is_screen_capture_authorized() {
             return Err(CaptureError::PermissionDenied(
                 "macOS Screen Recording permission is required \
@@ -218,7 +228,7 @@ impl MacosScreenCapture {
         let join_handle = std::thread::Builder::new()
             .name("omni-cua-macos-capture".to_string())
             .spawn(move || {
-                run_capture_manager(slot, config, ready_tx, delegate_stop_tx, stop_rx);
+                run_capture_manager(slot, config, encoding, ready_tx, delegate_stop_tx, stop_rx);
             })
             .map_err(|err| {
                 CaptureError::Unavailable(format!("failed spawning capture manager thread: {err}"))
@@ -327,6 +337,7 @@ fn fetch_shareable_display() -> Result<Retained<SCDisplay>, CaptureError> {
 fn run_capture_manager(
     slot: LatestFrameSlot,
     config: StreamConfig,
+    encoding: FrameEncoding,
     ready_tx: mpsc::SyncSender<Result<(), CaptureError>>,
     delegate_stop_tx: mpsc::SyncSender<()>,
     stop_rx: mpsc::Receiver<()>,
@@ -374,7 +385,7 @@ fn run_capture_manager(
     };
 
     let slot_arc = Arc::new(slot);
-    let delegate = CaptureOutputDelegate::new(config, slot_arc, delegate_stop_tx);
+    let delegate = CaptureOutputDelegate::new(config, encoding, slot_arc, delegate_stop_tx);
     let delegate_proto = ProtocolObject::from_ref(&*delegate);
     // SAFETY: `filter`, `sc_config`, and `delegate_proto` are valid Objective-C objects;
     // `delegate` stays retained for the full lifetime of `stream` below.

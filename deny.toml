@@ -18,6 +18,7 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    "IJG",
     "BSL-1.0",
     "CDLA-Permissive-2.0",
 ]
