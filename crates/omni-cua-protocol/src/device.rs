@@ -54,6 +54,13 @@ impl From<Rotation> for u16 {
 /// Both `logical_size` and `physical_size` reflect the current upright orientation (`docs/01` §5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
+    /// Stable platform display identifier (e.g., macOS `CGDirectDisplayID`, Windows monitor ID,
+    /// Linux X11/Wayland output name). `None` when omitted by legacy v1.1 payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Whether this display is the OS primary display (`origin == [0, 0]` on macOS/Windows).
+    #[serde(default)]
+    pub is_primary: bool,
     /// Monitor origin in virtual desktop coordinate space (may be negative for left/top secondary displays).
     pub origin: [i32; 2],
     /// Current-orientation logical coordinate dimensions (`[width, height]`).

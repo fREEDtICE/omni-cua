@@ -72,6 +72,8 @@ fn canonical_protocol_snapshot() -> Value {
     let profile = DeviceProfile {
         os: TargetOs::Macos,
         display: DisplayInfo {
+            id: Some("display_0".to_string()),
+            is_primary: true,
             origin: [0, 0],
             logical_size: [1512, 982],
             physical_size: [3024, 1964],
@@ -392,6 +394,34 @@ fn device_profile_matches_docs_01_section_4_1_numeric_rotation_schema() {
     }
     assert!(serde_json::from_str::<Rotation>("45").is_err());
     assert!(serde_json::from_str::<Rotation>("\"deg0\"").is_err());
+}
+
+#[test]
+fn display_info_identity_fields_and_legacy_v11_backward_compat() {
+    // Legacy v1.1 JSON without `id` or `is_primary` must still deserialize cleanly.
+    let legacy: DisplayInfo = serde_json::from_str(
+        r#"{"origin":[0,0],"logical_size":[1512,982],"physical_size":[3024,1964],"scale_factor":2.0,"rotation":0}"#,
+    )
+    .expect("legacy DisplayInfo JSON without id/is_primary must parse");
+    assert_eq!(legacy.id, None);
+    assert!(!legacy.is_primary);
+    let legacy_val = serde_json::to_value(&legacy).unwrap();
+    assert!(legacy_val.get("id").is_none());
+    assert_eq!(legacy_val.get("is_primary"), Some(&json!(false)));
+
+    // Primary and negative-origin secondary displays with explicit id/is_primary round-trip losslessly.
+    let secondary = DisplayInfo {
+        id: Some("2".to_string()),
+        is_primary: false,
+        origin: [-223, -1080],
+        logical_size: [1920, 1080],
+        physical_size: [3840, 2160],
+        scale_factor: 2.0,
+        rotation: Rotation::Deg0,
+    };
+    let encoded = serde_json::to_string(&secondary).unwrap();
+    let decoded: DisplayInfo = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, secondary);
 }
 
 #[test]
