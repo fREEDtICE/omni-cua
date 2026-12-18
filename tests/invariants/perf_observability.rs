@@ -2,14 +2,19 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::post;
 use axum::{Json, Router};
 use omni_cua_capture::{
-    BgraFrameProcessor, FrameEncoding, encode_bgra_to_jpeg, encode_bgra_to_png,
+    BgraFrameProcessor, FrameEncoding, TileDiffConfig, TileDiffGate, encode_bgra_to_jpeg,
+    encode_bgra_to_png,
 };
 use omni_cua_harness_tests::{FixedDeviceFactory, NoopDriver, StaticScanner, spawn_router};
 use omni_cua_model::OpenAiCompatibleTransport;
 use omni_cua_protocol::{
-    CoordSpace, DeployMode, ModelConfig, ModelProvider, SseEvent, StreamConfig,
+    AppInfo, AtomErrorCode, CoordSpace, DeployMode, FramePacket, ModelConfig, ModelProvider,
+    RectNorm, ScanRequest, ScanResult, SseEvent, StreamConfig,
 };
-use omni_cua_runtime::{LocalDeviceNode, PerfTracer, SessionBrain, TaskRequest, build_router};
+use omni_cua_runtime::{
+    DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode, PerfTracer, SessionBrain,
+    TaskRequest, build_router,
+};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -314,4 +319,576 @@ async fn http_create_session_rejects_reserved_extra_body_keys() {
             .contains("reserved field 'model'")
     );
     api_srv.abort();
+}
+
+#[test]
+fn l1_small_control_single_tile_change_wakes_without_waking_on_1px_noise() {
+    let mut gate = TileDiffGate::new(TileDiffConfig::default());
+    let (w, h) = (64usize, 40usize);
+    let base = vec![40u8; w * h];
+    assert!(gate.evaluate(w, h, &base).unwrap().is_keyframe);
+
+    // 1-pixel blink (1/16 of tile = 6.25% < 25%) must remain suppressed as static.
+    let mut one_px = base.clone();
+    one_px[0] = 220;
+    let out_1px = gate.evaluate(w, h, &one_px).unwrap();
+    assert!(!out_1px.should_emit);
+
+    // 4-pixel localized control change (e.g. Calculator LCD '46': 4/16 = 25% of one tile,
+    // global ratio 4/2560 = 0.00156 < 0.0025) must wake with a covering local dirty_rect.
+    let mut small_ctrl = base.clone();
+    small_ctrl[..4].fill(220);
+    let out_ctrl = gate.evaluate(w, h, &small_ctrl).unwrap();
+    assert!(out_ctrl.should_emit);
+    assert!(!out_ctrl.is_keyframe);
+    assert!(out_ctrl.changed_ratio < 0.0025);
+    assert_eq!(out_ctrl.dirty_rects.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_action_coalescing_delivers_final_frame_and_scan_apps_feeds_back_results() {
+    let mut scanner = StaticScanner::macos(1512, 982, 2.0);
+    scanner.profile.installed_apps = vec![
+        AppInfo {
+            name: "Freeform".to_string(),
+            id: "com.apple.freeform".to_string(),
+            category: Some("productivity".to_string()),
+        },
+        AppInfo {
+            name: "Calculator".to_string(),
+            id: "com.apple.calculator".to_string(),
+            category: Some("utilities".to_string()),
+        },
+    ];
+    let (node, slot) = LocalDeviceNode::new(Arc::new(scanner), Arc::new(NoopDriver));
+    let slot = Arc::new(slot);
+    slot.publish(FramePacket {
+        frame_seq: 1,
+        ts_ms: 10,
+        width: 1280,
+        height: 831,
+        is_keyframe: true,
+        changed_ratio: 1.0,
+        dirty_rects: vec![],
+    });
+
+    let seen_msgs = Arc::new(Mutex::new(Vec::<Vec<Value>>::new()));
+    let msgs_ref = Arc::clone(&seen_msgs);
+    let turn = Arc::new(AtomicUsize::new(0));
+    let turn_ref = Arc::clone(&turn);
+    let slot_bg = Arc::clone(&slot);
+
+    let vlm = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let msgs_ref = Arc::clone(&msgs_ref);
+            let turn_ref = Arc::clone(&turn_ref);
+            let slot_bg = Arc::clone(&slot_bg);
+            async move {
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                msgs_ref.lock().unwrap().push(msgs);
+                let step = turn_ref.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+                tokio::spawn(async move {
+                    if step == 0 {
+                        // Turn 1: pure read-only ScanApps query (must NOT trip max_stagnant_steps=1).
+                        let _ = tx
+                            .send(Ok(openai_delta(
+                                "{\"op\":\"scan_apps\",\"query\":\"Freeform\"}\n",
+                            )))
+                            .await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    } else if step == 1 {
+                        // Turn 2: mutating action during which partial seq=2 arrives, then settled seq=3 40ms later.
+                        let _ = tx
+                            .send(Ok(openai_delta(
+                                "{\"atoms\":[{\"op\":\"sleep\",\"ms\":20},{\"op\":\"text_input\",\"text\":\"ok\"}]}\n",
+                            )))
+                            .await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                        slot_bg.publish(FramePacket {
+                            frame_seq: 2,
+                            ts_ms: 50,
+                            width: 1280,
+                            height: 831,
+                            is_keyframe: false,
+                            changed_ratio: 0.01,
+                            dirty_rects: vec![],
+                        });
+                        tokio::time::sleep(Duration::from_millis(55)).await;
+                        slot_bg.publish(FramePacket {
+                            frame_seq: 3,
+                            ts_ms: 105,
+                            width: 1280,
+                            height: 831,
+                            is_keyframe: false,
+                            changed_ratio: 0.08,
+                            dirty_rects: vec![],
+                        });
+                    } else {
+                        let _ = tx
+                            .send(Ok(openai_delta("{\"done\":true,\"summary\":\"done\"}\n")))
+                            .await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    }
+                });
+                Sse::new(ReceiverStream::new(rx))
+            }
+        }),
+    );
+    let (model_url, vlm_srv) = spawn_router(vlm).await.unwrap();
+
+    let transport = OpenAiCompatibleTransport::new(ModelConfig {
+        provider: ModelProvider::Deepseek,
+        model: "deepseek-flash".to_string(),
+        base_url: format!("{model_url}/v1"),
+        api_key_env: None,
+        coord_space: CoordSpace::Normalized1000,
+        image_max_long_edge: 1280,
+        stream: true,
+    })
+    .unwrap();
+    let brain = SessionBrain::new(
+        "sess_5b",
+        DeployMode::Local,
+        Arc::new(node),
+        Arc::new(transport),
+    );
+    let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(32);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let req: TaskRequest = serde_json::from_value(json!({
+        "goal": "find Freeform and type ok",
+        "max_stagnant_steps": 1
+    }))
+    .unwrap();
+    brain.run_task(req, sse_tx, cancel_rx).await;
+
+    let mut events = Vec::new();
+    while let Some(ev) = sse_rx.recv().await {
+        events.push(ev);
+    }
+    assert!(
+        matches!(events.last(), Some(SseEvent::TaskCompleted { .. })),
+        "expected TaskCompleted, got {:?}",
+        events.last()
+    );
+
+    let all_turns = seen_msgs.lock().unwrap().clone();
+    assert_eq!(all_turns.len(), 3);
+    // Turn 2 must have received real `scan_apps_result(Freeform)` + assistant `planned_batch`!
+    let turn2_joined: String = all_turns[1]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        turn2_joined.contains("scan_apps_result(Freeform)")
+            && turn2_joined.contains("com.apple.freeform"),
+        "ScanApps feedback missing in Turn 2: {turn2_joined}"
+    );
+    assert!(
+        turn2_joined.contains("planned_batch step=1"),
+        "assistant planned_batch missing in Turn 2: {turn2_joined}"
+    );
+
+    // Turn 3 must receive the coalesced final frame seq=3 (NOT partial mid-action seq=2).
+    let turn3_joined: String = all_turns[2]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        turn3_joined.contains("\"frame_seq\":3") && !turn3_joined.contains("\"frame_seq\":2"),
+        "post-action coalescing should emit final seq=3 instead of partial seq=2: {turn3_joined}"
+    );
+    vlm_srv.abort();
+}
+
+struct ScriptedScanDevice {
+    base: LocalDeviceNode<StaticScanner, NoopDriver>,
+    scan_calls: AtomicUsize,
+    delay_second_scan: Option<Duration>,
+    disconnect_second_scan: bool,
+}
+
+#[async_trait::async_trait]
+impl DeviceNode for ScriptedScanDevice {
+    async fn subscribe_frames(&self, cfg: StreamConfig) -> Result<FrameReceiver, DeviceNodeError> {
+        self.base.subscribe_frames(cfg).await
+    }
+    async fn scan(&self, req: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
+        let n = self.scan_calls.fetch_add(1, Ordering::SeqCst);
+        if n >= 1 {
+            if let Some(d) = self.delay_second_scan {
+                tokio::time::sleep(d).await;
+            }
+            if self.disconnect_second_scan {
+                return Err(DeviceNodeError::Disconnected {
+                    code: AtomErrorCode::DeviceDisconnected,
+                    message: "remote scan link lost".to_string(),
+                });
+            }
+        }
+        self.base.scan(req).await
+    }
+    async fn execute_atoms(
+        &self,
+        batch: Vec<omni_cua_protocol::AtomOp>,
+    ) -> Result<Vec<omni_cua_protocol::AtomReceipt>, DeviceNodeError> {
+        self.base.execute_atoms(batch).await
+    }
+    async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
+        self.base.emergency_stop().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_feedback_respects_cancel_under_50ms_and_propagates_disconnect() {
+    // 1. Cancel during slow append_scan_feedback must finish in <50ms with TaskCancelled.
+    let (base, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(NoopDriver),
+    );
+    slot.publish(FramePacket {
+        frame_seq: 1,
+        ts_ms: 1,
+        width: 1280,
+        height: 800,
+        is_keyframe: true,
+        changed_ratio: 1.0,
+        dirty_rects: vec![],
+    });
+    let dev = Arc::new(ScriptedScanDevice {
+        base,
+        scan_calls: AtomicUsize::new(0),
+        delay_second_scan: Some(Duration::from_millis(600)),
+        disconnect_second_scan: false,
+    });
+    let vlm = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(openai_delta("{\"op\":\"scan_apps\",\"query\":\"x\"}\n")))
+                    .await;
+                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            });
+            Sse::new(ReceiverStream::new(rx))
+        }),
+    );
+    let (model_url, vlm_srv) = spawn_router(vlm).await.unwrap();
+    let transport = OpenAiCompatibleTransport::new(ModelConfig {
+        provider: ModelProvider::Deepseek,
+        model: "deepseek-flash".to_string(),
+        base_url: format!("{model_url}/v1"),
+        api_key_env: None,
+        coord_space: CoordSpace::Normalized1000,
+        image_max_long_edge: 1280,
+        stream: true,
+    })
+    .unwrap();
+    let brain = Arc::new(SessionBrain::new(
+        "sess_scan_cancel",
+        DeployMode::Local,
+        dev,
+        Arc::new(transport),
+    ));
+    let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(32);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let req: TaskRequest = serde_json::from_value(json!({ "goal": "scan apps" })).unwrap();
+    let brain_bg = Arc::clone(&brain);
+    let handle = tokio::spawn(async move { brain_bg.run_task(req, sse_tx, cancel_rx).await });
+
+    let mut cancel_started = None;
+    let mut events = Vec::new();
+    while let Some(ev) = sse_rx.recv().await {
+        if matches!(ev, SseEvent::ActionExecuted { .. }) && cancel_started.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel_started = Some(std::time::Instant::now());
+            let _ = cancel_tx.send(true);
+        }
+        events.push(ev);
+    }
+    handle.await.unwrap();
+    let elapsed = cancel_started.expect("expected ActionExecuted").elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "cancel during scan feedback took {elapsed:?} (>=50ms)"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(SseEvent::TaskCancelled { .. })
+    ));
+
+    // 2. Disconnect during append_scan_feedback must fail with DEVICE_DISCONNECTED (no Turn 2).
+    let (base2, slot2) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(NoopDriver),
+    );
+    slot2.publish(FramePacket {
+        frame_seq: 1,
+        ts_ms: 1,
+        width: 1280,
+        height: 800,
+        is_keyframe: true,
+        changed_ratio: 1.0,
+        dirty_rects: vec![],
+    });
+    let dev2 = Arc::new(ScriptedScanDevice {
+        base: base2,
+        scan_calls: AtomicUsize::new(0),
+        delay_second_scan: None,
+        disconnect_second_scan: true,
+    });
+    let transport2 = OpenAiCompatibleTransport::new(ModelConfig {
+        provider: ModelProvider::Deepseek,
+        model: "deepseek-flash".to_string(),
+        base_url: format!("{model_url}/v1"),
+        api_key_env: None,
+        coord_space: CoordSpace::Normalized1000,
+        image_max_long_edge: 1280,
+        stream: true,
+    })
+    .unwrap();
+    let brain2 = SessionBrain::new(
+        "sess_scan_disc",
+        DeployMode::Local,
+        dev2,
+        Arc::new(transport2),
+    );
+    let (sse_tx2, mut sse_rx2) = mpsc::channel::<SseEvent>(32);
+    let (_ctx2, crx2) = watch::channel(false);
+    let req2: TaskRequest = serde_json::from_value(json!({ "goal": "scan apps" })).unwrap();
+    brain2.run_task(req2, sse_tx2, crx2).await;
+    let mut events2 = Vec::new();
+    while let Some(ev) = sse_rx2.recv().await {
+        events2.push(ev);
+    }
+    assert!(
+        matches!(
+            events2.last(),
+            Some(SseEvent::TaskFailed {
+                error_code: Some(AtomErrorCode::DeviceDisconnected),
+                ..
+            })
+        ),
+        "expected TaskFailed(DeviceDisconnected), got {:?}",
+        events2.last()
+    );
+    vlm_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_disconnect_during_coalesce_fails_with_device_disconnected_not_completed() {
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(NoopDriver),
+    );
+    slot.publish(FramePacket {
+        frame_seq: 1,
+        ts_ms: 1,
+        width: 1280,
+        height: 800,
+        is_keyframe: true,
+        changed_ratio: 1.0,
+        dirty_rects: vec![],
+    });
+    let slot_cell = Arc::new(Mutex::new(Some(slot)));
+    let slot_ref = Arc::clone(&slot_cell);
+    let turns = Arc::new(AtomicUsize::new(0));
+    let turns_ref = Arc::clone(&turns);
+
+    let vlm = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let slot_ref = Arc::clone(&slot_ref);
+            let turns_ref = Arc::clone(&turns_ref);
+            async move {
+                let n = turns_ref.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
+                tokio::spawn(async move {
+                    if n == 0 {
+                        let _ = tx
+                            .send(Ok(openai_delta("{\"op\":\"text_input\",\"text\":\"a\"}\n")))
+                            .await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        if let Some(s) = slot_ref.lock().unwrap().as_ref() {
+                            s.publish(FramePacket {
+                                frame_seq: 2,
+                                ts_ms: 20,
+                                width: 1280,
+                                height: 800,
+                                is_keyframe: false,
+                                changed_ratio: 0.05,
+                                dirty_rects: vec![],
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        // Drop capture producer during the 120ms coalesce window!
+                        let _ = slot_ref.lock().unwrap().take();
+                    } else {
+                        let _ = tx
+                            .send(Ok(openai_delta(
+                                "{\"done\":true,\"summary\":\"false ok\"}\n",
+                            )))
+                            .await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    }
+                });
+                Sse::new(ReceiverStream::new(rx))
+            }
+        }),
+    );
+    let (model_url, vlm_srv) = spawn_router(vlm).await.unwrap();
+    let transport = OpenAiCompatibleTransport::new(ModelConfig {
+        provider: ModelProvider::Deepseek,
+        model: "deepseek-flash".to_string(),
+        base_url: format!("{model_url}/v1"),
+        api_key_env: None,
+        coord_space: CoordSpace::Normalized1000,
+        image_max_long_edge: 1280,
+        stream: true,
+    })
+    .unwrap();
+    let brain = SessionBrain::new(
+        "sess_disc_coalesce",
+        DeployMode::Local,
+        Arc::new(node),
+        Arc::new(transport),
+    );
+    let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(32);
+    let (_ctx, crx) = watch::channel(false);
+    let req: TaskRequest =
+        serde_json::from_value(json!({ "goal": "disconnect mid coalesce" })).unwrap();
+    brain.run_task(req, sse_tx, crx).await;
+    let mut events = Vec::new();
+    while let Some(ev) = sse_rx.recv().await {
+        events.push(ev);
+    }
+    assert_eq!(
+        turns.load(Ordering::SeqCst),
+        1,
+        "Turn 2 must never fire on dead capture stream"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(SseEvent::TaskFailed {
+                error_code: Some(AtomErrorCode::DeviceDisconnected),
+                ..
+            })
+        ),
+        "expected DeviceDisconnected during coalesce, got {:?}",
+        events.last()
+    );
+    vlm_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_high_diff_threshold_is_not_bypassed_by_dirty_rects_or_small_tile() {
+    // 1. TileDiffGate with higher static_ratio_threshold=0.05 must NOT wake on a 4px tile change.
+    let mut gate = TileDiffGate::new(TileDiffConfig {
+        static_ratio_threshold: 0.05,
+        ..TileDiffConfig::default()
+    });
+    let base = vec![40u8; 64 * 40];
+    assert!(gate.evaluate(64, 40, &base).unwrap().is_keyframe);
+    let mut small_ctrl = base.clone();
+    small_ctrl[..4].fill(220);
+    assert!(!gate.evaluate(64, 40, &small_ctrl).unwrap().should_emit);
+
+    // 2. SessionBrain with diff_threshold=0.05 must treat changed_ratio=0.004 + dirty_rects as stagnant.
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(NoopDriver),
+    );
+    let slot = Arc::new(slot);
+    slot.publish(FramePacket {
+        frame_seq: 1,
+        ts_ms: 1,
+        width: 1280,
+        height: 800,
+        is_keyframe: true,
+        changed_ratio: 1.0,
+        dirty_rects: vec![],
+    });
+    let slot_bg = Arc::clone(&slot);
+    let seq = Arc::new(AtomicUsize::new(2));
+    let seq_ref = Arc::clone(&seq);
+    let vlm = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let slot_bg = Arc::clone(&slot_bg);
+            let seq_ref = Arc::clone(&seq_ref);
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(openai_delta(
+                            "{\"op\":\"pointer_move\",\"x\":500,\"y\":500}\n",
+                        )))
+                        .await;
+                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let s = seq_ref.fetch_add(1, Ordering::SeqCst) as u64;
+                    slot_bg.publish(FramePacket {
+                        frame_seq: s,
+                        ts_ms: s * 50,
+                        width: 1280,
+                        height: 800,
+                        is_keyframe: false,
+                        changed_ratio: 0.004,
+                        dirty_rects: vec![RectNorm::new(0.0, 0.0, 0.0625, 0.1).unwrap()],
+                    });
+                });
+                Sse::new(ReceiverStream::new(rx))
+            }
+        }),
+    );
+    let (model_url, vlm_srv) = spawn_router(vlm).await.unwrap();
+    let transport = OpenAiCompatibleTransport::new(ModelConfig {
+        provider: ModelProvider::Deepseek,
+        model: "deepseek-flash".to_string(),
+        base_url: format!("{model_url}/v1"),
+        api_key_env: None,
+        coord_space: CoordSpace::Normalized1000,
+        image_max_long_edge: 1280,
+        stream: true,
+    })
+    .unwrap();
+    let brain = SessionBrain::new(
+        "sess_thresh",
+        DeployMode::Local,
+        Arc::new(node),
+        Arc::new(transport),
+    );
+    let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(32);
+    let (_ctx, crx) = watch::channel(false);
+    let req = TaskRequest {
+        goal: "stagnate under custom threshold".to_string(),
+        max_steps: 4,
+        timeout_ms: 15_000,
+        dry_run: false,
+        max_stagnant_steps: 2,
+        stream_config: StreamConfig {
+            diff_threshold: 0.05,
+            ..StreamConfig::default()
+        },
+    };
+    brain.run_task(req, sse_tx, crx).await;
+    let mut events = Vec::new();
+    while let Some(ev) = sse_rx.recv().await {
+        events.push(ev);
+    }
+    assert!(
+        matches!(
+            events.last(),
+            Some(SseEvent::TaskStagnated { total_steps: 2, .. })
+        ),
+        "0.004 <= diff_threshold(0.05) with dirty_rects must stagnate at step 2, got {:?}",
+        events.last()
+    );
+    vlm_srv.abort();
 }

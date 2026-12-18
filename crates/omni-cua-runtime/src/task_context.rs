@@ -5,7 +5,9 @@ use crate::session_brain::TaskRequest;
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ModelImage, redact_secrets};
-use omni_cua_protocol::{AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanResult, SseEvent};
+use omni_cua_protocol::{
+    AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, SseEvent,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -308,6 +310,95 @@ pub(crate) fn snapshot_latest_frame_seq(frame_rx: &mut FrameReceiver, last_seq: 
     }
 }
 
+const SMALL_CONTROL_MAX_THRESHOLD: f32 = 0.005;
+const SMALL_CONTROL_MIN_RATIO: f32 = 0.001;
+const SMALL_CONTROL_MIN_DENSITY: f32 = 0.20;
+
+pub(crate) fn frame_has_visual_change(frame: &FramePacket, diff_threshold: f32) -> bool {
+    if frame.is_keyframe || frame.changed_ratio > diff_threshold {
+        return true;
+    }
+    if diff_threshold <= SMALL_CONTROL_MAX_THRESHOLD
+        && frame.changed_ratio >= SMALL_CONTROL_MIN_RATIO
+        && !frame.dirty_rects.is_empty()
+    {
+        let dirty_area: f32 = frame.dirty_rects.iter().map(|r| r.width * r.height).sum();
+        if dirty_area > 0.0 && (frame.changed_ratio / dirty_area) >= SMALL_CONTROL_MIN_DENSITY {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_read_only_atom(op: &AtomOp) -> bool {
+    matches!(
+        op,
+        AtomOp::ScanDevice | AtomOp::ScanApps { .. } | AtomOp::ClipboardGet
+    )
+}
+
+pub(crate) async fn append_scan_feedback(
+    atoms: &[AtomOp],
+    session: &mut AppendOnlySession,
+    ctx: &mut TaskContext<'_>,
+) -> bool {
+    for op in atoms {
+        let (req, label) = match op {
+            AtomOp::ScanApps { query } => (
+                ScanRequest {
+                    include_installed_apps: true,
+                    app_query: query.clone(),
+                },
+                Some(query.as_deref().unwrap_or("*")),
+            ),
+            AtomOp::ScanDevice => (
+                ScanRequest {
+                    include_installed_apps: false,
+                    app_query: None,
+                },
+                None,
+            ),
+            _ => continue,
+        };
+        let scan_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
+                ctx.cancel_and_emit().await;
+                return false;
+            }
+            _ = tokio::time::sleep_until(ctx.deadline) => {
+                ctx.fail_and_emit(
+                    AtomErrorCode::InternalError,
+                    "task exceeded timeout_ms during scan feedback",
+                )
+                .await;
+                return false;
+            }
+            res = ctx.device.scan(req) => res,
+        };
+        match scan_res {
+            Ok(res) => match label {
+                Some(q) => {
+                    let payload = serde_json::to_string(&res.profile.installed_apps)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    session.append_turn("user", format!("scan_apps_result({q}): {payload}"));
+                }
+                None => {
+                    let payload =
+                        serde_json::to_string(&res.profile).unwrap_or_else(|_| "{}".to_string());
+                    session.append_turn("user", format!("scan_device_result: {payload}"));
+                }
+            },
+            Err(err) => {
+                let (code, msg) = map_device_error(&err);
+                ctx.fail_and_emit(code, msg).await;
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) async fn wait_for_l1_changed_frame(
     frame_rx: &mut FrameReceiver,
     last_seq: &mut u64,
@@ -321,7 +412,7 @@ pub(crate) async fn wait_for_l1_changed_frame(
             && frame.frame_seq > *last_seq
         {
             *last_seq = frame.frame_seq;
-            if frame.is_keyframe || frame.changed_ratio > diff_threshold {
+            if frame_has_visual_change(&frame, diff_threshold) {
                 return FrameWaitOutcome::Ready(frame);
             }
         }
@@ -338,29 +429,51 @@ pub(crate) async fn wait_for_l1_changed_frame(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SettleWindows {
+    pub(crate) settle: Duration,
+    pub(crate) coalesce: Duration,
+}
+
 pub(crate) async fn wait_for_post_action_frame(
     frame_rx: &mut FrameReceiver,
     last_seq: &mut u64,
     diff_threshold: f32,
-    settle_window: Duration,
+    windows: SettleWindows,
     cancel_rx: &mut watch::Receiver<bool>,
     sdk_cancel_rx: &mut watch::Receiver<bool>,
     task_deadline: tokio::time::Instant,
 ) -> FrameWaitOutcome {
-    let settle_deadline = (tokio::time::Instant::now() + settle_window).min(task_deadline);
+    let settle_deadline = (tokio::time::Instant::now() + windows.settle).min(task_deadline);
+    let mut latest_changed: Option<FramePacket> = None;
+    let mut active_deadline = settle_deadline;
+
     loop {
         if let Some(frame) = frame_rx.borrow_and_update().clone()
             && frame.frame_seq > *last_seq
         {
             *last_seq = frame.frame_seq;
-            if frame.is_keyframe || frame.changed_ratio > diff_threshold {
-                return FrameWaitOutcome::Ready(frame);
+            if frame_has_visual_change(&frame, diff_threshold) {
+                latest_changed = Some(frame);
+                if windows.coalesce.is_zero() {
+                    if let Some(ready) = latest_changed.take() {
+                        return FrameWaitOutcome::Ready(ready);
+                    }
+                } else {
+                    active_deadline =
+                        (tokio::time::Instant::now() + windows.coalesce).min(settle_deadline);
+                }
             }
         }
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel_rx, sdk_cancel_rx) => return FrameWaitOutcome::Cancelled,
-            _ = tokio::time::sleep_until(settle_deadline) => return FrameWaitOutcome::TimedOut,
+            _ = tokio::time::sleep_until(active_deadline) => {
+                return match latest_changed {
+                    Some(frame) => FrameWaitOutcome::Ready(frame),
+                    None => FrameWaitOutcome::TimedOut,
+                };
+            }
             res = frame_rx.changed() => {
                 if res.is_err() {
                     return FrameWaitOutcome::Disconnected;

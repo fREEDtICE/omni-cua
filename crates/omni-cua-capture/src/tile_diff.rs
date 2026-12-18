@@ -154,8 +154,16 @@ impl TileDiffGate {
 
         let changed_ratio = (total_changed_vs_ref as f32 / expected as f32).clamp(0.0, 1.0);
         let frame_motion_ratio = (total_changed_vs_prev as f32 / expected as f32).clamp(0.0, 1.0);
+        let max_tile_fraction = tile_changed
+            .iter()
+            .zip(tile_total.iter())
+            .filter_map(|(&c, &t)| (t > 0).then_some(c as f32 / t as f32))
+            .fold(0.0f32, f32::max);
+        let strong_local_tile = self.config.static_ratio_threshold <= 0.005
+            && max_tile_fraction >= 0.25
+            && total_changed_vs_ref >= 3;
 
-        if changed_ratio < self.config.static_ratio_threshold {
+        if changed_ratio < self.config.static_ratio_threshold && !strong_local_tile {
             // Do NOT overwrite `reference_luma` here so slow gradual UI fade-ins accumulate
             // against the last frame the model actually saw.
             let mut ui_settled = false;

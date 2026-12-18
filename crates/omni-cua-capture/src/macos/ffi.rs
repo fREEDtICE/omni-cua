@@ -220,8 +220,23 @@ impl MacosScreenCapture {
                     .to_string(),
             ));
         }
+        match Self::start_once(slot, config.clone(), encoding) {
+            Ok(cap) => Ok(cap),
+            Err((CaptureError::Unavailable(_), Some(returned_slot))) => {
+                std::thread::sleep(Duration::from_millis(250));
+                Self::start_once(returned_slot, config, encoding).map_err(|(e, _)| e)
+            }
+            Err((err, _)) => Err(err),
+        }
+    }
 
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), CaptureError>>(1);
+    fn start_once(
+        slot: LatestFrameSlot,
+        config: StreamConfig,
+        encoding: FrameEncoding,
+    ) -> Result<Self, (CaptureError, Option<LatestFrameSlot>)> {
+        let (ready_tx, ready_rx) =
+            mpsc::sync_channel::<Result<(), (CaptureError, Option<LatestFrameSlot>)>>(1);
         let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
         let delegate_stop_tx = stop_tx.clone();
 
@@ -231,7 +246,12 @@ impl MacosScreenCapture {
                 run_capture_manager(slot, config, encoding, ready_tx, delegate_stop_tx, stop_rx);
             })
             .map_err(|err| {
-                CaptureError::Unavailable(format!("failed spawning capture manager thread: {err}"))
+                (
+                    CaptureError::Unavailable(format!(
+                        "failed spawning capture manager thread: {err}"
+                    )),
+                    None,
+                )
             })?;
 
         let outer_timeout = STARTUP_TIMEOUT
@@ -243,14 +263,17 @@ impl MacosScreenCapture {
                 stop_tx: Some(stop_tx),
                 join_handle: Some(join_handle),
             }),
-            Ok(Err(err)) => {
+            Ok(Err((err, maybe_slot))) => {
                 let _ = join_handle.join();
-                Err(err)
+                Err((err, maybe_slot))
             }
             Err(_) => {
                 let _ = stop_tx.try_send(());
-                Err(CaptureError::Unavailable(
-                    "timed out starting macOS ScreenCaptureKit stream".to_string(),
+                Err((
+                    CaptureError::Unavailable(
+                        "timed out starting macOS ScreenCaptureKit stream".to_string(),
+                    ),
+                    None,
                 ))
             }
         }
@@ -338,14 +361,14 @@ fn run_capture_manager(
     slot: LatestFrameSlot,
     config: StreamConfig,
     encoding: FrameEncoding,
-    ready_tx: mpsc::SyncSender<Result<(), CaptureError>>,
+    ready_tx: mpsc::SyncSender<Result<(), (CaptureError, Option<LatestFrameSlot>)>>,
     delegate_stop_tx: mpsc::SyncSender<()>,
     stop_rx: mpsc::Receiver<()>,
 ) {
     let display = match fetch_shareable_display() {
         Ok(d) => d,
         Err(err) => {
-            let _ = ready_tx.send(Err(err));
+            let _ = ready_tx.send(Err((err, Some(slot))));
             return;
         }
     };
@@ -385,7 +408,8 @@ fn run_capture_manager(
     };
 
     let slot_arc = Arc::new(slot);
-    let delegate = CaptureOutputDelegate::new(config, encoding, slot_arc, delegate_stop_tx);
+    let delegate =
+        CaptureOutputDelegate::new(config, encoding, Arc::clone(&slot_arc), delegate_stop_tx);
     let delegate_proto = ProtocolObject::from_ref(&*delegate);
     // SAFETY: `filter`, `sc_config`, and `delegate_proto` are valid Objective-C objects;
     // `delegate` stays retained for the full lifetime of `stream` below.
@@ -409,10 +433,16 @@ fn run_capture_manager(
         )
     };
     if let Err(err) = add_res {
-        let _ = ready_tx.send(Err(CaptureError::Unavailable(format!(
-            "SCStream addStreamOutput failed: {}",
-            err.localizedDescription()
-        ))));
+        drop(stream);
+        drop(delegate);
+        let returned = Arc::try_unwrap(slot_arc).ok();
+        let _ = ready_tx.send(Err((
+            CaptureError::Unavailable(format!(
+                "SCStream addStreamOutput failed: {}",
+                err.localizedDescription()
+            )),
+            returned,
+        )));
         return;
     }
 
@@ -446,13 +476,22 @@ fn run_capture_manager(
         }
         Ok(Err(err)) => {
             detach_stream_output(&stream, output_proto, &queue);
-            let _ = ready_tx.send(Err(err));
+            drop(stream);
+            drop(delegate);
+            let returned = Arc::try_unwrap(slot_arc).ok();
+            let _ = ready_tx.send(Err((err, returned)));
             return;
         }
         Err(_) => {
             stop_stream_gracefully(&stream, output_proto, &queue);
-            let _ = ready_tx.send(Err(CaptureError::Unavailable(
-                "timed out waiting for SCStream startCapture completion".to_string(),
+            drop(stream);
+            drop(delegate);
+            let returned = Arc::try_unwrap(slot_arc).ok();
+            let _ = ready_tx.send(Err((
+                CaptureError::Unavailable(
+                    "timed out waiting for SCStream startCapture completion".to_string(),
+                ),
+                returned,
             )));
             return;
         }
