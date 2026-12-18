@@ -4,7 +4,7 @@ use crate::stagnation::StagnationGuard;
 use crate::task_context::{
     FrameWaitOutcome, TaskContext, emit_frame_delta, map_device_error, resolve_exact_secrets,
     snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame,
-    wait_for_post_action_frame,
+    wait_for_post_action_frame, wait_single_cancel,
 };
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
@@ -57,6 +57,7 @@ pub struct SessionBrain {
     transport: Arc<dyn ModelTransport>,
     task_lock: Arc<tokio::sync::Mutex<()>>,
     active_cancels: Mutex<Vec<watch::Sender<bool>>>,
+    closed_tx: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for SessionBrain {
@@ -102,6 +103,14 @@ impl SessionBrain {
             transport,
             task_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_cancels: Mutex::new(Vec::new()),
+            closed_tx: watch::channel(false).0,
+        }
+    }
+
+    fn session_closed_err() -> DeviceNodeError {
+        DeviceNodeError::Disconnected {
+            code: AtomErrorCode::DeviceDisconnected,
+            message: "session shut down".to_string(),
         }
     }
 
@@ -119,14 +128,33 @@ impl SessionBrain {
     }
 
     pub async fn scan(&self, req: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
-        self.device.scan(req).await
+        if *self.closed_tx.borrow() {
+            return Err(Self::session_closed_err());
+        }
+        let mut closed_rx = self.closed_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
+            res = self.device.scan(req) => res,
+        }
     }
 
     pub async fn execute_atoms(
         &self,
         batch: Vec<AtomOp>,
     ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
-        self.device.execute_atoms(batch).await
+        if *self.closed_tx.borrow() {
+            return Err(Self::session_closed_err());
+        }
+        let mut closed_rx = self.closed_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_single_cancel(&mut closed_rx) => {
+                let _ = self.device.emergency_stop().await;
+                Err(DeviceNodeError::ActionFailed(ActionExecError::EmergencyStopped))
+            }
+            res = self.device.execute_atoms(batch) => res,
+        }
     }
 
     /// Signals cancellation to any running task (both HTTP `/tasks` and direct Rust SDK `run_task`)
@@ -140,20 +168,30 @@ impl SessionBrain {
         self.device.emergency_stop().await
     }
 
-    /// Cancels active tasks, releases held OS keys/pointers, and tears down attached capture
-    /// streams off the async worker thread (idempotent).
+    /// Permanently closes the session, cancels active tasks, releases held OS keys/pointers,
+    /// and tears down attached capture streams off the async worker thread (idempotent).
     pub async fn shutdown(&self) {
-        let _ = self.stop().await;
+        if let Ok(guard) = self.active_cancels.lock() {
+            self.closed_tx.send_replace(true);
+            for tx in guard.iter() {
+                let _ = tx.send(true);
+            }
+        }
+        let _ = self.device.emergency_stop().await;
         self.device.shutdown().await;
     }
 
-    /// Registers a per-task cancel channel before spawning an HTTP SSE task.
+    /// Registers a per-task cancel channel atomically against `shutdown()` state.
     pub(crate) fn create_cancel_channel(&self) -> (watch::Sender<bool>, watch::Receiver<bool>) {
-        let (tx, rx) = watch::channel(false);
         if let Ok(mut guard) = self.active_cancels.lock() {
-            guard.push(tx.clone());
+            let closed = *self.closed_tx.borrow();
+            let (tx, rx) = watch::channel(closed);
+            if !closed {
+                guard.push(tx.clone());
+            }
+            return (tx, rx);
         }
-        (tx, rx)
+        watch::channel(*self.closed_tx.borrow())
     }
 
     /// Executes the single-trunk CUA loop, streaming `SseEvent`s into `sse_tx` with an explicit
@@ -164,10 +202,7 @@ impl SessionBrain {
         sse_tx: mpsc::Sender<SseEvent>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        let (sdk_tx, mut sdk_rx) = watch::channel(false);
-        if let Ok(mut guard) = self.active_cancels.lock() {
-            guard.push(sdk_tx);
-        }
+        let (_sdk_tx, mut sdk_rx) = self.create_cancel_channel();
         let _cancel_guard = ActiveCancelGuard {
             slot: &self.active_cancels,
         };
@@ -292,11 +327,15 @@ impl SessionBrain {
             }
         };
 
-        let frame_rx = match self
-            .device
-            .subscribe_frames(ctx.req.stream_config.clone())
-            .await
-        {
+        let sub_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
+                ctx.cancel_and_emit().await;
+                return None;
+            }
+            res = self.device.subscribe_frames(ctx.req.stream_config.clone()) => res,
+        };
+        let frame_rx = match sub_res {
             Ok(rx) => rx,
             Err(err) => {
                 let (code, msg) = map_device_error(&err);
