@@ -5,6 +5,7 @@ mod multi_display;
 mod perf_observability;
 mod remote_dual_mode;
 mod session_brain;
+mod thinking_policy;
 
 use omni_cua_action::{ActiveState, AtomComposer, CoordMapper, VirtualDesktopBounds};
 use omni_cua_capture::{TileDiffConfig, TileDiffGate};

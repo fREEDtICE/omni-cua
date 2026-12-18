@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_protocol::ModelConfig;
+use omni_cua_protocol::{ModelConfig, ModelProvider};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -129,6 +129,21 @@ impl WireUsage {
 
 const RESERVED_EXTRA_BODY_KEYS: [&str; 4] = ["model", "messages", "stream", "stream_options"];
 
+/// Controls provider-native reasoning/thinking behavior (`DeepSeek` / `Qwen` / BYOM).
+///
+/// Defaults to [`ThinkingMode::Disabled`] for low-latency GUI loops: automatically maps to
+/// `{"thinking":{"type":"disabled"}}` on `Deepseek` and `{"enable_thinking":false}` on `Qwen`,
+/// while leaving `OpenaiCompatible` (BYOM) untouched to avoid rejecting unknown vendor fields.
+/// User-provided keys in `extra_body` always take precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingMode {
+    #[default]
+    Disabled,
+    Enabled,
+    ProviderDefault,
+}
+
 /// Unified pure-Rust (`rustls`) streaming OpenAI-Compatible model transport
 /// supporting `DeepSeek`, `Qwen`, and arbitrary BYOM endpoints (`docs/01` §7).
 #[derive(Debug, Clone)]
@@ -136,7 +151,9 @@ pub struct OpenAiCompatibleTransport {
     config: ModelConfig,
     client: reqwest::Client,
     endpoint_url: String,
-    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    thinking: ThinkingMode,
+    user_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    effective_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl OpenAiCompatibleTransport {
@@ -154,16 +171,29 @@ impl OpenAiCompatibleTransport {
         } else {
             format!("{trimmed}/chat/completions")
         };
-        Ok(Self {
+        let mut transport = Self {
             config,
             client,
             endpoint_url,
-            extra_body: None,
-        })
+            thinking: ThinkingMode::Disabled,
+            user_extra_body: None,
+            effective_extra_body: None,
+        };
+        transport.rebuild_effective_extra_body();
+        Ok(transport)
     }
 
-    /// Attaches provider-specific top-level request fields (e.g. `{"thinking":{"type":"disabled"}}`
+    /// Configures provider-native thinking behavior (`disabled` by default for `Deepseek`/`Qwen`;
+    /// call `.with_thinking(ThinkingMode::Enabled)` to explicitly enable reasoning).
+    pub fn with_thinking(mut self, mode: ThinkingMode) -> Self {
+        self.thinking = mode;
+        self.rebuild_effective_extra_body();
+        self
+    }
+
+    /// Attaches provider-specific top-level request fields (e.g. `{"thinking":{"type":"enabled"}}`
     /// or `{"reasoning_effort":"low"}` per `docs/01` §7.2), rejecting reserved transport keys.
+    /// Explicit keys in `extra` always override `ThinkingMode` defaults.
     pub fn with_extra_body(
         mut self,
         extra: serde_json::Map<String, serde_json::Value>,
@@ -175,8 +205,41 @@ impl OpenAiCompatibleTransport {
                 )));
             }
         }
-        self.extra_body = if extra.is_empty() { None } else { Some(extra) };
+        self.user_extra_body = if extra.is_empty() { None } else { Some(extra) };
+        self.rebuild_effective_extra_body();
         Ok(self)
+    }
+
+    fn rebuild_effective_extra_body(&mut self) {
+        let mut merged = self.user_extra_body.clone().unwrap_or_default();
+        match (self.config.provider, self.thinking) {
+            (ModelProvider::Deepseek, ThinkingMode::Disabled) => {
+                merged
+                    .entry("thinking".to_string())
+                    .or_insert_with(|| serde_json::json!({ "type": "disabled" }));
+            }
+            (ModelProvider::Deepseek, ThinkingMode::Enabled) => {
+                merged
+                    .entry("thinking".to_string())
+                    .or_insert_with(|| serde_json::json!({ "type": "enabled" }));
+            }
+            (ModelProvider::Qwen, ThinkingMode::Disabled) => {
+                merged
+                    .entry("enable_thinking".to_string())
+                    .or_insert(serde_json::Value::Bool(false));
+            }
+            (ModelProvider::Qwen, ThinkingMode::Enabled) => {
+                merged
+                    .entry("enable_thinking".to_string())
+                    .or_insert(serde_json::Value::Bool(true));
+            }
+            (ModelProvider::OpenaiCompatible, _) | (_, ThinkingMode::ProviderDefault) => {}
+        }
+        self.effective_extra_body = if merged.is_empty() {
+            None
+        } else {
+            Some(merged)
+        };
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, ModelTransportError> {
@@ -247,7 +310,7 @@ impl OpenAiCompatibleTransport {
             stream_options: self.config.stream.then_some(StreamOptions {
                 include_usage: true,
             }),
-            extra_body: self.extra_body.as_ref(),
+            extra_body: self.effective_extra_body.as_ref(),
         }
     }
 
