@@ -1,3 +1,4 @@
+mod capture_failpoints;
 mod session_brain_failpoints;
 
 #[cfg(not(feature = "failpoints"))]

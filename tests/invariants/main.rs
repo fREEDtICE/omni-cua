@@ -1,3 +1,4 @@
+mod capture_pipeline;
 mod macos_action;
 mod session_brain;
 

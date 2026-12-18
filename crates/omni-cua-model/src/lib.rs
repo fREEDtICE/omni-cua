@@ -8,16 +8,25 @@ pub mod http_transport;
 use async_trait::async_trait;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::{AtomOp, CoordError, CoordSpace, ModelConfig, NormalizedCoord};
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub use http_transport::OpenAiCompatibleTransport;
+
+/// Zero-copy encoded image attached to a multimodal `ModelMessage` (`docs/01` §7.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelImage {
+    pub mime_type: String,
+    pub bytes: Arc<[u8]>,
+}
 
 /// Append-only conversation message passed to `ModelTransport::stream_turn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelMessage {
     pub role: String,
     pub content: String,
+    pub image: Option<ModelImage>,
 }
 
 /// Request payload for a single model turn, keeping the L2 static prefix strictly immutable.

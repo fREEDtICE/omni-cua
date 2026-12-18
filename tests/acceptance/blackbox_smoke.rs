@@ -181,11 +181,16 @@ async fn blackbox_omni_cua_serve_health_validation_and_honest_unwired_rejection(
     let bad_body = bad_resp.text().await.unwrap();
     assert!(!bad_body.contains("sk-rawsecret999999999"));
 
-    // 2. Valid config against unwired LocalDesktop must honestly return 501 (zero fake success).
+    // 2. Valid config against unwired AndroidScrcpy must honestly return 501 (zero fake success).
     let unwired_resp = client
         .post(format!("{base_url}/v1/sessions"))
         .json(&serde_json::json!({
-            "endpoint": { "kind": "local_desktop" },
+            "endpoint": {
+                "kind": "android_scrcpy",
+                "video_addr": "127.0.0.1:27183",
+                "control_addr": "127.0.0.1:27184",
+                "adb_target": "emulator-5554"
+            },
             "model": {
                 "provider": "deepseek",
                 "model": "deepseek-flash",
@@ -203,7 +208,67 @@ async fn blackbox_omni_cua_serve_health_validation_and_honest_unwired_rejection(
     let unwired_json: Value = unwired_resp.json().await.unwrap();
     assert_eq!(unwired_json["error_code"], "UNSUPPORTED_ON_PLATFORM");
 
-    // 3. Unknown session must return 404.
+    // 3. LocalDesktop is wired on macOS (returns 201 / 403 PERMISSION_DENIED / 503 DEVICE_DISCONNECTED,
+    //    never 501 UNSUPPORTED_ON_PLATFORM) and honestly 501 on not-yet-wired OSes.
+    let local_resp = client
+        .post(format!("{base_url}/v1/sessions"))
+        .json(&serde_json::json!({
+            "endpoint": { "kind": "local_desktop" },
+            "model": {
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key_env": "DEEPSEEK_API_KEY",
+                "coord_space": "normalized_1000",
+                "image_max_long_edge": 1280,
+                "stream": true
+            }
+        }))
+        .send()
+        .await
+        .expect("POST /v1/sessions local_desktop");
+    #[cfg(target_os = "macos")]
+    {
+        let status = local_resp.status();
+        assert_ne!(
+            status,
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+            "macOS LocalDesktop must be wired rather than returning 501"
+        );
+        let body: Value = local_resp.json().await.unwrap();
+        if status == reqwest::StatusCode::CREATED {
+            let sid = body["session_id"].as_str().expect("session_id");
+            let scan_resp = client
+                .get(format!("{base_url}/v1/sessions/{sid}/scan"))
+                .send()
+                .await
+                .expect("GET /v1/sessions/{id}/scan");
+            assert_eq!(scan_resp.status(), reqwest::StatusCode::OK);
+            let scan_json: Value = scan_resp.json().await.unwrap();
+            assert_eq!(scan_json["profile"]["os"], "macos");
+
+            let del_resp = client
+                .delete(format!("{base_url}/v1/sessions/{sid}"))
+                .send()
+                .await
+                .expect("DELETE /v1/sessions/{id}");
+            assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+        } else if status == reqwest::StatusCode::FORBIDDEN {
+            assert_eq!(body["error_code"], "PERMISSION_DENIED");
+        } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(body["error_code"], "DEVICE_DISCONNECTED");
+        } else {
+            panic!("unexpected macOS LocalDesktop status {status}: {body}");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(local_resp.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+        let local_json: Value = local_resp.json().await.unwrap();
+        assert_eq!(local_json["error_code"], "UNSUPPORTED_ON_PLATFORM");
+    }
+
+    // 4. Unknown session must return 404.
     let missing_resp = client
         .post(format!("{base_url}/v1/sessions/sess_missing/stop"))
         .send()

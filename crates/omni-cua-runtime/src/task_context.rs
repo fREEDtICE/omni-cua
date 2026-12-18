@@ -4,7 +4,9 @@ use crate::redact::redact_secrets;
 use crate::session_brain::TaskRequest;
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
+use omni_cua_model::ModelImage;
 use omni_cua_protocol::{AtomErrorCode, FramePacket, SseEvent};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -19,6 +21,7 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) total_steps: u32,
     pub(crate) last_frame_seq: u64,
     pub(crate) last_frame_size: (u32, u32),
+    pub(crate) turn_images: HashMap<u64, ModelImage>,
     pub(crate) exact_secrets: Vec<String>,
     pub(crate) terminated: bool,
 }
@@ -47,6 +50,7 @@ impl<'a> TaskContext<'a> {
             total_steps: 0,
             last_frame_seq: 0,
             last_frame_size: (edge, edge),
+            turn_images: HashMap::new(),
             exact_secrets,
             terminated: false,
         }
@@ -222,7 +226,16 @@ pub(crate) async fn emit_frame_delta(
     frame: &FramePacket,
 ) -> bool {
     let serialized = serde_json::to_string(frame).unwrap_or_default();
-    session.append_turn("user", format!("frame_delta: {serialized}"));
+    let entry_seq = session.append_turn("user", format!("frame_delta: {serialized}"));
+    if let Some(img) = ctx.device.latest_frame_image(frame.frame_seq).await {
+        ctx.turn_images.insert(
+            entry_seq,
+            ModelImage {
+                mime_type: img.mime_type.to_string(),
+                bytes: img.bytes,
+            },
+        );
+    }
     ctx.emit(SseEvent::FrameDelta {
         frame_seq: frame.frame_seq,
         ts_ms: frame.ts_ms,

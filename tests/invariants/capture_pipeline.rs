@@ -1,0 +1,626 @@
+use async_trait::async_trait;
+use axum::extract::State;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::Engine as _;
+use omni_cua_action::scanner::ScanError;
+use omni_cua_action::{ActionDriver, ActionExecError, SystemScanner};
+use omni_cua_capture::{
+    BgraFrameProcessor, CaptureError, CapturedFrame, EncodedFrameImage, LatestFrameSlot,
+    compute_scaled_dimensions,
+};
+use omni_cua_model::OpenAiCompatibleTransport;
+use omni_cua_protocol::{
+    AtomOp, CoordSpace, DeployMode, DeviceEndpoint, DeviceProfile, DisplayInfo, FramePacket,
+    ModelConfig, ModelProvider, Rotation, ScanRequest, ScanResult, SseEvent, StreamConfig,
+    TargetOs,
+};
+use omni_cua_runtime::{
+    DeviceFactory, DeviceFactoryError, DeviceNode, LocalDeviceNode, SessionBrain, TaskRequest,
+    build_router,
+};
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, mpsc, watch};
+
+fn make_bgra_frame(
+    width: u32,
+    height: u32,
+    padding_bytes: usize,
+    bgr: [u8; 3],
+) -> (Vec<u8>, usize) {
+    let w = usize::try_from(width).unwrap();
+    let h = usize::try_from(height).unwrap();
+    let stride = w * 4 + padding_bytes;
+    let mut buf = vec![0xAAu8; stride * h];
+    for y in 0..h {
+        let row = y * stride;
+        for x in 0..w {
+            let off = row + x * 4;
+            buf[off] = bgr[0];
+            buf[off + 1] = bgr[1];
+            buf[off + 2] = bgr[2];
+            buf[off + 3] = 0xFF;
+        }
+    }
+    (buf, stride)
+}
+
+fn paint_bgra_rect(
+    buf: &mut [u8],
+    stride: usize,
+    x_range: std::ops::Range<usize>,
+    y_range: std::ops::Range<usize>,
+    bgr: [u8; 3],
+) {
+    for y in y_range {
+        let row = y * stride;
+        for x in x_range.clone() {
+            let off = row + x * 4;
+            buf[off] = bgr[0];
+            buf[off + 1] = bgr[1];
+            buf[off + 2] = bgr[2];
+            buf[off + 3] = 0xFF;
+        }
+    }
+}
+
+fn decode_png_rgb(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().expect("valid PNG header");
+    let mut out = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut out).expect("valid PNG frame");
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    out.truncate(info.buffer_size());
+    (info.width, info.height, out)
+}
+
+#[test]
+fn bgra_pipeline_scales_long_edge_suppresses_static_frames_and_encodes_valid_png() {
+    assert_eq!(compute_scaled_dimensions(2560, 1600, 1280), Ok((1280, 800)));
+    assert_eq!(compute_scaled_dimensions(1179, 2556, 1280), Ok((590, 1280)));
+    assert_eq!(compute_scaled_dimensions(800, 600, 1280), Ok((800, 600)));
+    assert!(matches!(
+        compute_scaled_dimensions(0, 600, 1280),
+        Err(CaptureError::InvalidFrame(_))
+    ));
+
+    let mut proc = BgraFrameProcessor::new(StreamConfig::default());
+    // 1920x1080 BGRA with 128 bytes of row padding (blue=40, green=80, red=120).
+    let (mut bgra, stride) = make_bgra_frame(1920, 1080, 128, [40, 80, 120]);
+
+    // 1. Initial frame -> scaled 1280x720 keyframe + valid RGB PNG (BGR swapped to RGB).
+    let f1 = proc
+        .process_bgra(&bgra, 1920, 1080, stride, 100)
+        .unwrap()
+        .expect("initial frame must emit keyframe");
+    assert!(f1.packet.is_keyframe);
+    assert_eq!((f1.packet.width, f1.packet.height), (1280, 720));
+    assert_eq!(f1.packet.frame_seq, 1);
+    let img1 = f1.image.expect("emitted frame must carry encoded PNG");
+    assert_eq!(img1.mime_type, "image/png");
+    let (pw, ph, rgb1) = decode_png_rgb(&img1.bytes);
+    assert_eq!((pw, ph), (1280, 720));
+    assert_eq!(&rgb1[0..3], &[120, 80, 40]);
+
+    // 2. Identical frame -> L1 stationary suppression (Ok(None), zero PNG encoding).
+    assert!(
+        proc.process_bgra(&bgra, 1920, 1080, stride, 166)
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Localized bottom-right change (bright yellow-orange dialog: B=20, G=220, R=240).
+    paint_bgra_rect(&mut bgra, stride, 1440..1920, 756..1080, [20, 220, 240]);
+    let f2 = proc
+        .process_bgra(&bgra, 1920, 1080, stride, 233)
+        .unwrap()
+        .expect("localized visual change must emit delta");
+    assert!(!f2.packet.is_keyframe);
+    assert!(!f2.packet.dirty_rects.is_empty());
+    let img2 = f2.image.expect("delta frame must carry encoded PNG");
+    let (pw2, ph2, rgb2) = decode_png_rgb(&img2.bytes);
+    assert_eq!((pw2, ph2), (1280, 720));
+    assert_eq!(&rgb2[0..3], &[120, 80, 40]);
+    let br_off = ((700 * 1280) + 1200) * 3;
+    assert_eq!(&rgb2[br_off..br_off + 3], &[240, 220, 20]);
+
+    // 4. Malformed stride must fail cleanly without corrupting gate state.
+    assert!(matches!(
+        proc.process_bgra(&bgra, 1920, 1080, 100, 250),
+        Err(CaptureError::InvalidFrame(_))
+    ));
+
+    // 5. Resolution change resets TileDiffGate and emits keyframe at new dimensions.
+    let (small, small_stride) = make_bgra_frame(800, 600, 64, [200, 100, 50]);
+    let f3 = proc
+        .process_bgra(&small, 800, 600, small_stride, 300)
+        .unwrap()
+        .expect("geometry change must force keyframe");
+    assert!(f3.packet.is_keyframe);
+    assert_eq!((f3.packet.width, f3.packet.height), (800, 600));
+    let (pw3, ph3, _) = decode_png_rgb(&f3.image.unwrap().bytes);
+    assert_eq!((pw3, ph3), (800, 600));
+}
+
+#[test]
+fn latest_frame_slot_ring_retains_recent_images_under_burst_publish() {
+    let (slot, _rx) = LatestFrameSlot::new();
+    let reader = slot.image_reader();
+
+    for seq in 1u64..=4 {
+        let pkt = FramePacket {
+            frame_seq: seq,
+            ts_ms: seq * 16,
+            width: 320,
+            height: 200,
+            is_keyframe: seq == 1,
+            changed_ratio: 1.0,
+            dirty_rects: vec![],
+        };
+        let img = EncodedFrameImage {
+            mime_type: "image/png",
+            bytes: Arc::from(vec![seq as u8; 8]),
+        };
+        assert!(slot.publish_captured(CapturedFrame::with_image(pkt, img)));
+    }
+
+    for seq in 1u64..=4 {
+        let fetched = reader
+            .image_for_seq(seq)
+            .expect("ring buffer must retain last 4 images");
+        assert_eq!(fetched.bytes.as_ref(), &[seq as u8; 8]);
+    }
+
+    // 5th image evicts seq 1 so memory stays strictly bounded.
+    let pkt5 = FramePacket {
+        frame_seq: 5,
+        ts_ms: 80,
+        width: 320,
+        height: 200,
+        is_keyframe: false,
+        changed_ratio: 0.2,
+        dirty_rects: vec![],
+    };
+    assert!(slot.publish_captured(CapturedFrame::with_image(
+        pkt5,
+        EncodedFrameImage {
+            mime_type: "image/png",
+            bytes: Arc::from(vec![5u8; 8]),
+        },
+    )));
+    assert!(reader.image_for_seq(1).is_none());
+    assert_eq!(reader.image_for_seq(5).unwrap().bytes.as_ref(), &[5u8; 8]);
+}
+
+#[derive(Debug)]
+struct DropProbe(Arc<AtomicBool>);
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug)]
+struct StaticMacScanner;
+
+#[async_trait]
+impl SystemScanner for StaticMacScanner {
+    async fn scan(&self, _req: &ScanRequest) -> Result<ScanResult, ScanError> {
+        Ok(ScanResult {
+            profile: DeviceProfile {
+                os: TargetOs::Macos,
+                display: DisplayInfo {
+                    origin: [0, 0],
+                    logical_size: [1280, 720],
+                    physical_size: [2560, 1440],
+                    scale_factor: 2.0,
+                    rotation: Rotation::Deg0,
+                },
+                default_browser: None,
+                foreground: None,
+                installed_apps: vec![],
+            },
+        })
+    }
+}
+
+#[derive(Debug)]
+struct NotifyDriver {
+    on_exec: Arc<Notify>,
+}
+
+#[async_trait]
+impl ActionDriver for NotifyDriver {
+    async fn execute_atom(&self, _op: &AtomOp) -> Result<Option<String>, ActionExecError> {
+        self.on_exec.notify_one();
+        Ok(None)
+    }
+}
+
+#[derive(Clone)]
+struct MockOpenAiState {
+    captured_requests: Arc<Mutex<Vec<Value>>>,
+    turn_counter: Arc<AtomicUsize>,
+}
+
+async fn mock_chat_completions(
+    State(state): State<MockOpenAiState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    state.captured_requests.lock().unwrap().push(body);
+    let turn = state.turn_counter.fetch_add(1, Ordering::SeqCst);
+    let content = if turn == 0 {
+        r#"{"op":"pointer_move","x":500,"y":500,"pointer_id":0}"#
+    } else {
+        r#"{"done":true,"summary":"multimodal ok"}"#
+    };
+    let chunk = serde_json::json!({
+        "choices": [{ "delta": { "content": format!("{content}\n") } }]
+    });
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+}
+
+#[tokio::test]
+async fn multimodal_session_brain_forwards_base64_png_and_preserves_l2_prefix_across_turns() {
+    let mock_state = MockOpenAiState {
+        captured_requests: Arc::new(Mutex::new(Vec::new())),
+        turn_counter: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat_completions))
+        .with_state(mock_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let exec_notify = Arc::new(Notify::new());
+    let guard_dropped = Arc::new(AtomicBool::new(false));
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticMacScanner),
+        Arc::new(NotifyDriver {
+            on_exec: Arc::clone(&exec_notify),
+        }),
+    );
+    node.attach_capture_guard(Box::new(DropProbe(Arc::clone(&guard_dropped))));
+    let slot = Arc::new(slot);
+
+    // Produce two distinct real PNG frames through BgraFrameProcessor.
+    let mut proc = BgraFrameProcessor::new(StreamConfig::default());
+    let (bgra1, stride1) = make_bgra_frame(320, 200, 16, [20, 40, 60]);
+    let cap1 = proc
+        .process_bgra(&bgra1, 320, 200, stride1, 10)
+        .unwrap()
+        .unwrap();
+    let png1_bytes = cap1.image.as_ref().unwrap().bytes.clone();
+
+    let (bgra2, stride2) = make_bgra_frame(320, 200, 16, [200, 210, 220]);
+    let cap2 = proc
+        .process_bgra(&bgra2, 320, 200, stride2, 120)
+        .unwrap()
+        .unwrap();
+    let png2_bytes = cap2.image.as_ref().unwrap().bytes.clone();
+
+    assert!(slot.publish_captured(cap1));
+    let slot_bg = Arc::clone(&slot);
+    let feeder = tokio::spawn(async move {
+        exec_notify.notified().await;
+        let _ = slot_bg.publish_captured(cap2);
+    });
+
+    let transport = Arc::new(
+        OpenAiCompatibleTransport::new(ModelConfig {
+            provider: ModelProvider::OpenaiCompatible,
+            model: "mock-vlm".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key_env: None,
+            coord_space: CoordSpace::Normalized1000,
+            image_max_long_edge: 1280,
+            stream: true,
+        })
+        .unwrap(),
+    );
+    let brain = SessionBrain::new("sess_mm", DeployMode::Local, Arc::new(node), transport);
+    let (sse_tx, mut sse_rx) = mpsc::channel(32);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let req = TaskRequest {
+        goal: "inspect screenshot and move pointer".to_string(),
+        max_steps: 4,
+        timeout_ms: 5_000,
+        dry_run: false,
+        max_stagnant_steps: 3,
+        stream_config: StreamConfig::default(),
+    };
+    brain.run_task(req, sse_tx, cancel_rx).await;
+    feeder.await.unwrap();
+
+    let mut events = Vec::new();
+    while let Some(ev) = sse_rx.recv().await {
+        events.push(ev);
+    }
+    assert!(matches!(
+        events.last(),
+        Some(SseEvent::TaskCompleted { summary: Some(s), .. }) if s == "multimodal ok"
+    ));
+
+    let reqs = mock_state.captured_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "expected exactly 2 multimodal model turns");
+
+    let msgs0 = reqs[0]["messages"].as_array().unwrap();
+    let msgs1 = reqs[1]["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs0[0], msgs1[0],
+        "L2 static prefix system message must remain byte-for-byte immutable"
+    );
+    assert!(msgs1.len() > msgs0.len());
+    for i in 0..msgs0.len() {
+        assert_eq!(
+            msgs0[i], msgs1[i],
+            "L2 append-only invariant violated at message index {i}"
+        );
+    }
+
+    let extract_png = |msg: &Value| -> Vec<u8> {
+        let parts = msg["content"].as_array().expect("multimodal content parts");
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        let url = parts[1]["image_url"]["url"].as_str().unwrap();
+        let b64 = url.strip_prefix("data:image/png;base64,").unwrap();
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap()
+    };
+    assert_eq!(extract_png(msgs0.last().unwrap()), png1_bytes.as_ref());
+    assert_eq!(extract_png(msgs1.last().unwrap()), png2_bytes.as_ref());
+
+    assert!(!guard_dropped.load(Ordering::SeqCst));
+    drop(brain);
+    assert!(
+        guard_dropped.load(Ordering::SeqCst),
+        "dropping SessionBrain must drop attached capture guard"
+    );
+    server.abort();
+}
+
+struct ProbeFactory {
+    dropped: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl DeviceFactory for ProbeFactory {
+    async fn create_device(
+        &self,
+        _endpoint: &DeviceEndpoint,
+    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
+        let (node, _slot) = LocalDeviceNode::new(
+            Arc::new(StaticMacScanner),
+            Arc::new(NotifyDriver {
+                on_exec: Arc::new(Notify::new()),
+            }),
+        );
+        node.attach_capture_guard(Box::new(DropProbe(Arc::clone(&self.dropped))));
+        Ok((Arc::new(node), DeployMode::Local))
+    }
+}
+
+#[tokio::test]
+async fn http_delete_session_stops_active_session_and_drops_capture_guard() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let app = build_router(Arc::new(ProbeFactory {
+        dropped: Arc::clone(&dropped),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let create_resp = client
+        .post(format!("http://{addr}/v1/sessions"))
+        .json(&serde_json::json!({
+            "endpoint": { "kind": "local_desktop" },
+            "model": {
+                "provider": "openai_compatible",
+                "model": "mock-vlm",
+                "base_url": "http://127.0.0.1:9999/v1",
+                "coord_space": "normalized_1000",
+                "image_max_long_edge": 1280,
+                "stream": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+    let created: Value = create_resp.json().await.unwrap();
+    let session_id = created["session_id"].as_str().unwrap();
+
+    let scan_ok = client
+        .get(format!("http://{addr}/v1/sessions/{session_id}/scan"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scan_ok.status(), reqwest::StatusCode::OK);
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    let del_resp = client
+        .delete(format!("http://{addr}/v1/sessions/{session_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    let del_json: Value = del_resp.json().await.unwrap();
+    assert_eq!(del_json["deleted"], true);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "DELETE /v1/sessions/{{id}} must drop capture guard to stop SCStream"
+    );
+
+    let scan_gone = client
+        .get(format!("http://{addr}/v1/sessions/{session_id}/scan"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scan_gone.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let del_again = client
+        .delete(format!("http://{addr}/v1/sessions/{session_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), reqwest::StatusCode::NOT_FOUND);
+    server.abort();
+}
+
+#[derive(Debug)]
+struct BlockingScanProbe {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl SystemScanner for BlockingScanProbe {
+    async fn scan(&self, req: &ScanRequest) -> Result<ScanResult, ScanError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        StaticMacScanner.scan(req).await
+    }
+}
+
+struct BlockingScanFactory {
+    dropped: Arc<AtomicBool>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl DeviceFactory for BlockingScanFactory {
+    async fn create_device(
+        &self,
+        _endpoint: &DeviceEndpoint,
+    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
+        let (node, slot) = LocalDeviceNode::new(
+            Arc::new(BlockingScanProbe {
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+            }),
+            Arc::new(NotifyDriver {
+                on_exec: Arc::new(Notify::new()),
+            }),
+        );
+        // Hold `slot` inside the capture guard just like `MacosScreenCapture`.
+        node.attach_capture_guard(Box::new((DropProbe(Arc::clone(&self.dropped)), slot)));
+        Ok((Arc::new(node), DeployMode::Local))
+    }
+}
+
+#[tokio::test]
+async fn http_delete_session_during_active_task_drops_capture_guard_before_returning_200() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let scan_entered = Arc::new(Notify::new());
+    let scan_release = Arc::new(Notify::new());
+    let app = build_router(Arc::new(BlockingScanFactory {
+        dropped: Arc::clone(&dropped),
+        entered: Arc::clone(&scan_entered),
+        release: Arc::clone(&scan_release),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let create_resp = client
+        .post(format!("http://{addr}/v1/sessions"))
+        .json(&serde_json::json!({
+            "endpoint": { "kind": "local_desktop" },
+            "model": {
+                "provider": "openai_compatible",
+                "model": "mock-vlm",
+                "base_url": "http://127.0.0.1:9999/v1",
+                "coord_space": "normalized_1000",
+                "image_max_long_edge": 1280,
+                "stream": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+    let created: Value = create_resp.json().await.unwrap();
+    let session_id = created["session_id"].as_str().unwrap().to_string();
+
+    // Start an active `/scan` holding a cloned `Arc<SessionBrain>` (`strong_count >= 2`).
+    let scan_client = client.clone();
+    let scan_url = format!("http://{addr}/v1/sessions/{session_id}/scan");
+    let scan_handle = tokio::spawn(async move { scan_client.get(scan_url).send().await.unwrap() });
+
+    scan_entered.notified().await;
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    // DELETE must shut down and drop `capture_guard` BEFORE returning 200 OK even while the
+    // concurrent handler still holds `Arc<SessionBrain>`.
+    let del_resp = client
+        .delete(format!("http://{addr}/v1/sessions/{session_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "DELETE /v1/sessions/{{id}} must drop capture guard before returning 200 even while Arc<SessionBrain> is held"
+    );
+
+    scan_release.notify_one();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), scan_handle).await;
+    server.abort();
+}
+
+#[cfg(all(target_os = "macos", feature = "live-device"))]
+#[tokio::test]
+async fn live_macos_screencapturekit_captures_valid_png_frame_and_stops_cleanly() {
+    use omni_cua_capture::MacosScreenCapture;
+    use std::time::Duration;
+
+    let (slot, mut rx) = LatestFrameSlot::new();
+    let reader = slot.image_reader();
+    let capture = MacosScreenCapture::start(slot, StreamConfig::default())
+        .expect("live-device test requires macOS Screen Recording permission and awake display");
+
+    tokio::time::timeout(Duration::from_secs(3), rx.changed())
+        .await
+        .expect("timed out waiting for first ScreenCaptureKit frame")
+        .expect("capture channel closed unexpectedly");
+
+    let pkt = rx.borrow().clone().expect("expected FramePacket");
+    assert!(pkt.is_keyframe);
+    assert!(pkt.width > 0 && pkt.width <= 1280);
+    assert!(pkt.height > 0 && pkt.height <= 1280);
+
+    let img = reader
+        .image_for_seq(pkt.frame_seq)
+        .expect("live captured frame must include encoded PNG");
+    assert_eq!(img.mime_type, "image/png");
+    let (pw, ph, _) = decode_png_rgb(&img.bytes);
+    assert_eq!((pw, ph), (pkt.width, pkt.height));
+
+    capture.stop();
+    let closed = tokio::time::timeout(Duration::from_secs(2), rx.changed())
+        .await
+        .expect("timed out waiting for channel closure after stop");
+    assert!(closed.is_err(), "stopping capture must close FrameReceiver");
+}

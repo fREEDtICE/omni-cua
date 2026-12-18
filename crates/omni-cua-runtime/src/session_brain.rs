@@ -140,6 +140,13 @@ impl SessionBrain {
         self.device.emergency_stop().await
     }
 
+    /// Cancels active tasks, releases held OS keys/pointers, and tears down attached capture
+    /// streams off the async worker thread (idempotent).
+    pub async fn shutdown(&self) {
+        let _ = self.stop().await;
+        self.device.shutdown().await;
+    }
+
     /// Registers a per-task cancel channel before spawning an HTTP SSE task.
     pub(crate) fn create_cancel_channel(&self) -> (watch::Sender<bool>, watch::Receiver<bool>) {
         let (tx, rx) = watch::channel(false);
@@ -378,6 +385,7 @@ impl SessionBrain {
                 .map(|e| ModelMessage {
                     role: e.role.clone(),
                     content: e.content.clone(),
+                    image: ctx.turn_images.get(&e.seq).cloned(),
                 })
                 .collect(),
             resized_width: ctx.last_frame_size.0,

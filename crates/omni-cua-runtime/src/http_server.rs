@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::failpoints_enabled;
@@ -37,6 +37,11 @@ pub enum DeviceFactoryError {
         message: String,
     },
     #[error("{message}")]
+    PermissionDenied {
+        code: AtomErrorCode,
+        message: String,
+    },
+    #[error("{message}")]
     Unavailable {
         code: AtomErrorCode,
         message: String,
@@ -52,29 +57,102 @@ pub trait DeviceFactory: Send + Sync {
     ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError>;
 }
 
-/// Honest default factory before native OS backends are plugged in (Wave 2+):
-/// never fakes success when no physical/virtual device driver is attached.
+/// Default desktop device factory: binds native macOS `ScreenCaptureKit` + `MacosSystemScanner` +
+/// `MacosActionDriver` for `DeviceEndpoint::LocalDesktop` on macOS, and honestly reports
+/// `501 UNSUPPORTED_ON_PLATFORM` for not-yet-wired OSes or mobile endpoints (never fakes success).
 #[derive(Debug, Default)]
-pub struct HonestUnwiredDeviceFactory;
+pub struct NativeDesktopDeviceFactory;
 
 #[async_trait]
-impl DeviceFactory for HonestUnwiredDeviceFactory {
+impl DeviceFactory for NativeDesktopDeviceFactory {
     async fn create_device(
         &self,
         endpoint: &DeviceEndpoint,
     ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        let kind = match endpoint {
-            DeviceEndpoint::LocalDesktop => "local_desktop",
-            DeviceEndpoint::AndroidScrcpy { .. } => "android_scrcpy",
-            DeviceEndpoint::IosWda { .. } => "ios_wda",
-        };
-        Err(DeviceFactoryError::Unsupported {
-            code: AtomErrorCode::UnsupportedOnPlatform,
-            message: format!(
-                "no native device driver is attached for endpoint '{kind}' in this build"
-            ),
-        })
+        match endpoint {
+            #[cfg(target_os = "macos")]
+            DeviceEndpoint::LocalDesktop => create_macos_local_desktop().await,
+            #[cfg(not(target_os = "macos"))]
+            DeviceEndpoint::LocalDesktop => Err(DeviceFactoryError::Unsupported {
+                code: AtomErrorCode::UnsupportedOnPlatform,
+                message: "no native device driver is attached for endpoint 'local_desktop' on this OS yet"
+                    .to_string(),
+            }),
+            DeviceEndpoint::AndroidScrcpy { .. } => Err(DeviceFactoryError::Unsupported {
+                code: AtomErrorCode::UnsupportedOnPlatform,
+                message: "no native device driver is attached for endpoint 'android_scrcpy' in this build"
+                    .to_string(),
+            }),
+            DeviceEndpoint::IosWda { .. } => Err(DeviceFactoryError::Unsupported {
+                code: AtomErrorCode::UnsupportedOnPlatform,
+                message: "no native device driver is attached for endpoint 'ios_wda' in this build"
+                    .to_string(),
+            }),
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn create_macos_local_desktop()
+-> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
+    use crate::device_node::LocalDeviceNode;
+    use omni_cua_action::{MacosActionDriver, MacosSystemScanner};
+    use omni_cua_capture::{CaptureError, MacosScreenCapture};
+    use omni_cua_protocol::StreamConfig;
+
+    if !MacosScreenCapture::is_screen_capture_authorized() {
+        return Err(DeviceFactoryError::PermissionDenied {
+            code: AtomErrorCode::PermissionDenied,
+            message: "macOS Screen Recording permission is required \
+                      (System Settings -> Privacy & Security -> Screen & System Audio Recording)"
+                .to_string(),
+        });
+    }
+
+    let scanner = Arc::new(MacosSystemScanner::new());
+    let displays = scanner
+        .list_displays()
+        .map_err(|err| DeviceFactoryError::Unavailable {
+            code: AtomErrorCode::DeviceDisconnected,
+            message: err.to_string(),
+        })?;
+    let primary_display = displays
+        .iter()
+        .find(|d| d.origin == [0, 0])
+        .cloned()
+        .or_else(|| displays.into_iter().next())
+        .ok_or_else(|| DeviceFactoryError::Unavailable {
+            code: AtomErrorCode::DeviceDisconnected,
+            message: "no active macOS display available".to_string(),
+        })?;
+    let driver = Arc::new(MacosActionDriver::new(primary_display).map_err(|err| {
+        DeviceFactoryError::Unavailable {
+            code: AtomErrorCode::InternalError,
+            message: err.to_string(),
+        }
+    })?);
+
+    let (node, slot) = LocalDeviceNode::new(scanner, driver);
+    let capture = tokio::task::spawn_blocking(move || {
+        MacosScreenCapture::start(slot, StreamConfig::default())
+    })
+    .await
+    .map_err(|err| DeviceFactoryError::Unavailable {
+        code: AtomErrorCode::InternalError,
+        message: format!("capture startup task failed: {err}"),
+    })?
+    .map_err(|err| match err {
+        CaptureError::PermissionDenied(msg) => DeviceFactoryError::PermissionDenied {
+            code: AtomErrorCode::PermissionDenied,
+            message: msg,
+        },
+        other => DeviceFactoryError::Unavailable {
+            code: AtomErrorCode::DeviceDisconnected,
+            message: other.to_string(),
+        },
+    })?;
+    node.attach_capture_guard(Box::new(capture));
+    Ok((Arc::new(node), DeployMode::Local))
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +234,7 @@ pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/sessions", post(create_session_handler))
+        .route("/v1/sessions/{id}", delete(delete_session_handler))
         .route("/v1/sessions/{id}/tasks", post(run_task_handler))
         .route("/v1/sessions/{id}/stop", post(stop_session_handler))
         .route("/v1/sessions/{id}/scan", get(scan_session_handler))
@@ -193,6 +272,9 @@ async fn create_session_handler(
         Err(DeviceFactoryError::Unsupported { code, message }) => {
             return error_response(StatusCode::NOT_IMPLEMENTED, code, message);
         }
+        Err(DeviceFactoryError::PermissionDenied { code, message }) => {
+            return error_response(StatusCode::FORBIDDEN, code, message);
+        }
         Err(DeviceFactoryError::Unavailable { code, message }) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, code, message);
         }
@@ -218,6 +300,31 @@ async fn create_session_handler(
             session_id,
             deploy_mode,
         }),
+    )
+        .into_response()
+}
+
+async fn delete_session_handler(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+    let removed = {
+        let mut map = state.sessions.write().await;
+        map.remove(&id)
+    };
+    let Some(session) = removed else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' not found"),
+        );
+    };
+    // Tear down active tasks and resident capture streams off the Tokio worker thread BEFORE
+    // returning 200 OK so concurrent `Arc<SessionBrain>` holders never block async workers on drop.
+    session.shutdown().await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "deleted": true,
+            "session_id": id,
+        })),
     )
         .into_response()
 }
