@@ -3,8 +3,9 @@ use crate::perf_trace::PerfTracer;
 use crate::prefix_cache::{AppendOnlySession, default_system_prompt};
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
-    FrameWaitOutcome, TaskContext, TaskContextInit, TurnPerfAcc, emit_dry_run_receipts,
-    emit_frame_delta, handle_batch_result, map_device_error, resolve_exact_secrets,
+    FrameWaitOutcome, SettleWindows, TaskContext, TaskContextInit, TurnPerfAcc,
+    append_scan_feedback, emit_dry_run_receipts, emit_frame_delta, frame_has_visual_change,
+    handle_batch_result, is_read_only_atom, map_device_error, resolve_exact_secrets,
     snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame,
     wait_for_post_action_frame, wait_single_cancel,
 };
@@ -19,7 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedMutexGuard, mpsc, watch};
 
-const DEFAULT_POST_ACTION_SETTLE_MS: u64 = 300;
+const DEFAULT_POST_ACTION_SETTLE_MS: u64 = 350;
+const DEFAULT_POST_ACTION_COALESCE_MS: u64 = 120;
+const OS_OPEN_POST_ACTION_SETTLE_MS: u64 = 1500;
+const OS_OPEN_POST_ACTION_COALESCE_MS: u64 = 200;
 
 fn default_max_steps() -> u32 {
     32
@@ -83,8 +87,15 @@ impl Drop for ActiveCancelGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct TurnExecFlags {
+    actions_executed: bool,
+    has_os_open: bool,
+    has_mutating_op: bool,
+}
+
 enum TurnOutcome {
-    Continue { actions_executed: bool },
+    Continue(TurnExecFlags),
     Terminated,
 }
 
@@ -272,8 +283,8 @@ impl SessionBrain {
                 .await
             {
                 TurnOutcome::Terminated => return,
-                TurnOutcome::Continue { actions_executed } => {
-                    if !actions_executed {
+                TurnOutcome::Continue(flags) => {
+                    if !flags.actions_executed {
                         ctx.fail_and_emit(
                             AtomErrorCode::InternalError,
                             "model turn ended without action or completion",
@@ -281,9 +292,16 @@ impl SessionBrain {
                         .await;
                         return;
                     }
-                    if !self
-                        .observe_post_turn_delta(&mut frame_rx, &mut session, &mut stagnation, ctx)
-                        .await
+                    if flags.has_mutating_op
+                        && !self
+                            .observe_post_turn_delta(
+                                &mut frame_rx,
+                                &mut session,
+                                &mut stagnation,
+                                ctx,
+                                flags.has_os_open,
+                            )
+                            .await
                     {
                         return;
                     }
@@ -456,7 +474,7 @@ impl SessionBrain {
         let mut stream_handle =
             tokio::spawn(async move { transport.stream_turn(&turn_req, ev_tx).await });
 
-        let mut actions_executed = false;
+        let mut flags = TurnExecFlags::default();
         let mut done_summary: Option<Option<String>> = None;
 
         while let Some(ev) = self
@@ -476,17 +494,23 @@ impl SessionBrain {
                         .await;
                         return TurnOutcome::Terminated;
                     }
-                    if !actions_executed {
+                    if !flags.actions_executed {
                         // Ignore stale frames published while the model was inferring.
                         snapshot_latest_frame_seq(frame_rx, &mut ctx.last_frame_seq);
                     }
-                    actions_executed = true;
+                    flags.actions_executed = true;
+                    if atoms.iter().any(|op| matches!(op, AtomOp::OsOpen { .. })) {
+                        flags.has_os_open = true;
+                    }
+                    if atoms.iter().any(|op| !is_read_only_atom(op)) {
+                        flags.has_mutating_op = true;
+                    }
                     ctx.total_steps = ctx.total_steps.saturating_add(1);
                     if !ctx
                         .emit(SseEvent::ActionPlanned {
                             step: ctx.total_steps,
                             atoms: atoms.clone(),
-                            raw_macro,
+                            raw_macro: raw_macro.clone(),
                         })
                         .await
                     {
@@ -495,7 +519,7 @@ impl SessionBrain {
                         return TurnOutcome::Terminated;
                     }
                     if !self
-                        .execute_planned_batch(atoms, session, ctx, &mut stream_handle)
+                        .execute_planned_batch(atoms, raw_macro, session, ctx, &mut stream_handle)
                         .await
                     {
                         turn_perf.flush(ctx);
@@ -541,7 +565,7 @@ impl SessionBrain {
         if ctx.terminated {
             return TurnOutcome::Terminated;
         }
-        self.finalize_turn(stream_handle, done_summary, actions_executed, ctx)
+        self.finalize_turn(stream_handle, done_summary, flags, ctx)
             .await
     }
 
@@ -575,7 +599,7 @@ impl SessionBrain {
         &self,
         stream_handle: StreamHandle,
         done_summary: Option<Option<String>>,
-        actions_executed: bool,
+        flags: TurnExecFlags,
         ctx: &mut TaskContext<'_>,
     ) -> TurnOutcome {
         match stream_handle.await {
@@ -605,12 +629,13 @@ impl SessionBrain {
             .await;
             return TurnOutcome::Terminated;
         }
-        TurnOutcome::Continue { actions_executed }
+        TurnOutcome::Continue(flags)
     }
 
     async fn execute_planned_batch(
         &self,
         atoms: Vec<AtomOp>,
+        raw_macro: Option<String>,
         session: &mut AppendOnlySession,
         ctx: &mut TaskContext<'_>,
         stream_handle: &mut StreamHandle,
@@ -653,9 +678,23 @@ impl SessionBrain {
             return false;
         }
 
+        let exec_ok = exec_result.is_ok();
         let exec_elapsed = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        ctx.trace_action_batch(&atoms, exec_elapsed, exec_result.is_ok());
-        if !handle_batch_result(exec_result, &atoms, exec_elapsed, session, ctx).await {
+        ctx.trace_action_batch(&atoms, exec_elapsed, exec_ok);
+        if !handle_batch_result(
+            exec_result,
+            &atoms,
+            raw_macro.as_deref(),
+            exec_elapsed,
+            session,
+            ctx,
+        )
+        .await
+        {
+            stream_handle.abort();
+            return false;
+        }
+        if exec_ok && !append_scan_feedback(&atoms, session, ctx).await {
             stream_handle.abort();
             return false;
         }
@@ -668,13 +707,28 @@ impl SessionBrain {
         session: &mut AppendOnlySession,
         stagnation: &mut StagnationGuard,
         ctx: &mut TaskContext<'_>,
+        has_os_open: bool,
     ) -> bool {
+        let (settle_ms_cfg, coalesce_ms_cfg) = if has_os_open {
+            (
+                OS_OPEN_POST_ACTION_SETTLE_MS,
+                OS_OPEN_POST_ACTION_COALESCE_MS,
+            )
+        } else {
+            (
+                DEFAULT_POST_ACTION_SETTLE_MS,
+                DEFAULT_POST_ACTION_COALESCE_MS,
+            )
+        };
         let settle_start = Instant::now();
         let maybe_frame = wait_for_post_action_frame(
             frame_rx,
             &mut ctx.last_frame_seq,
             ctx.req.stream_config.diff_threshold,
-            Duration::from_millis(DEFAULT_POST_ACTION_SETTLE_MS),
+            SettleWindows {
+                settle: Duration::from_millis(settle_ms_cfg),
+                coalesce: Duration::from_millis(coalesce_ms_cfg),
+            },
             ctx.cancel_rx,
             ctx.sdk_cancel_rx,
             ctx.deadline,
@@ -686,8 +740,14 @@ impl SessionBrain {
             FrameWaitOutcome::Ready(frame) => {
                 ctx.trace_settle(settle_ms, "frame_ready", Some(frame.changed_ratio));
                 ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
+                let diff_threshold = ctx.req.stream_config.diff_threshold;
+                let effective_ratio = if frame_has_visual_change(&frame, diff_threshold) {
+                    frame.changed_ratio.max(diff_threshold + f32::EPSILON)
+                } else {
+                    frame.changed_ratio
+                };
                 if let Some(stagnated) =
-                    stagnation.observe_step(frame.changed_ratio, ctx.total_steps, ctx.elapsed_ms())
+                    stagnation.observe_step(effective_ratio, ctx.total_steps, ctx.elapsed_ms())
                 {
                     ctx.finish_terminal(stagnated).await;
                     return false;

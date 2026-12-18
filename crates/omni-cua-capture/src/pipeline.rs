@@ -200,21 +200,39 @@ pub fn downsample_bgra_to_luma(
         .ok_or_else(|| CaptureError::InvalidFrame("luma buffer size overflow".to_string()))?;
     let mut luma = Vec::with_capacity(total);
 
+    let sub_x = (w / dst_w).clamp(1, 4);
+    let sub_y = (h / dst_h).clamp(1, 4);
+    let samples = u32::try_from(sub_x * sub_y).unwrap_or(1);
+
     for dy in 0..dst_h {
-        let sy = usize::try_from(((dy as u64) * 2 + 1) * (h as u64) / ((dst_h as u64) * 2))
-            .unwrap_or(h - 1)
-            .min(h - 1);
-        let row_base = sy * bytes_per_row;
+        let y0 = (dy as u64) * (h as u64) / (dst_h as u64);
+        let y1 = (((dy + 1) as u64) * (h as u64) / (dst_h as u64)).max(y0 + 1);
+        let cell_h = y1 - y0;
         for dx in 0..dst_w {
-            let sx = usize::try_from(((dx as u64) * 2 + 1) * (w as u64) / ((dst_w as u64) * 2))
-                .unwrap_or(w - 1)
-                .min(w - 1);
-            let off = row_base + sx * 4;
-            let b = u32::from(bgra[off]);
-            let g = u32::from(bgra[off + 1]);
-            let r = u32::from(bgra[off + 2]);
-            let y = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
-            luma.push(y);
+            let x0 = (dx as u64) * (w as u64) / (dst_w as u64);
+            let x1 = (((dx + 1) as u64) * (w as u64) / (dst_w as u64)).max(x0 + 1);
+            let cell_w = x1 - x0;
+            let mut sum: u32 = 0;
+            for sy_i in 0..sub_y {
+                let sy =
+                    usize::try_from(y0 + ((sy_i as u64) * 2 + 1) * cell_h / ((sub_y as u64) * 2))
+                        .unwrap_or(h - 1)
+                        .min(h - 1);
+                let row_base = sy * bytes_per_row;
+                for sx_i in 0..sub_x {
+                    let sx = usize::try_from(
+                        x0 + ((sx_i as u64) * 2 + 1) * cell_w / ((sub_x as u64) * 2),
+                    )
+                    .unwrap_or(w - 1)
+                    .min(w - 1);
+                    let off = row_base + sx * 4;
+                    let b = u32::from(bgra[off]);
+                    let g = u32::from(bgra[off + 1]);
+                    let r = u32::from(bgra[off + 2]);
+                    sum += (77 * r + 150 * g + 29 * b) >> 8;
+                }
+            }
+            luma.push((sum / samples) as u8);
         }
     }
     Ok(luma)
