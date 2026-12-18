@@ -1,7 +1,35 @@
+use crate::pipeline::{CapturedFrame, EncodedFrameImage};
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::FramePacket;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
+
+/// Number of recent encoded frame images retained to prevent Producer/Consumer races between
+/// `watch::Receiver::borrow_and_update` and `LatestFrameImageReader::image_for_seq`.
+const IMAGE_RING_CAPACITY: usize = 4;
+
+/// Read-only zero-copy handle for retrieving the encoded image attached to a `FramePacket` seq.
+#[derive(Debug, Clone)]
+pub struct LatestFrameImageReader {
+    inner: Arc<Mutex<VecDeque<(u64, EncodedFrameImage)>>>,
+}
+
+impl LatestFrameImageReader {
+    /// Returns the encoded image matching `frame_seq`, if one was captured for that exact sequence.
+    pub fn image_for_seq(&self, frame_seq: u64) -> Option<EncodedFrameImage> {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq == frame_seq)
+            .map(|(_, img)| img.clone())
+    }
+}
 
 /// Non-blocking latest-frame slot backed by `tokio::sync::watch`.
 ///
@@ -9,6 +37,7 @@ use tokio::sync::watch;
 #[derive(Debug)]
 pub struct LatestFrameSlot {
     tx: watch::Sender<Option<FramePacket>>,
+    recent_images: Arc<Mutex<VecDeque<(u64, EncodedFrameImage)>>>,
     dropped_frames: AtomicU64,
 }
 
@@ -18,20 +47,45 @@ impl LatestFrameSlot {
         (
             Self {
                 tx,
+                recent_images: Arc::new(Mutex::new(VecDeque::with_capacity(IMAGE_RING_CAPACITY))),
                 dropped_frames: AtomicU64::new(0),
             },
             rx,
         )
     }
 
-    /// Publishes the newest frame; returns `false` if a failpoint simulates a capture drop.
+    /// Returns a cheap cloneable reader handle for retrieving the encoded image paired with
+    /// published frames.
+    pub fn image_reader(&self) -> LatestFrameImageReader {
+        LatestFrameImageReader {
+            inner: Arc::clone(&self.recent_images),
+        }
+    }
+
+    /// Publishes a metadata-only frame; returns `false` if a failpoint simulates a capture drop.
     pub fn publish(&self, frame: FramePacket) -> bool {
+        self.publish_captured(CapturedFrame::metadata_only(frame))
+    }
+
+    /// Publishes a captured frame (metadata + optional encoded image); returns `false` if a
+    /// failpoint simulates a capture drop.
+    pub fn publish_captured(&self, frame: CapturedFrame) -> bool {
         if omni_fail_point_return!("capture::stream::frame_drop", "simulated frame drop").is_some()
         {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        self.tx.send_replace(Some(frame));
+        if let Some(img) = frame.image {
+            let mut guard = match self.recent_images.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.len() >= IMAGE_RING_CAPACITY {
+                guard.pop_front();
+            }
+            guard.push_back((frame.packet.frame_seq, img));
+        }
+        self.tx.send_replace(Some(frame.packet));
         true
     }
 

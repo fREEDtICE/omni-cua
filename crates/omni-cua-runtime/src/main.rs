@@ -1,7 +1,7 @@
 use omni_cua_failpoints::failpoints_enabled;
 use omni_cua_protocol::{AtomOp, ModelProvider, PROTOCOL_VERSION};
 use omni_cua_runtime::{
-    HonestUnwiredDeviceFactory, build_router, parse_model_config_toml, redact_secrets,
+    NativeDesktopDeviceFactory, build_router, parse_model_config_toml, redact_secrets,
 };
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -150,7 +150,7 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         println!("omni-cua listening on http://{local_addr}");
         let _ = io::stdout().flush();
 
-        let router = build_router(Arc::new(HonestUnwiredDeviceFactory));
+        let router = build_router(Arc::new(NativeDesktopDeviceFactory));
         if let Err(err) = axum::serve(listener, router)
             .with_graceful_shutdown(shutdown_signal())
             .await

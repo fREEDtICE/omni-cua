@@ -21,7 +21,7 @@ mod task_context;
 pub use config::parse_model_config_toml;
 pub use device_node::{DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode};
 pub use http_server::{
-    DeviceFactory, DeviceFactoryError, HonestUnwiredDeviceFactory, build_router,
+    DeviceFactory, DeviceFactoryError, NativeDesktopDeviceFactory, build_router,
 };
 pub use prefix_cache::{AppendOnlySession, PrefixError, SealedPrefix, SessionEntry};
 pub use redact::redact_secrets;

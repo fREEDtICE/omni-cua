@@ -3,6 +3,7 @@ use crate::{
     ModelEvent, ModelTransport, ModelTransportError, ModelTurnRequest, validate_model_config,
 };
 use async_trait::async_trait;
+use base64::Engine as _;
 use futures_util::StreamExt;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::ModelConfig;
@@ -29,7 +30,26 @@ struct StreamOptions {
 #[derive(Debug, Serialize)]
 struct WireMessage<'a> {
     role: &'a str,
-    content: &'a str,
+    content: WireContent<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum WireContent<'a> {
+    Text(&'a str),
+    Parts(Vec<WireContentPart<'a>>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireContentPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: WireImageUrl },
+}
+
+#[derive(Debug, Serialize)]
+struct WireImageUrl {
+    url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,12 +186,28 @@ impl OpenAiCompatibleTransport {
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
         messages.push(WireMessage {
             role: "system",
-            content: request.static_prefix_json.as_str(),
+            content: WireContent::Text(request.static_prefix_json.as_str()),
         });
         for msg in &request.messages {
+            let content = match &msg.image {
+                None => WireContent::Text(msg.content.as_str()),
+                Some(img) => {
+                    let encoded =
+                        base64::engine::general_purpose::STANDARD.encode(img.bytes.as_ref());
+                    let data_url = format!("data:{};base64,{encoded}", img.mime_type);
+                    WireContent::Parts(vec![
+                        WireContentPart::Text {
+                            text: msg.content.as_str(),
+                        },
+                        WireContentPart::ImageUrl {
+                            image_url: WireImageUrl { url: data_url },
+                        },
+                    ])
+                }
+            };
             messages.push(WireMessage {
                 role: msg.role.as_str(),
-                content: msg.content.as_str(),
+                content,
             });
         }
         ChatCompletionRequest {

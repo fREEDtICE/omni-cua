@@ -14,8 +14,43 @@ failpoints = ["omni-cua-failpoints/failpoints"]
 [dependencies]
 omni-cua-failpoints = { workspace = true }
 omni-cua-protocol = { workspace = true }
+png = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
-[lints]
-workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-graphics = { version = "0.3", features = ["CGDirectDisplay", "CGWindow"] }
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3", features = ["CVBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSError", "NSString"] }
+objc2-screen-capture-kit = { version = "0.3", features = [
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
+
+# Per docs/03-engineering-harness.md §2.1: workspace keeps `unsafe_code = "forbid"` for all
+# non-FFI crates, while `omni-cua-capture` sets crate-level `unsafe_code = "deny"` and isolates
+# minimal OS FFI exclusively inside dedicated `ffi` submodules with `// SAFETY:` proofs.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+unused_workspace_package_fields = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"
+todo = "warn"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
