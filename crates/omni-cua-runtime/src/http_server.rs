@@ -11,7 +11,6 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::failpoints_enabled;
-use omni_cua_model::OpenAiCompatibleTransport;
 use omni_cua_model::redact_secrets;
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, DeployMode, DeviceEndpoint, NormalizedCoord, PROTOCOL_VERSION,
@@ -98,7 +97,7 @@ async fn create_macos_local_desktop()
 -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
     use crate::device_node::LocalDeviceNode;
     use omni_cua_action::{MacosActionDriver, MacosSystemScanner};
-    use omni_cua_capture::{CaptureError, MacosScreenCapture};
+    use omni_cua_capture::{CaptureError, FrameEncoding, MacosScreenCapture};
     use omni_cua_protocol::StreamConfig;
 
     if !MacosScreenCapture::is_screen_capture_authorized() {
@@ -134,8 +133,9 @@ async fn create_macos_local_desktop()
     })?);
 
     let (node, slot) = LocalDeviceNode::new(scanner, driver);
+    let encoding = FrameEncoding::from_env();
     let capture = tokio::task::spawn_blocking(move || {
-        MacosScreenCapture::start(slot, StreamConfig::default())
+        MacosScreenCapture::start_with_encoding(slot, StreamConfig::default(), encoding)
     })
     .await
     .map_err(|err| DeviceFactoryError::Unavailable {
@@ -260,7 +260,7 @@ async fn create_session_handler(
     State(state): State<ApiState>,
     Json(req): Json<CreateSessionRequest>,
 ) -> Response {
-    let transport = match OpenAiCompatibleTransport::new(req.model.into()) {
+    let transport = match req.model.into_transport() {
         Ok(t) => Arc::new(t),
         Err(err) => {
             return error_response(

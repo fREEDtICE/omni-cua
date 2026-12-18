@@ -10,7 +10,7 @@ use crate::http_server::{DeviceFactory, DeviceFactoryError, validate_atoms_batch
 use crate::remote_node::{RemoteDeviceNode, validate_remote_node_url};
 use crate::session_brain::{SessionBrain, TaskRequest};
 use omni_cua_action::ActionExecError;
-use omni_cua_model::{OpenAiCompatibleTransport, redact_secrets};
+use omni_cua_model::redact_secrets;
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, DeployMode, DeviceEndpoint, PROTOCOL_VERSION, ScanRequest, SseEvent,
 };
@@ -355,7 +355,7 @@ async fn tool_create_session(state: &McpState, args: McpCreateSessionArgs) -> Va
             "MCP server is shutting down",
         );
     }
-    let transport = match OpenAiCompatibleTransport::new(args.model.into()) {
+    let transport = match args.model.into_transport() {
         Ok(t) => Arc::new(t),
         Err(err) => {
             return tool_err(

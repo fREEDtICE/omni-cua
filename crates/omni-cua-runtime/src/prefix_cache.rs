@@ -63,16 +63,22 @@ pub struct AppendOnlySession {
 /// Builds the immutable static system prompt describing all 13 canonical `AtomOp` schemas and the
 /// session's fixed coordinate space for L2 Prefix KV Cache stability (`docs/01` §3.2 & §4.2).
 pub(crate) fn default_system_prompt(coord_space: CoordSpace) -> String {
-    let coord_rule = match coord_space {
-        CoordSpace::Normalized1000 => {
-            "pointer_move x and y MUST be numbers in [0, 1000] (0=left/top, 1000=right/bottom)."
-        }
-        CoordSpace::Normalized1 => {
-            "pointer_move x and y MUST be numbers in [0.0, 1.0] (0.0=left/top, 1.0=right/bottom)."
-        }
-        CoordSpace::PixelResized => {
-            "pointer_move x and y MUST be pixel coordinates within the resized screenshot width and height."
-        }
+    let (coord_rule, ex_x, ex_y) = match coord_space {
+        CoordSpace::Normalized1000 => (
+            "pointer_move x and y MUST be numbers in [0, 1000] (0=left/top, 1000=right/bottom).",
+            "500",
+            "300",
+        ),
+        CoordSpace::Normalized1 => (
+            "pointer_move x and y MUST be numbers in [0.0, 1.0] (0.0=left/top, 1.0=right/bottom).",
+            "0.5",
+            "0.3",
+        ),
+        CoordSpace::PixelResized => (
+            "pointer_move x and y MUST be pixel coordinates within the resized screenshot width and height.",
+            "500",
+            "300",
+        ),
     };
     format!(
         "You are omni-cua, a cross-platform atomic Computer Use engine.\n\
@@ -82,7 +88,7 @@ pub(crate) fn default_system_prompt(coord_space: CoordSpace) -> String {
          - Task complete: {{\"done\":true,\"summary\":\"...\"}}\n\
          Coordinate rule: {coord_rule}\n\
          13 canonical AtomOp JSON schemas:\n\
-         1. {{\"op\":\"pointer_move\",\"x\":500,\"y\":300,\"pointer_id\":0}}\n\
+         1. {{\"op\":\"pointer_move\",\"x\":{ex_x},\"y\":{ex_y},\"pointer_id\":0}}\n\
          2. {{\"op\":\"pointer_down\",\"button\":\"left\",\"pointer_id\":0}} (button: left|right|middle|touch)\n\
          3. {{\"op\":\"pointer_up\",\"button\":\"left\",\"pointer_id\":0}}\n\
          4. {{\"op\":\"wheel\",\"dx\":0,\"dy\":-120}}\n\
@@ -97,12 +103,12 @@ pub(crate) fn default_system_prompt(coord_space: CoordSpace) -> String {
          10. {{\"op\":\"scan_device\"}}\n\
          11. {{\"op\":\"scan_apps\",\"query\":null}}\n\
          12. {{\"op\":\"os_open\",\"target\":{{\"kind\":\"app_id\",\"value\":\"com.example.App\"}}}} or {{\"kind\":\"url\",\"value\":\"https://...\"}}\n\
-         13. {{\"op\":\"sleep\",\"ms\":300}}\n\
+         13. {{\"op\":\"sleep\",\"ms\":150}}\n\
          Idioms:\n\
-         - Click: {{\"atoms\":[{{\"op\":\"pointer_move\",\"x\":500,\"y\":300}},{{\"op\":\"pointer_down\",\"button\":\"left\"}},{{\"op\":\"pointer_up\",\"button\":\"left\"}}],\"raw_macro\":\"click\"}}\n\
+         - Click: {{\"atoms\":[{{\"op\":\"pointer_move\",\"x\":{ex_x},\"y\":{ex_y}}},{{\"op\":\"pointer_down\",\"button\":\"left\"}},{{\"op\":\"pointer_up\",\"button\":\"left\"}}],\"raw_macro\":\"click\"}}\n\
          - Shortcut (Cmd/Ctrl+N): {{\"atoms\":[{{\"op\":\"key_down\",\"key\":\"primary\"}},{{\"op\":\"key_down\",\"key\":{{\"char\":\"n\"}}}},{{\"op\":\"key_up\",\"key\":{{\"char\":\"n\"}}}},{{\"op\":\"key_up\",\"key\":\"primary\"}}],\"raw_macro\":\"hotkey_n\"}}\n\
          - Type & send: {{\"atoms\":[{{\"op\":\"text_input\",\"text\":\"Hello\"}},{{\"op\":\"key_down\",\"key\":\"enter\"}},{{\"op\":\"key_up\",\"key\":\"enter\"}}],\"raw_macro\":\"type_enter\"}}\n\
-         Always release every key_down and pointer_down in the same batch. Emit {{\"done\":true,\"summary\":\"...\"}} only after the latest screenshot visually confirms the goal is achieved."
+         Efficiency & safety rules: The runtime automatically waits for visual updates after each batch; do NOT add trailing sleep ops (only use a brief sleep <=150ms inside a multi-op batch when waiting for a newly focused input before typing). Always release every key_down and pointer_down in the same batch. Emit {{\"done\":true,\"summary\":\"...\"}} only after the latest screenshot visually confirms the goal is achieved."
     )
 }
 

@@ -44,6 +44,7 @@ base64 = "0.22"
 fail = "0.5"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+jpeg-encoder = "0.6"
 plist = "1.7"
 png = "0.17"
 proptest = "1.6"

@@ -1,4 +1,4 @@
-use omni_cua_model::{ModelTransportError, validate_model_config};
+use omni_cua_model::{ModelTransportError, OpenAiCompatibleTransport, validate_model_config};
 use omni_cua_protocol::{CoordSpace, ModelConfig, ModelProvider};
 use serde::Deserialize;
 
@@ -34,6 +34,28 @@ pub(crate) struct WireModelConfig {
     coord_space: WireCoordSpace,
     image_max_long_edge: u32,
     stream: bool,
+    #[serde(default)]
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl WireModelConfig {
+    pub(crate) fn into_transport(self) -> Result<OpenAiCompatibleTransport, ModelTransportError> {
+        let extra_body = self.extra_body;
+        let cfg = ModelConfig {
+            provider: self.provider,
+            model: self.model,
+            base_url: self.base_url,
+            api_key_env: self.api_key_env,
+            coord_space: self.coord_space.into(),
+            image_max_long_edge: self.image_max_long_edge,
+            stream: self.stream,
+        };
+        let transport = OpenAiCompatibleTransport::new(cfg)?;
+        match extra_body {
+            Some(extra) => transport.with_extra_body(extra),
+            None => Ok(transport),
+        }
+    }
 }
 
 impl From<WireModelConfig> for ModelConfig {

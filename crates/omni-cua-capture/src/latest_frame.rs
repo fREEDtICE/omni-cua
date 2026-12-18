@@ -1,4 +1,4 @@
-use crate::pipeline::{CapturedFrame, EncodedFrameImage};
+use crate::pipeline::{CapturedFrame, EncodedFrameImage, FramePerfMetrics};
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::FramePacket;
 use std::collections::VecDeque;
@@ -10,10 +10,12 @@ use tokio::sync::watch;
 /// `watch::Receiver::borrow_and_update` and `LatestFrameImageReader::image_for_seq`.
 const IMAGE_RING_CAPACITY: usize = 4;
 
+type ImageRingEntry = (u64, EncodedFrameImage, Option<FramePerfMetrics>);
+
 /// Read-only zero-copy handle for retrieving the encoded image attached to a `FramePacket` seq.
 #[derive(Debug, Clone)]
 pub struct LatestFrameImageReader {
-    inner: Arc<Mutex<VecDeque<(u64, EncodedFrameImage)>>>,
+    inner: Arc<Mutex<VecDeque<ImageRingEntry>>>,
 }
 
 impl LatestFrameImageReader {
@@ -26,8 +28,21 @@ impl LatestFrameImageReader {
         guard
             .iter()
             .rev()
-            .find(|(seq, _)| *seq == frame_seq)
-            .map(|(_, img)| img.clone())
+            .find(|(seq, _, _)| *seq == frame_seq)
+            .map(|(_, img, _)| img.clone())
+    }
+
+    /// Returns capture pipeline micro-timings matching `frame_seq`, if recorded.
+    pub fn perf_for_seq(&self, frame_seq: u64) -> Option<FramePerfMetrics> {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .rev()
+            .find(|(seq, _, _)| *seq == frame_seq)
+            .and_then(|(_, _, perf)| *perf)
     }
 }
 
@@ -37,7 +52,7 @@ impl LatestFrameImageReader {
 #[derive(Debug)]
 pub struct LatestFrameSlot {
     tx: watch::Sender<Option<FramePacket>>,
-    recent_images: Arc<Mutex<VecDeque<(u64, EncodedFrameImage)>>>,
+    recent_images: Arc<Mutex<VecDeque<ImageRingEntry>>>,
     dropped_frames: AtomicU64,
 }
 
@@ -83,7 +98,7 @@ impl LatestFrameSlot {
             if guard.len() >= IMAGE_RING_CAPACITY {
                 guard.pop_front();
             }
-            guard.push_back((frame.packet.frame_seq, img));
+            guard.push_back((frame.packet.frame_seq, img, frame.perf));
         }
         self.tx.send_replace(Some(frame.packet));
         true

@@ -12,6 +12,7 @@ pub mod config;
 pub mod device_node;
 pub mod http_server;
 pub mod mcp_server;
+pub mod perf_trace;
 pub mod prefix_cache;
 pub mod remote_node;
 pub mod session_brain;
@@ -27,6 +28,7 @@ pub use http_server::{
 };
 pub use mcp_server::{serve_mcp_io, serve_mcp_stdio};
 pub use omni_cua_model::redact_secrets;
+pub use perf_trace::{PERF_TRACE_ENV, PerfTracer};
 pub use prefix_cache::{AppendOnlySession, PrefixError, SealedPrefix, SessionEntry};
 pub use remote_node::{
     NodeAtomsRequest, NodeAtomsResponse, NodeCreateSessionRequest, NodeCreateSessionResponse,

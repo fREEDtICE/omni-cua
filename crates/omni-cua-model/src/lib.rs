@@ -62,6 +62,7 @@ pub enum ModelEvent {
         prompt_tokens: u64,
         prompt_cache_hit_tokens: u64,
         completion_tokens: u64,
+        reasoning_tokens: Option<u64>,
         ttft_ms: u64,
     },
     Done {
