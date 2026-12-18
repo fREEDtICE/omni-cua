@@ -13,13 +13,12 @@ use base64::Engine as _;
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::failpoints_enabled;
 use omni_cua_protocol::{
-    AtomErrorCode, AtomOp, FramePacket, NormalizedCoord, PROTOCOL_VERSION, ScanRequest,
-    StreamConfig,
+    AtomErrorCode, AtomOp, FramePacket, PROTOCOL_VERSION, ScanRequest, StreamConfig,
 };
 use omni_cua_runtime::{
     DeviceFactory, DeviceFactoryError, DeviceNode, DeviceNodeError, NativeDesktopDeviceFactory,
     NodeAtomsRequest, NodeAtomsResponse, NodeCreateSessionRequest, NodeCreateSessionResponse,
-    NodeErrorBody, NodeErrorKind, NodeFrameEnvelope,
+    NodeErrorBody, NodeErrorKind, NodeFrameEnvelope, validate_atoms_batch,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -273,25 +272,13 @@ async fn execute_atoms_handler(
     let Some(hosted) = lookup_session(&state, &id).await else {
         return not_found_response(&id);
     };
-    if req.atoms.is_empty() {
-        return node_error_response(
-            StatusCode::BAD_REQUEST,
-            NodeErrorKind::Internal,
-            AtomErrorCode::InternalError,
-            "atoms batch must not be empty".to_string(),
-        );
-    }
-    for atom in &req.atoms {
-        if let AtomOp::PointerMove { x, y, .. } = atom
-            && (NormalizedCoord::new(*x).is_err() || NormalizedCoord::new(*y).is_err())
-        {
-            return node_error_response(
-                StatusCode::BAD_REQUEST,
-                NodeErrorKind::Driver,
-                AtomErrorCode::InvalidCoordinate,
-                "pointer_move coordinates must be finite values in [0.0, 1.0]".to_string(),
-            );
-        }
+    if let Err((code, msg)) = validate_atoms_batch(&req.atoms) {
+        let kind = if code == AtomErrorCode::InvalidCoordinate {
+            NodeErrorKind::Driver
+        } else {
+            NodeErrorKind::Internal
+        };
+        return node_error_response(StatusCode::BAD_REQUEST, kind, code, msg.to_string());
     }
     match hosted.device.execute_atoms(req.atoms).await {
         Ok(receipts) => (StatusCode::OK, Json(NodeAtomsResponse { receipts })).into_response(),

@@ -4,71 +4,30 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine as _;
-use futures_util::StreamExt;
-use omni_cua_action::scanner::ScanError;
-use omni_cua_action::{ActionDriver, ActionExecError, AtomComposer, SystemScanner};
+use omni_cua_action::{ActionDriver, ActionExecError, AtomComposer};
 use omni_cua_capture::BgraFrameProcessor;
+use omni_cua_harness_tests::{
+    FixedDeviceFactory as SharedDeviceFactory, GuardedLocalFactory, StaticScanner, make_bgra_frame,
+    read_sse_events, spawn_router,
+};
 use omni_cua_node_server::build_node_router;
 use omni_cua_protocol::{
-    AtomErrorCode, AtomOp, DeployMode, DeviceEndpoint, DeviceProfile, DisplayInfo, KeyCode,
-    NormalizedCoord, OpenTarget, PointerButton, Rotation, ScanRequest, ScanResult, SseEvent,
-    StreamConfig, TargetOs,
+    AtomErrorCode, AtomOp, DeployMode, KeyCode, NormalizedCoord, OpenTarget, PointerButton,
+    SseEvent, StreamConfig,
 };
-use omni_cua_runtime::{
-    DeviceFactory, DeviceFactoryError, DeviceNode, LocalDeviceNode, build_router,
-};
+use omni_cua_runtime::{DeviceNode, LocalDeviceNode, build_router};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 async fn spawn_axum(router: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    (format!("http://{addr}"), handle)
+    spawn_router(router).await.unwrap()
 }
 
 fn make_bgra(width: u32, height: u32, bgr: [u8; 3]) -> (Vec<u8>, usize) {
-    let w = usize::try_from(width).unwrap();
-    let h = usize::try_from(height).unwrap();
-    let stride = w * 4;
-    let mut buf = vec![0u8; stride * h];
-    for px in buf.chunks_exact_mut(4) {
-        px[0] = bgr[0];
-        px[1] = bgr[1];
-        px[2] = bgr[2];
-        px[3] = 0xFF;
-    }
-    (buf, stride)
-}
-
-#[derive(Debug)]
-struct ParityScanner;
-
-#[async_trait]
-impl SystemScanner for ParityScanner {
-    async fn scan(&self, _req: &ScanRequest) -> Result<ScanResult, ScanError> {
-        Ok(ScanResult {
-            profile: DeviceProfile {
-                os: TargetOs::Macos,
-                display: DisplayInfo {
-                    origin: [0, 0],
-                    logical_size: [1440, 900],
-                    physical_size: [2880, 1800],
-                    scale_factor: 2.0,
-                    rotation: Rotation::Deg0,
-                },
-                default_browser: None,
-                foreground: None,
-                installed_apps: vec![],
-            },
-        })
-    }
+    make_bgra_frame(width, height, 0, bgr)
 }
 
 #[derive(Debug, Default)]
@@ -96,20 +55,6 @@ impl ActionDriver for ParityDriver {
             self.on_batch_done.notify_one();
         }
         Ok(None)
-    }
-}
-
-struct SharedDeviceFactory {
-    device: Arc<dyn DeviceNode>,
-}
-
-#[async_trait]
-impl DeviceFactory for SharedDeviceFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        Ok((Arc::clone(&self.device), DeployMode::Local))
     }
 }
 
@@ -146,23 +91,13 @@ async fn scripted_completions(
 
 async fn collect_sse_events(resp: reqwest::Response) -> Vec<SseEvent> {
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-    let mut events = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            if let Some(data) = line.strip_prefix("data:") {
-                let trimmed = data.trim();
-                if !trimmed.is_empty() {
-                    events.push(serde_json::from_str::<SseEvent>(trimmed).unwrap());
-                }
-            }
-        }
-    }
-    events
+    read_sse_events(resp)
+        .await
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|(_, ev)| ev)
+        .collect()
 }
 
 struct ModeRunResult {
@@ -175,7 +110,10 @@ struct ModeRunResult {
 
 async fn run_dual_mode_scenario(remote: bool) -> ModeRunResult {
     let driver = Arc::new(ParityDriver::default());
-    let (node, slot) = LocalDeviceNode::new(Arc::new(ParityScanner), Arc::clone(&driver));
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1440, 900, 2.0)),
+        Arc::clone(&driver),
+    );
     let node = Arc::new(node);
     let slot = Arc::new(slot);
 
@@ -399,7 +337,10 @@ impl ActionDriver for HoldNotifyDriver {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_13_e2e_17_remote_emergency_stop_interrupts_in_flight_drag_and_releases_keys() {
     let driver = Arc::new(HoldNotifyDriver::default());
-    let (node, _slot) = LocalDeviceNode::new(Arc::new(ParityScanner), Arc::clone(&driver));
+    let (node, _slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1440, 900, 2.0)),
+        Arc::clone(&driver),
+    );
     let node = Arc::new(node);
 
     let (node_url, node_srv) = spawn_axum(build_node_router(Arc::new(SharedDeviceFactory {
@@ -491,43 +432,15 @@ async fn e2e_13_e2e_17_remote_emergency_stop_interrupts_in_flight_drag_and_relea
     node_srv.abort();
 }
 
-#[derive(Debug)]
-struct GuardProbe(Arc<AtomicBool>);
-
-impl Drop for GuardProbe {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
-struct GuardedNodeFactory {
-    dropped: Arc<AtomicBool>,
-}
-
-#[async_trait]
-impl DeviceFactory for GuardedNodeFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        let (node, slot) =
-            LocalDeviceNode::new(Arc::new(ParityScanner), Arc::new(ParityDriver::default()));
-        node.attach_capture_guard(Box::new((GuardProbe(Arc::clone(&self.dropped)), slot)));
-        Ok((Arc::new(node), DeployMode::Local))
-    }
-}
-
 #[tokio::test]
 async fn remote_delete_session_shuts_down_remote_capture_guard_before_200() {
     let dropped = Arc::new(AtomicBool::new(false));
-    let (node_url, node_srv) = spawn_axum(build_node_router(Arc::new(GuardedNodeFactory {
-        dropped: Arc::clone(&dropped),
+    let (node_url, node_srv) = spawn_axum(build_node_router(Arc::new(GuardedLocalFactory {
+        dropped: Some(Arc::clone(&dropped)),
     })))
     .await;
-    let (api_url, api_srv) = spawn_axum(build_router(Arc::new(GuardedNodeFactory {
-        dropped: Arc::new(AtomicBool::new(false)),
-    })))
-    .await;
+    let (api_url, api_srv) =
+        spawn_axum(build_router(Arc::new(GuardedLocalFactory::default()))).await;
 
     let client = reqwest::Client::new();
     let created: Value = client
@@ -572,7 +485,10 @@ mod macos_real_remote {
     use super::*;
     use omni_cua_action::{MacosActionDriver, MacosSystemScanner};
     use omni_cua_capture::BgraFrameProcessor;
-    use omni_cua_runtime::{NativeDesktopDeviceFactory, RemoteDeviceNode};
+    use omni_cua_protocol::DeviceEndpoint;
+    use omni_cua_runtime::{
+        DeviceFactory, DeviceFactoryError, NativeDesktopDeviceFactory, RemoteDeviceNode,
+    };
 
     struct RealMacosNoCaptureFactory;
 

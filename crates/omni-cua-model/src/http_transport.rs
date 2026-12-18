@@ -168,15 +168,10 @@ impl OpenAiCompatibleTransport {
     }
 
     fn scrub_secret(text: &str, api_key: Option<&str>) -> String {
-        let mut out = text.to_string();
-        if let Some(secret) = api_key {
-            for candidate in [secret, secret.trim()] {
-                if !candidate.is_empty() {
-                    out = out.replace(candidate, "[REDACTED]");
-                }
-            }
+        match api_key {
+            Some(secret) => crate::redact_secrets(text, &[secret]),
+            None => crate::redact_secrets(text, &[]),
         }
-        scrub_common_tokens(&out)
     }
 
     fn build_request_body<'a>(
@@ -413,97 +408,6 @@ async fn process_sse_line(
         return Ok(SseLineOutcome::ReceiverClosed);
     }
     Ok(SseLineOutcome::Continue)
-}
-
-fn is_left_boundary(bytes: &[u8], pos: usize) -> bool {
-    if pos == 0 {
-        return true;
-    }
-    let prev = bytes[pos - 1];
-    !(prev.is_ascii_alphanumeric() || prev == b'_')
-}
-
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
-}
-
-fn scrub_common_tokens(input: &str) -> String {
-    let mut out = scrub_bearer_tokens(input);
-    for prefix in ["sk-proj-", "sk-ant-", "sk-", "ghp_", "github_pat_"] {
-        out = scrub_prefixed_tokens(&out, prefix);
-    }
-    out
-}
-
-fn scrub_bearer_tokens(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let lower = text.to_ascii_lowercase();
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-
-    while let Some(rel_pos) = lower[cursor..].find("bearer") {
-        let pos = cursor + rel_pos;
-        let after_word = pos + "bearer".len();
-        if !is_left_boundary(bytes, pos) {
-            result.push_str(&text[cursor..after_word]);
-            cursor = after_word;
-            continue;
-        }
-        let ws_len = bytes[after_word..]
-            .iter()
-            .take_while(|b| **b == b' ' || **b == b'\t')
-            .count();
-        if ws_len == 0 {
-            result.push_str(&text[cursor..after_word]);
-            cursor = after_word;
-            continue;
-        }
-        let tok_start = after_word + ws_len;
-        let tok_len = bytes[tok_start..]
-            .iter()
-            .take_while(|b| is_token_char(**b))
-            .count();
-        if tok_len >= 8 {
-            result.push_str(&text[cursor..tok_start]);
-            result.push_str("[REDACTED]");
-            cursor = tok_start + tok_len;
-        } else {
-            result.push_str(&text[cursor..tok_start]);
-            cursor = tok_start;
-        }
-    }
-    result.push_str(&text[cursor..]);
-    result
-}
-
-fn scrub_prefixed_tokens(text: &str, prefix: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut result = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-
-    while let Some(rel_pos) = text[cursor..].find(prefix) {
-        let pos = cursor + rel_pos;
-        let after_prefix = pos + prefix.len();
-        if !is_left_boundary(bytes, pos) {
-            result.push_str(&text[cursor..after_prefix]);
-            cursor = after_prefix;
-            continue;
-        }
-        let tok_len = bytes[after_prefix..]
-            .iter()
-            .take_while(|b| is_token_char(**b))
-            .count();
-        if tok_len >= 8 {
-            result.push_str(&text[cursor..pos]);
-            result.push_str("[REDACTED]");
-            cursor = after_prefix + tok_len;
-        } else {
-            result.push_str(&text[cursor..after_prefix]);
-            cursor = after_prefix;
-        }
-    }
-    result.push_str(&text[cursor..]);
-    result
 }
 
 #[async_trait]

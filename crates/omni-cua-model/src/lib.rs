@@ -4,6 +4,7 @@
 
 mod action_parser;
 pub mod http_transport;
+pub mod redact;
 
 use async_trait::async_trait;
 use omni_cua_failpoints::omni_fail_point_return;
@@ -13,6 +14,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub use http_transport::OpenAiCompatibleTransport;
+pub use redact::redact_secrets;
 
 /// Zero-copy encoded image attached to a multimodal `ModelMessage` (`docs/01` §7.2).
 #[derive(Debug, Clone, PartialEq, Eq)]

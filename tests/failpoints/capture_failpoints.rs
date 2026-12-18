@@ -4,22 +4,9 @@ mod injected_capture {
         BgraFrameProcessor, CaptureError, CapturedFrame, EncodedFrameImage, LatestFrameSlot,
     };
     use omni_cua_failpoints::fail;
+    use omni_cua_harness_tests::make_bgra_frame;
     use omni_cua_protocol::{FramePacket, StreamConfig};
     use std::sync::Arc;
-
-    fn solid_bgra(width: u32, height: u32, bgr: [u8; 3]) -> (Vec<u8>, usize) {
-        let w = usize::try_from(width).unwrap();
-        let h = usize::try_from(height).unwrap();
-        let stride = w * 4;
-        let mut buf = vec![0u8; stride * h];
-        for px in buf.chunks_exact_mut(4) {
-            px[0] = bgr[0];
-            px[1] = bgr[1];
-            px[2] = bgr[2];
-            px[3] = 255;
-        }
-        (buf, stride)
-    }
 
     #[test]
     fn failpoint_capture_device_disconnect_returns_disconnected() {
@@ -31,7 +18,7 @@ mod injected_capture {
         .unwrap();
 
         let mut proc = BgraFrameProcessor::new(StreamConfig::default());
-        let (bgra, stride) = solid_bgra(320, 200, [10, 20, 30]);
+        let (bgra, stride) = make_bgra_frame(320, 200, 0, [10, 20, 30]);
         let err = proc.process_bgra(&bgra, 320, 200, stride, 10).unwrap_err();
         assert!(
             matches!(err, CaptureError::Disconnected(ref msg) if msg.contains("display_unplugged")),
@@ -45,7 +32,7 @@ mod injected_capture {
     fn failpoint_capture_unexpected_geometry_change_forces_keyframe() {
         let scenario = fail::FailScenario::setup();
         let mut proc = BgraFrameProcessor::new(StreamConfig::default());
-        let (bgra, stride) = solid_bgra(320, 200, [40, 80, 120]);
+        let (bgra, stride) = make_bgra_frame(320, 200, 0, [40, 80, 120]);
 
         let f1 = proc
             .process_bgra(&bgra, 320, 200, stride, 10)

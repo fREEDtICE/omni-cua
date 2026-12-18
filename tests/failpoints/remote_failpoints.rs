@@ -1,12 +1,11 @@
 use async_trait::async_trait;
-use omni_cua_action::scanner::ScanError;
-use omni_cua_action::{ActionDriver, ActionExecError, SystemScanner};
+use omni_cua_action::SystemScanner;
+use omni_cua_harness_tests::{FixedDeviceFactory, GuardedLocalFactory, NoopDriver, StaticScanner};
 use omni_cua_model::{ModelEvent, ModelTransport, ModelTransportError};
 use omni_cua_node_server::serve_with_shutdown;
 use omni_cua_protocol::{
-    AtomErrorCode, AtomOp, CoordSpace, DeployMode, DeviceEndpoint, DeviceProfile, DisplayInfo,
-    ModelConfig, ModelProvider, Rotation, ScanRequest, ScanResult, SseEvent, StreamConfig,
-    TargetOs,
+    AtomErrorCode, AtomOp, CoordSpace, DeployMode, DeviceEndpoint, ModelConfig, ModelProvider,
+    ScanRequest, ScanResult, SseEvent, StreamConfig,
 };
 use omni_cua_runtime::{
     DeviceFactory, DeviceFactoryError, DeviceNode, LocalDeviceNode, RemoteDeviceNode, SessionBrain,
@@ -16,55 +15,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-
-#[derive(Debug)]
-struct MinimalScanner;
-
-#[async_trait]
-impl SystemScanner for MinimalScanner {
-    async fn scan(&self, _req: &ScanRequest) -> Result<ScanResult, ScanError> {
-        Ok(ScanResult {
-            profile: DeviceProfile {
-                os: TargetOs::Macos,
-                display: DisplayInfo {
-                    origin: [0, 0],
-                    logical_size: [1280, 800],
-                    physical_size: [2560, 1600],
-                    scale_factor: 2.0,
-                    rotation: Rotation::Deg0,
-                },
-                default_browser: None,
-                foreground: None,
-                installed_apps: vec![],
-            },
-        })
-    }
-}
-
-#[derive(Debug, Default)]
-struct NoopDriver;
-
-#[async_trait]
-impl ActionDriver for NoopDriver {
-    async fn execute_atom(&self, _op: &AtomOp) -> Result<Option<String>, ActionExecError> {
-        Ok(None)
-    }
-}
-
-struct NodeCrashFactory;
-
-#[async_trait]
-impl DeviceFactory for NodeCrashFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        let (node, slot) = LocalDeviceNode::new(Arc::new(MinimalScanner), Arc::new(NoopDriver));
-        // Hold `slot` inside capture_guard so the SSE frame stream stays open until server shuts down.
-        node.attach_capture_guard(Box::new(slot));
-        Ok((Arc::new(node), DeployMode::Local))
-    }
-}
 
 #[derive(Debug)]
 struct NeverCalledTransport {
@@ -88,9 +38,13 @@ async fn real_remote_node_server_crash_mid_task_fails_fast_with_device_disconnec
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let server_handle = tokio::spawn(async move {
-        let _ = serve_with_shutdown(listener, Arc::new(NodeCrashFactory), async move {
-            let _ = shutdown_rx.changed().await;
-        })
+        let _ = serve_with_shutdown(
+            listener,
+            Arc::new(GuardedLocalFactory::default()),
+            async move {
+                let _ = shutdown_rx.changed().await;
+            },
+        )
         .await;
     });
 
@@ -180,35 +134,13 @@ async fn real_remote_node_server_crash_mid_task_fails_fast_with_device_disconnec
     ));
 }
 
-#[derive(Debug)]
-struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for DropFlag {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-struct BackpressureFactory {
-    device: Arc<dyn DeviceNode>,
-}
-
-#[async_trait]
-impl DeviceFactory for BackpressureFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        Ok((Arc::clone(&self.device), DeployMode::Local))
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_sse_frame_consumer_does_not_deadlock_node_server_shutdown() {
     use omni_cua_capture::{CapturedFrame, EncodedFrameImage};
     use omni_cua_protocol::FramePacket;
 
-    let (node, slot) = LocalDeviceNode::new(Arc::new(MinimalScanner), Arc::new(NoopDriver));
+    let (node, slot) =
+        LocalDeviceNode::new(Arc::new(StaticScanner::default()), Arc::new(NoopDriver));
     let node = Arc::new(node);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -216,7 +148,7 @@ async fn slow_sse_frame_consumer_does_not_deadlock_node_server_shutdown() {
     let server_handle = tokio::spawn(async move {
         let _ = serve_with_shutdown(
             listener,
-            Arc::new(BackpressureFactory {
+            Arc::new(FixedDeviceFactory {
                 device: node as Arc<dyn DeviceNode>,
             }),
             async move {
@@ -276,29 +208,13 @@ async fn slow_sse_frame_consumer_does_not_deadlock_node_server_shutdown() {
         .unwrap();
 }
 
-struct DropProbeFactory {
-    dropped: Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[async_trait]
-impl DeviceFactory for DropProbeFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        let (node, slot) = LocalDeviceNode::new(Arc::new(MinimalScanner), Arc::new(NoopDriver));
-        node.attach_capture_guard(Box::new((DropFlag(Arc::clone(&self.dropped)), slot)));
-        Ok((Arc::new(node), DeployMode::Local))
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_remote_device_node_without_shutdown_cleans_up_remote_session() {
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = omni_cua_node_server::build_node_router(Arc::new(DropProbeFactory {
-        dropped: Arc::clone(&dropped),
+    let app = omni_cua_node_server::build_node_router(Arc::new(GuardedLocalFactory {
+        dropped: Some(Arc::clone(&dropped)),
     }));
     let server_handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -342,7 +258,7 @@ impl DeviceNode for ShutdownProbeNode {
         &self,
         req: ScanRequest,
     ) -> Result<ScanResult, omni_cua_runtime::DeviceNodeError> {
-        MinimalScanner
+        StaticScanner::default()
             .scan(&req)
             .await
             .map_err(|e| omni_cua_runtime::DeviceNodeError::ScanFailed(e.to_string()))
@@ -449,7 +365,7 @@ mod injected_remote {
         let scenario = fail::FailScenario::setup();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = omni_cua_node_server::build_node_router(Arc::new(NodeCrashFactory));
+        let app = omni_cua_node_server::build_node_router(Arc::new(GuardedLocalFactory::default()));
         let server_handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });

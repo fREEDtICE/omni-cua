@@ -1,10 +1,9 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::prefix_cache::AppendOnlySession;
-use crate::redact::redact_secrets;
 use crate::session_brain::TaskRequest;
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::ModelImage;
+use omni_cua_model::{ModelImage, redact_secrets};
 use omni_cua_protocol::{AtomErrorCode, FramePacket, SseEvent};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

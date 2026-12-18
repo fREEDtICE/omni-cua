@@ -13,13 +13,12 @@ fn default_build_disables_failpoints_with_zero_overhead() {
 
 mod concurrency_and_safety {
     use async_trait::async_trait;
-    use omni_cua_action::scanner::ScanError;
-    use omni_cua_action::{ActionDriver, ActionExecError, BatchRunner, SystemScanner};
+    use omni_cua_action::{ActionDriver, ActionExecError, BatchRunner};
+    use omni_cua_harness_tests::StaticScanner;
     use omni_cua_model::{ModelEvent, ModelTransport, ModelTransportError};
     use omni_cua_protocol::{
-        AtomOp, CoordSpace, DeviceProfile, DisplayInfo, FramePacket, KeyCode, ModelConfig,
-        ModelProvider, PointerButton, Rotation, ScanRequest, ScanResult, SseEvent, StreamConfig,
-        TargetOs,
+        AtomOp, CoordSpace, FramePacket, KeyCode, ModelConfig, ModelProvider, PointerButton,
+        ScanRequest, SseEvent, StreamConfig, TargetOs,
     };
     use omni_cua_runtime::{DeviceNode, LocalDeviceNode, run_task_stream_with_terminus};
     use std::sync::{Arc, Mutex};
@@ -89,30 +88,6 @@ mod concurrency_and_safety {
                 self.release_first_down.notified().await;
             }
             Ok(None)
-        }
-    }
-
-    #[derive(Debug)]
-    struct StaticScanner;
-
-    #[async_trait]
-    impl SystemScanner for StaticScanner {
-        async fn scan(&self, _req: &ScanRequest) -> Result<ScanResult, ScanError> {
-            Ok(ScanResult {
-                profile: DeviceProfile {
-                    os: TargetOs::Macos,
-                    display: DisplayInfo {
-                        origin: [0, 0],
-                        logical_size: [1512, 982],
-                        physical_size: [3024, 1964],
-                        scale_factor: 2.0,
-                        rotation: Rotation::Deg0,
-                    },
-                    default_browser: None,
-                    foreground: None,
-                    installed_apps: vec![],
-                },
-            })
         }
     }
 
@@ -360,7 +335,10 @@ mod concurrency_and_safety {
     async fn local_device_node_implements_device_node_boundary_end_to_end() {
         let _fp_guard = failpoint_isolation_guard();
         let driver = Arc::new(BlockingDriver::default());
-        let (node, slot) = LocalDeviceNode::new(Arc::new(StaticScanner), Arc::clone(&driver));
+        let (node, slot) = LocalDeviceNode::new(
+            Arc::new(StaticScanner::macos(1512, 982, 2.0)),
+            Arc::clone(&driver),
+        );
         let dyn_node: &dyn DeviceNode = &node;
 
         let scan_res = dyn_node.scan(ScanRequest::default()).await.unwrap();

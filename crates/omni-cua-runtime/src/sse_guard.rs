@@ -1,6 +1,5 @@
-use crate::redact::redact_secrets;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::{ModelEvent, ModelTransport};
+use omni_cua_model::{ModelEvent, ModelTransport, redact_secrets};
 use omni_cua_protocol::{AtomErrorCode, SseEvent};
 
 /// Enforces the SSE explicit-terminus invariant (`docs/01-architecture-design.md` §8.2):

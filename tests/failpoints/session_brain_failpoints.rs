@@ -3,19 +3,17 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::routing::post;
-use futures_util::StreamExt;
-use omni_cua_action::scanner::ScanError;
-use omni_cua_action::{ActionDriver, ActionExecError, SystemScanner};
+use omni_cua_action::{ActionDriver, ActionExecError};
+use omni_cua_harness_tests::{
+    FixedDeviceFactory as SingleDeviceFactory, StaticScanner, keyframe_packet, read_sse_events,
+    spawn_router as spawn_router_with_handle,
+};
 use omni_cua_model::{ModelTransport, OpenAiCompatibleTransport};
 use omni_cua_protocol::{
-    AtomOp, CoordSpace, DeployMode, DeviceEndpoint, DeviceProfile, DisplayInfo, FramePacket,
-    KeyCode, ModelConfig, ModelProvider, PointerButton, Rotation, ScanRequest, ScanResult,
-    SseEvent, TargetOs,
+    AtomOp, CoordSpace, DeployMode, DeviceEndpoint, FramePacket, KeyCode, ModelConfig,
+    ModelProvider, PointerButton, SseEvent,
 };
-use omni_cua_runtime::{
-    DeviceFactory, DeviceFactoryError, DeviceNode, LocalDeviceNode, SessionBrain, TaskRequest,
-    build_router,
-};
+use omni_cua_runtime::{DeviceNode, LocalDeviceNode, SessionBrain, TaskRequest, build_router};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -42,85 +40,18 @@ impl ActionDriver for HoldTrackingDriver {
     }
 }
 
-#[derive(Debug)]
-struct StaticScanner;
-
-#[async_trait]
-impl SystemScanner for StaticScanner {
-    async fn scan(&self, _req: &ScanRequest) -> Result<ScanResult, ScanError> {
-        Ok(ScanResult {
-            profile: DeviceProfile {
-                os: TargetOs::Macos,
-                display: DisplayInfo {
-                    origin: [0, 0],
-                    logical_size: [1512, 982],
-                    physical_size: [3024, 1964],
-                    scale_factor: 2.0,
-                    rotation: Rotation::Deg0,
-                },
-                default_browser: None,
-                foreground: None,
-                installed_apps: vec![],
-            },
-        })
-    }
-}
-
-struct SingleDeviceFactory {
-    device: Arc<dyn DeviceNode>,
-}
-
-#[async_trait]
-impl DeviceFactory for SingleDeviceFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        Ok((Arc::clone(&self.device), DeployMode::Local))
-    }
-}
-
 async fn spawn_router(router: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    format!("http://{addr}")
+    spawn_router_with_handle(router).await.unwrap().0
 }
 
 fn keyframe() -> FramePacket {
-    FramePacket {
-        frame_seq: 1,
-        ts_ms: 100,
-        width: 1280,
-        height: 800,
-        is_keyframe: true,
-        changed_ratio: 1.0,
-        dirty_rects: vec![],
-    }
+    keyframe_packet(1, 1280, 800)
 }
 
 async fn collect_sse_raw_and_events(resp: reqwest::Response) -> (String, Vec<SseEvent>) {
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    let mut stream = resp.bytes_stream();
-    let mut raw = String::new();
-    let mut buf = String::new();
-    let mut events = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let s = String::from_utf8_lossy(&chunk.unwrap()).into_owned();
-        raw.push_str(&s);
-        buf.push_str(&s);
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim_end_matches('\r').to_string();
-            buf.drain(..=pos);
-            if let Some(data) = line.strip_prefix("data:") {
-                let ev: SseEvent = serde_json::from_str(data.trim()).unwrap();
-                events.push(ev);
-            }
-        }
-    }
-    (raw, events)
+    let (raw, pairs) = read_sse_events(resp).await.unwrap();
+    (raw, pairs.into_iter().map(|(_, ev)| ev).collect())
 }
 
 async fn create_session(api_url: &str, model: ModelConfig) -> String {
@@ -145,7 +76,10 @@ fn delta_event(content: &str) -> Event {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_13_http_stop_interrupts_in_flight_drag_and_releases_all_held_keys() {
     let driver = Arc::new(HoldTrackingDriver::default());
-    let (node, slot) = LocalDeviceNode::new(Arc::new(StaticScanner), Arc::clone(&driver));
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1512, 982, 2.0)),
+        Arc::clone(&driver),
+    );
     slot.publish(keyframe());
     let node = Arc::new(node);
 
@@ -247,7 +181,10 @@ async fn e2e_13_http_stop_interrupts_in_flight_drag_and_releases_all_held_keys()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_client_disconnect_mid_task_triggers_emergency_stop_zero_stuck_keys() {
     let driver = Arc::new(HoldTrackingDriver::default());
-    let (node, slot) = LocalDeviceNode::new(Arc::new(StaticScanner), Arc::clone(&driver));
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1512, 982, 2.0)),
+        Arc::clone(&driver),
+    );
     slot.publish(keyframe());
     let node = Arc::new(node);
 
@@ -346,7 +283,7 @@ async fn upstream_model_error_emits_explicit_task_failed_and_double_redacts_secr
         }),
     );
     let (node, slot) = LocalDeviceNode::new(
-        Arc::new(StaticScanner),
+        Arc::new(StaticScanner::macos(1512, 982, 2.0)),
         Arc::new(HoldTrackingDriver::default()),
     );
     slot.publish(keyframe());
@@ -390,7 +327,10 @@ async fn upstream_model_error_emits_explicit_task_failed_and_double_redacts_secr
 async fn non_cancel_exits_mid_stream_abort_and_stagnation_release_held_keys() {
     // 1) Mid-stream malformed JSON after KeyDown(Shift) must release Shift before TaskFailed.
     let driver = Arc::new(HoldTrackingDriver::default());
-    let (node, slot) = LocalDeviceNode::new(Arc::new(StaticScanner), Arc::clone(&driver));
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1512, 982, 2.0)),
+        Arc::clone(&driver),
+    );
     slot.publish(keyframe());
     let node = Arc::new(node);
 
@@ -441,8 +381,10 @@ async fn non_cancel_exits_mid_stream_abort_and_stagnation_release_held_keys() {
 
     // 2) TaskStagnated exit after KeyDown(Ctrl) must release Ctrl before TaskStagnated.
     let stag_driver = Arc::new(HoldTrackingDriver::default());
-    let (stag_node, stag_slot) =
-        LocalDeviceNode::new(Arc::new(StaticScanner), Arc::clone(&stag_driver));
+    let (stag_node, stag_slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1512, 982, 2.0)),
+        Arc::clone(&stag_driver),
+    );
     stag_slot.publish(keyframe());
     let stag_node = Arc::new(stag_node);
     let stag_model = Router::new().route(
@@ -537,7 +479,10 @@ async fn next_turn_handles_over_32_events_without_channel_deadlock() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_sdk_session_brain_stop_cancels_run_task_without_http_wrapper() {
     let driver = Arc::new(HoldTrackingDriver::default());
-    let (node, slot) = LocalDeviceNode::new(Arc::new(StaticScanner), Arc::clone(&driver));
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1512, 982, 2.0)),
+        Arc::clone(&driver),
+    );
     slot.publish(keyframe());
     let node = Arc::new(node);
 
@@ -639,7 +584,7 @@ mod wave1_failpoints {
             omni_cua_failpoints::fail::cfg(fp_name, action).unwrap();
 
             let (node, slot) = LocalDeviceNode::new(
-                Arc::new(StaticScanner),
+                Arc::new(StaticScanner::macos(1512, 982, 2.0)),
                 Arc::new(HoldTrackingDriver::default()),
             );
             slot.publish(keyframe());
