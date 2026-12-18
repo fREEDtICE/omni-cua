@@ -1,6 +1,5 @@
 use crate::config::WireModelConfig;
 use crate::device_node::{DeviceNode, DeviceNodeError};
-use crate::redact::redact_secrets;
 use crate::remote_node::{RemoteDeviceNode, validate_remote_node_url};
 use crate::session_brain::{SessionBrain, TaskRequest};
 use async_trait::async_trait;
@@ -13,6 +12,7 @@ use axum::{Json, Router};
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::failpoints_enabled;
 use omni_cua_model::OpenAiCompatibleTransport;
+use omni_cua_model::redact_secrets;
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, DeployMode, DeviceEndpoint, NormalizedCoord, PROTOCOL_VERSION,
     ScanRequest, SseEvent,
@@ -437,6 +437,27 @@ async fn scan_session_handler(State(state): State<ApiState>, Path(id): Path<Stri
     }
 }
 
+/// Validates an incoming `AtomOp` batch shared by both HTTP runtime and remote node server.
+pub fn validate_atoms_batch(atoms: &[AtomOp]) -> Result<(), (AtomErrorCode, &'static str)> {
+    if atoms.is_empty() {
+        return Err((
+            AtomErrorCode::InternalError,
+            "atoms batch must not be empty",
+        ));
+    }
+    for atom in atoms {
+        if let AtomOp::PointerMove { x, y, .. } = atom
+            && (NormalizedCoord::new(*x).is_err() || NormalizedCoord::new(*y).is_err())
+        {
+            return Err((
+                AtomErrorCode::InvalidCoordinate,
+                "pointer_move coordinates must be finite values in [0.0, 1.0]",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn execute_atoms_handler(
     State(state): State<ApiState>,
     Path(id): Path<String>,
@@ -449,23 +470,8 @@ async fn execute_atoms_handler(
             format!("session '{id}' not found"),
         );
     };
-    if req.atoms.is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            AtomErrorCode::InternalError,
-            "atoms batch must not be empty".to_string(),
-        );
-    }
-    for atom in &req.atoms {
-        if let AtomOp::PointerMove { x, y, .. } = atom
-            && (NormalizedCoord::new(*x).is_err() || NormalizedCoord::new(*y).is_err())
-        {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                AtomErrorCode::InvalidCoordinate,
-                "pointer_move coordinates must be finite values in [0.0, 1.0]".to_string(),
-            );
-        }
+    if let Err((code, msg)) = validate_atoms_batch(&req.atoms) {
+        return error_response(StatusCode::BAD_REQUEST, code, msg.to_string());
     }
     match session.execute_atoms(req.atoms).await {
         Ok(receipts) => (

@@ -6,13 +6,13 @@
 
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::http_server::DeviceFactoryError;
-use crate::redact::redact_secrets;
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use omni_cua_action::ActionExecError;
 use omni_cua_capture::{CapturedFrame, EncodedFrameImage, LatestFrameImageReader, LatestFrameSlot};
 use omni_cua_failpoints::omni_fail_point_return;
+use omni_cua_model::redact_secrets;
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, DeviceEndpoint, FramePacket, ScanRequest, ScanResult,
     StreamConfig,

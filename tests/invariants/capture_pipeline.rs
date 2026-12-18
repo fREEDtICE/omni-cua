@@ -10,11 +10,11 @@ use omni_cua_capture::{
     BgraFrameProcessor, CaptureError, CapturedFrame, EncodedFrameImage, LatestFrameSlot,
     compute_scaled_dimensions,
 };
+use omni_cua_harness_tests::{DropFlag, GuardedLocalFactory, StaticScanner, make_bgra_frame};
 use omni_cua_model::OpenAiCompatibleTransport;
 use omni_cua_protocol::{
-    AtomOp, CoordSpace, DeployMode, DeviceEndpoint, DeviceProfile, DisplayInfo, FramePacket,
-    ModelConfig, ModelProvider, Rotation, ScanRequest, ScanResult, SseEvent, StreamConfig,
-    TargetOs,
+    AtomOp, CoordSpace, DeployMode, DeviceEndpoint, FramePacket, ModelConfig, ModelProvider,
+    ScanRequest, ScanResult, SseEvent, StreamConfig,
 };
 use omni_cua_runtime::{
     DeviceFactory, DeviceFactoryError, DeviceNode, LocalDeviceNode, SessionBrain, TaskRequest,
@@ -25,29 +25,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
-
-fn make_bgra_frame(
-    width: u32,
-    height: u32,
-    padding_bytes: usize,
-    bgr: [u8; 3],
-) -> (Vec<u8>, usize) {
-    let w = usize::try_from(width).unwrap();
-    let h = usize::try_from(height).unwrap();
-    let stride = w * 4 + padding_bytes;
-    let mut buf = vec![0xAAu8; stride * h];
-    for y in 0..h {
-        let row = y * stride;
-        for x in 0..w {
-            let off = row + x * 4;
-            buf[off] = bgr[0];
-            buf[off + 1] = bgr[1];
-            buf[off + 2] = bgr[2];
-            buf[off + 3] = 0xFF;
-        }
-    }
-    (buf, stride)
-}
 
 fn paint_bgra_rect(
     buf: &mut [u8],
@@ -198,39 +175,6 @@ fn latest_frame_slot_ring_retains_recent_images_under_burst_publish() {
 }
 
 #[derive(Debug)]
-struct DropProbe(Arc<AtomicBool>);
-
-impl Drop for DropProbe {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
-#[derive(Debug)]
-struct StaticMacScanner;
-
-#[async_trait]
-impl SystemScanner for StaticMacScanner {
-    async fn scan(&self, _req: &ScanRequest) -> Result<ScanResult, ScanError> {
-        Ok(ScanResult {
-            profile: DeviceProfile {
-                os: TargetOs::Macos,
-                display: DisplayInfo {
-                    origin: [0, 0],
-                    logical_size: [1280, 720],
-                    physical_size: [2560, 1440],
-                    scale_factor: 2.0,
-                    rotation: Rotation::Deg0,
-                },
-                default_browser: None,
-                foreground: None,
-                installed_apps: vec![],
-            },
-        })
-    }
-}
-
-#[derive(Debug)]
 struct NotifyDriver {
     on_exec: Arc<Notify>,
 }
@@ -288,12 +232,12 @@ async fn multimodal_session_brain_forwards_base64_png_and_preserves_l2_prefix_ac
     let exec_notify = Arc::new(Notify::new());
     let guard_dropped = Arc::new(AtomicBool::new(false));
     let (node, slot) = LocalDeviceNode::new(
-        Arc::new(StaticMacScanner),
+        Arc::new(StaticScanner::macos(1280, 720, 2.0)),
         Arc::new(NotifyDriver {
             on_exec: Arc::clone(&exec_notify),
         }),
     );
-    node.attach_capture_guard(Box::new(DropProbe(Arc::clone(&guard_dropped))));
+    node.attach_capture_guard(Box::new(DropFlag(Arc::clone(&guard_dropped))));
     let slot = Arc::new(slot);
 
     // Produce two distinct real PNG frames through BgraFrameProcessor.
@@ -394,32 +338,11 @@ async fn multimodal_session_brain_forwards_base64_png_and_preserves_l2_prefix_ac
     server.abort();
 }
 
-struct ProbeFactory {
-    dropped: Arc<AtomicBool>,
-}
-
-#[async_trait]
-impl DeviceFactory for ProbeFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        let (node, _slot) = LocalDeviceNode::new(
-            Arc::new(StaticMacScanner),
-            Arc::new(NotifyDriver {
-                on_exec: Arc::new(Notify::new()),
-            }),
-        );
-        node.attach_capture_guard(Box::new(DropProbe(Arc::clone(&self.dropped))));
-        Ok((Arc::new(node), DeployMode::Local))
-    }
-}
-
 #[tokio::test]
 async fn http_delete_session_stops_active_session_and_drops_capture_guard() {
     let dropped = Arc::new(AtomicBool::new(false));
-    let app = build_router(Arc::new(ProbeFactory {
-        dropped: Arc::clone(&dropped),
+    let app = build_router(Arc::new(GuardedLocalFactory {
+        dropped: Some(Arc::clone(&dropped)),
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -496,7 +419,7 @@ impl SystemScanner for BlockingScanProbe {
     async fn scan(&self, req: &ScanRequest) -> Result<ScanResult, ScanError> {
         self.entered.notify_one();
         self.release.notified().await;
-        StaticMacScanner.scan(req).await
+        StaticScanner::macos(1280, 720, 2.0).scan(req).await
     }
 }
 
@@ -522,7 +445,7 @@ impl DeviceFactory for BlockingScanFactory {
             }),
         );
         // Hold `slot` inside the capture guard just like `MacosScreenCapture`.
-        node.attach_capture_guard(Box::new((DropProbe(Arc::clone(&self.dropped)), slot)));
+        node.attach_capture_guard(Box::new((DropFlag(Arc::clone(&self.dropped)), slot)));
         Ok((Arc::new(node), DeployMode::Local))
     }
 }

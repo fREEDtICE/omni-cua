@@ -12,7 +12,6 @@ pub mod config;
 pub mod device_node;
 pub mod http_server;
 pub mod prefix_cache;
-pub mod redact;
 pub mod remote_node;
 pub mod session_brain;
 pub mod sse_guard;
@@ -23,9 +22,10 @@ pub use config::parse_model_config_toml;
 pub use device_node::{DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode};
 pub use http_server::{
     DeviceFactory, DeviceFactoryError, NativeDesktopDeviceFactory, build_router,
+    validate_atoms_batch,
 };
+pub use omni_cua_model::redact_secrets;
 pub use prefix_cache::{AppendOnlySession, PrefixError, SealedPrefix, SessionEntry};
-pub use redact::redact_secrets;
 pub use remote_node::{
     NodeAtomsRequest, NodeAtomsResponse, NodeCreateSessionRequest, NodeCreateSessionResponse,
     NodeErrorBody, NodeErrorKind, NodeFrameEnvelope, RemoteDeviceNode, validate_remote_node_url,

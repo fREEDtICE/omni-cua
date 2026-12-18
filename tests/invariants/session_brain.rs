@@ -4,19 +4,18 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, Sse};
 use axum::routing::post;
 use axum::{Json, Router};
-use futures_util::StreamExt;
 use omni_cua_action::scanner::ScanError;
 use omni_cua_action::{ActionDriver, ActionExecError, SystemScanner};
 use omni_cua_capture::LatestFrameSlot;
+use omni_cua_harness_tests::{
+    FixedDeviceFactory, read_sse_events, spawn_router as spawn_router_with_handle,
+};
 use omni_cua_protocol::{
-    AppInfo, AtomErrorCode, AtomOp, CoordSpace, DeployMode, DeviceEndpoint, DeviceProfile,
-    DisplayInfo, ForegroundInfo, FramePacket, ModelConfig, ModelProvider, RectNorm, Rotation,
-    ScanRequest, ScanResult, SseEvent, TargetOs,
+    AppInfo, AtomErrorCode, AtomOp, CoordSpace, DeviceEndpoint, DeviceProfile, DisplayInfo,
+    ForegroundInfo, FramePacket, ModelConfig, ModelProvider, RectNorm, Rotation, ScanRequest,
+    ScanResult, SseEvent, TargetOs,
 };
-use omni_cua_runtime::{
-    DeviceFactory, DeviceFactoryError, DeviceNode, LocalDeviceNode, build_router,
-    parse_model_config_toml,
-};
+use omni_cua_runtime::{LocalDeviceNode, build_router, parse_model_config_toml};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -97,27 +96,8 @@ impl SystemScanner for TestScanner {
     }
 }
 
-struct FixedDeviceFactory {
-    device: Arc<dyn DeviceNode>,
-}
-
-#[async_trait]
-impl DeviceFactory for FixedDeviceFactory {
-    async fn create_device(
-        &self,
-        _endpoint: &DeviceEndpoint,
-    ) -> Result<(Arc<dyn DeviceNode>, DeployMode), DeviceFactoryError> {
-        Ok((Arc::clone(&self.device), DeployMode::Local))
-    }
-}
-
 async fn spawn_router(router: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    format!("http://{addr}")
+    spawn_router_with_handle(router).await.unwrap().0
 }
 
 fn make_frame(
@@ -139,26 +119,7 @@ fn make_frame(
 
 async fn collect_sse_events(resp: reqwest::Response) -> Vec<(String, SseEvent)> {
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-    let mut current_event = String::new();
-    let mut out = Vec::new();
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.unwrap();
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim_end_matches('\r').to_string();
-            buf.drain(..=pos);
-            if let Some(name) = line.strip_prefix("event:") {
-                current_event = name.trim().to_string();
-            } else if let Some(data) = line.strip_prefix("data:") {
-                let parsed: SseEvent = serde_json::from_str(data.trim()).unwrap();
-                out.push((current_event.clone(), parsed));
-            }
-        }
-    }
-    out
+    read_sse_events(resp).await.unwrap().1
 }
 
 async fn create_session(base_url: &str, model: ModelConfig) -> String {
