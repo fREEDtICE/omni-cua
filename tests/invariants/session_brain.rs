@@ -798,3 +798,127 @@ async fn continuous_30fps_stream_ignores_stale_and_quiet_frames_no_false_stagnat
         events.last()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_vlm_multiline_json_think_isolation_and_static_atom_schema_prompt() {
+    let driver = Arc::new(TestDriver::default());
+    let (node, slot) = LocalDeviceNode::new(Arc::new(TestScanner), Arc::clone(&driver));
+    let slot = Arc::new(slot);
+    slot.publish(make_frame(1, true, 1.0, vec![]));
+
+    let captured_sys_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sys_ref = Arc::clone(&captured_sys_prompts);
+    let slot_bg = Arc::clone(&slot);
+    let turn = Arc::new(AtomicUsize::new(0));
+    let turn_ref = Arc::clone(&turn);
+
+    let vlm_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let sys_ref = Arc::clone(&sys_ref);
+            let slot_bg = Arc::clone(&slot_bg);
+            let turn_ref = Arc::clone(&turn_ref);
+            async move {
+                let sys = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                sys_ref.lock().unwrap().push(sys);
+                let step = turn_ref.fetch_add(1, Ordering::SeqCst);
+                let chunks: Vec<&'static str> = if step == 0 {
+                    vec![
+                        "<think>Let me consider {\"op\":\"key_down\",\"key\":\"shift\"} first.</think>\n",
+                        "I will type Hello and press Enter:\n```json\n{\n",
+                        "  \"atoms\": [\n",
+                        "    {\"op\": \"text_input\", \"text\": \"Hello\"},\n",
+                        "    {\"op\": \"key_down\", \"key\": \"enter\"},\n",
+                        "    {\"op\": \"key_up\", \"key\": \"enter\"}\n",
+                        "  ],\n  \"raw_macro\": \"type_enter\"\n}\n```\n",
+                    ]
+                } else {
+                    vec!["```json\n{\n  \"done\": true,\n  \"summary\": \"sent Hello\"\n}\n```"]
+                };
+                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        let _ = tx.send(Ok(openai_delta(chunk))).await;
+                    }
+                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    if step == 0 {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        slot_bg.publish(make_frame(2, false, 0.25, vec![]));
+                    }
+                });
+                Sse::new(ReceiverStream::new(rx))
+            }
+        }),
+    );
+
+    let model_url = spawn_router(vlm_router).await;
+    let api_url = spawn_router(build_router(Arc::new(FixedDeviceFactory {
+        device: Arc::new(node),
+    })))
+    .await;
+
+    let session_id = create_session(
+        &api_url,
+        ModelConfig {
+            provider: ModelProvider::Deepseek,
+            model: "deepseek-vl".to_string(),
+            base_url: format!("{model_url}/v1"),
+            api_key_env: None,
+            coord_space: CoordSpace::Normalized1000,
+            image_max_long_edge: 1280,
+            stream: true,
+        },
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{api_url}/v1/sessions/{session_id}/tasks"))
+        .json(&json!({ "goal": "send Hello", "max_steps": 4 }))
+        .send()
+        .await
+        .unwrap();
+    let events = collect_sse_events(resp).await;
+    assert!(
+        matches!(
+            events.last().map(|(_, ev)| ev),
+            Some(SseEvent::TaskCompleted { total_steps: 1, .. })
+        ),
+        "expected TaskCompleted after 1 pretty-printed VLM batch, got: {:?}",
+        events.last()
+    );
+
+    // Ensure `<think>` JSON example was NOT executed, while real batch WAS executed.
+    let ops: Vec<&str> = driver
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(omni_cua_protocol::AtomOp::op_name)
+        .collect();
+    assert_eq!(ops, vec!["text_input", "key_down", "key_up"]);
+
+    // Static system prompt must include all 13 AtomOp schemas, KeyCode char syntax, and stay byte-identical.
+    let prompts = captured_sys_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[0], prompts[1],
+        "L2 static prefix must stay byte-identical"
+    );
+    for op in omni_cua_protocol::AtomOp::ALL_OP_NAMES {
+        assert!(
+            prompts[0].contains(op),
+            "static prompt missing AtomOp '{op}'"
+        );
+    }
+    assert!(
+        prompts[0].contains("\\\"char\\\""),
+        "static prompt must document KeyCode::Char schema"
+    );
+    assert!(
+        prompts[0].contains("[0, 1000]"),
+        "static prompt must document Normalized1000 range"
+    );
+}

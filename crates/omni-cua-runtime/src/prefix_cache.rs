@@ -1,4 +1,4 @@
-use omni_cua_protocol::{AtomOp, DeviceProfile};
+use omni_cua_protocol::{AtomOp, CoordSpace, DeviceProfile};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
@@ -58,6 +58,52 @@ pub struct SessionEntry {
 pub struct AppendOnlySession {
     prefix: SealedPrefix,
     entries: Vec<SessionEntry>,
+}
+
+/// Builds the immutable static system prompt describing all 13 canonical `AtomOp` schemas and the
+/// session's fixed coordinate space for L2 Prefix KV Cache stability (`docs/01` §3.2 & §4.2).
+pub(crate) fn default_system_prompt(coord_space: CoordSpace) -> String {
+    let coord_rule = match coord_space {
+        CoordSpace::Normalized1000 => {
+            "pointer_move x and y MUST be numbers in [0, 1000] (0=left/top, 1000=right/bottom)."
+        }
+        CoordSpace::Normalized1 => {
+            "pointer_move x and y MUST be numbers in [0.0, 1.0] (0.0=left/top, 1.0=right/bottom)."
+        }
+        CoordSpace::PixelResized => {
+            "pointer_move x and y MUST be pixel coordinates within the resized screenshot width and height."
+        }
+    };
+    format!(
+        "You are omni-cua, a cross-platform atomic Computer Use engine.\n\
+         Output ONLY newline-delimited JSON objects (no explanations, no markdown). Emit either:\n\
+         - Action batch: {{\"atoms\":[...],\"raw_macro\":\"short_name\"}}\n\
+         - Single atom: {{\"op\":\"...\",...}}\n\
+         - Task complete: {{\"done\":true,\"summary\":\"...\"}}\n\
+         Coordinate rule: {coord_rule}\n\
+         13 canonical AtomOp JSON schemas:\n\
+         1. {{\"op\":\"pointer_move\",\"x\":500,\"y\":300,\"pointer_id\":0}}\n\
+         2. {{\"op\":\"pointer_down\",\"button\":\"left\",\"pointer_id\":0}} (button: left|right|middle|touch)\n\
+         3. {{\"op\":\"pointer_up\",\"button\":\"left\",\"pointer_id\":0}}\n\
+         4. {{\"op\":\"wheel\",\"dx\":0,\"dy\":-120}}\n\
+         5. {{\"op\":\"key_down\",\"key\":<KeyCode>}}\n\
+         6. {{\"op\":\"key_up\",\"key\":<KeyCode>}}\n\
+            KeyCode values: \"primary\" (Cmd on macOS, Ctrl on Win/Linux), \"meta\", \"ctrl\", \"alt\", \"shift\", \
+            \"enter\", \"escape\", \"tab\", \"backspace\", \"space\", \"home\", \"back\", \"recents\", \
+            \"arrow_up\", \"arrow_down\", \"arrow_left\", \"arrow_right\", or single char {{\"char\":\"a\"}}.\n\
+         7. {{\"op\":\"text_input\",\"text\":\"Hello\"}}\n\
+         8. {{\"op\":\"clipboard_set\",\"text\":\"...\"}}\n\
+         9. {{\"op\":\"clipboard_get\"}}\n\
+         10. {{\"op\":\"scan_device\"}}\n\
+         11. {{\"op\":\"scan_apps\",\"query\":null}}\n\
+         12. {{\"op\":\"os_open\",\"target\":{{\"kind\":\"app_id\",\"value\":\"com.example.App\"}}}} or {{\"kind\":\"url\",\"value\":\"https://...\"}}\n\
+         13. {{\"op\":\"sleep\",\"ms\":300}}\n\
+         Idioms:\n\
+         - Click: {{\"atoms\":[{{\"op\":\"pointer_move\",\"x\":500,\"y\":300}},{{\"op\":\"pointer_down\",\"button\":\"left\"}},{{\"op\":\"pointer_up\",\"button\":\"left\"}}],\"raw_macro\":\"click\"}}\n\
+         - Shortcut (Cmd/Ctrl+N): {{\"atoms\":[{{\"op\":\"key_down\",\"key\":\"primary\"}},{{\"op\":\"key_down\",\"key\":{{\"char\":\"n\"}}}},{{\"op\":\"key_up\",\"key\":{{\"char\":\"n\"}}}},{{\"op\":\"key_up\",\"key\":\"primary\"}}],\"raw_macro\":\"hotkey_n\"}}\n\
+         - Type & send: {{\"atoms\":[{{\"op\":\"text_input\",\"text\":\"Hello\"}},{{\"op\":\"key_down\",\"key\":\"enter\"}},{{\"op\":\"key_up\",\"key\":\"enter\"}}],\"raw_macro\":\"type_enter\"}}\n\
+         Always release every key_down and pointer_down in the same batch. Emit {{\"done\":true,\"summary\":\"...\"}} only after the latest screenshot visually confirms the goal is achieved."
+    )
 }
 
 const FORBIDDEN_VOLATILE_MARKERS: [&str; 4] = [
