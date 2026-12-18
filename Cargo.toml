@@ -61,4 +61,5 @@ omni-cua-protocol = { path = "crates/omni-cua-protocol" }
 omni-cua-capture = { path = "crates/omni-cua-capture" }
 omni-cua-action = { path = "crates/omni-cua-action" }
 omni-cua-model = { path = "crates/omni-cua-model" }
+omni-cua-node-server = { path = "crates/omni-cua-node-server" }
 omni-cua-runtime = { path = "crates/omni-cua-runtime" }

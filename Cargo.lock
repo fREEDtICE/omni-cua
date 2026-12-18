@@ -1099,6 +1099,7 @@ dependencies = [
  "omni-cua-capture",
  "omni-cua-failpoints",
  "omni-cua-model",
+ "omni-cua-node-server",
  "omni-cua-protocol",
  "omni-cua-runtime",
  "png",
@@ -1130,9 +1131,15 @@ dependencies = [
 name = "omni-cua-node-server"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "omni-cua-action",
  "omni-cua-failpoints",
  "omni-cua-protocol",
+ "omni-cua-runtime",
  "serde_json",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]
@@ -1149,12 +1156,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
+ "futures-util",
  "hex",
  "omni-cua-action",
  "omni-cua-capture",
  "omni-cua-failpoints",
  "omni-cua-model",
  "omni-cua-protocol",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

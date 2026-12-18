@@ -23,12 +23,15 @@ failpoints = [
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
+futures-util = { workspace = true }
 hex = { workspace = true }
 omni-cua-action = { workspace = true }
 omni-cua-capture = { workspace = true }
 omni-cua-failpoints = { workspace = true }
 omni-cua-model = { workspace = true }
 omni-cua-protocol = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

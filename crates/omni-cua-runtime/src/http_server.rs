@@ -1,6 +1,7 @@
 use crate::config::WireModelConfig;
 use crate::device_node::{DeviceNode, DeviceNodeError};
 use crate::redact::redact_secrets;
+use crate::remote_node::{RemoteDeviceNode, validate_remote_node_url};
 use crate::session_brain::{SessionBrain, TaskRequest};
 use async_trait::async_trait;
 use axum::extract::{Path, State};
@@ -157,7 +158,10 @@ async fn create_macos_local_desktop()
 
 #[derive(Debug, Deserialize)]
 struct CreateSessionRequest {
-    endpoint: DeviceEndpoint,
+    #[serde(default)]
+    endpoint: Option<DeviceEndpoint>,
+    #[serde(default)]
+    remote_node_url: Option<String>,
     model: WireModelConfig,
 }
 
@@ -267,7 +271,34 @@ async fn create_session_handler(
         }
     };
 
-    let (device, deploy_mode) = match state.device_factory.create_device(&req.endpoint).await {
+    let device_res = match (req.remote_node_url, req.endpoint) {
+        (Some(raw_url), maybe_ep) => {
+            let valid_url = match validate_remote_node_url(&raw_url) {
+                Ok(u) => u,
+                Err(msg) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        AtomErrorCode::InternalError,
+                        msg,
+                    );
+                }
+            };
+            let ep = maybe_ep.unwrap_or(DeviceEndpoint::LocalDesktop);
+            RemoteDeviceNode::connect(&valid_url, &ep)
+                .await
+                .map(|node| (Arc::new(node) as Arc<dyn DeviceNode>, DeployMode::Remote))
+        }
+        (None, Some(ep)) => state.device_factory.create_device(&ep).await,
+        (None, None) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                AtomErrorCode::InternalError,
+                "either 'endpoint' or 'remote_node_url' must be provided".to_string(),
+            );
+        }
+    };
+
+    let (device, deploy_mode) = match device_res {
         Ok(pair) => pair,
         Err(DeviceFactoryError::Unsupported { code, message }) => {
             return error_response(StatusCode::NOT_IMPLEMENTED, code, message);

@@ -13,6 +13,7 @@ pub mod device_node;
 pub mod http_server;
 pub mod prefix_cache;
 pub mod redact;
+pub mod remote_node;
 pub mod session_brain;
 pub mod sse_guard;
 pub mod stagnation;
@@ -25,6 +26,10 @@ pub use http_server::{
 };
 pub use prefix_cache::{AppendOnlySession, PrefixError, SealedPrefix, SessionEntry};
 pub use redact::redact_secrets;
+pub use remote_node::{
+    NodeAtomsRequest, NodeAtomsResponse, NodeCreateSessionRequest, NodeCreateSessionResponse,
+    NodeErrorBody, NodeErrorKind, NodeFrameEnvelope, RemoteDeviceNode, validate_remote_node_url,
+};
 pub use session_brain::{SessionBrain, TaskRequest};
 pub use sse_guard::{SseStreamTerminus, run_task_stream_with_terminus};
 pub use stagnation::StagnationGuard;
