@@ -70,6 +70,8 @@ fn sample_profile() -> DeviceProfile {
     DeviceProfile {
         os: TargetOs::Macos,
         display: DisplayInfo {
+            id: Some("display_0".to_string()),
+            is_primary: true,
             origin: [0, 0],
             logical_size: [1512, 982],
             physical_size: [3024, 1964],
@@ -130,6 +132,8 @@ proptest! {
         let phys_w = ((logical_w as f32) * scale).round().max(1.0) as u32;
         let phys_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
         let display = DisplayInfo {
+            id: None,
+            is_primary: origin_x == 0 && origin_y == 0,
             origin: [origin_x, origin_y],
             logical_size: [logical_w, logical_h],
             physical_size: [phys_w, phys_h],
@@ -334,6 +338,8 @@ fn sse_stream_terminus_enforces_single_terminal_and_synthesizes_on_silent_eof() 
 fn coord_mapper_windows_150_dpi_negative_monitor_and_ios_90_deg_exact() {
     // 1. Windows 150% DPI under PER_MONITOR_AWARE_V2: virtual desktop is physical 1920x1080.
     let win_display = DisplayInfo {
+        id: Some("win_primary".to_string()),
+        is_primary: true,
         origin: [0, 0],
         logical_size: [1280, 720],
         physical_size: [1920, 1080],
@@ -358,6 +364,8 @@ fn coord_mapper_windows_150_dpi_negative_monitor_and_ios_90_deg_exact() {
 
     // 2. Negative secondary monitor on the left (-1920..0) alongside primary (0..1920).
     let left_mon = DisplayInfo {
+        id: Some("win_left".to_string()),
+        is_primary: false,
         origin: [-1920, 0],
         logical_size: [1280, 720],
         physical_size: [1920, 1080],
@@ -381,6 +389,8 @@ fn coord_mapper_windows_150_dpi_negative_monitor_and_ios_90_deg_exact() {
 
     // 3. iOS WDA landscape 90°: OS already reports upright 852x393 logical & 2556x1179 physical.
     let ios_landscape = DisplayInfo {
+        id: Some("ios_main".to_string()),
+        is_primary: true,
         origin: [0, 0],
         logical_size: [852, 393],
         physical_size: [2556, 1179],

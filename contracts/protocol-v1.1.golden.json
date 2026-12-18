@@ -103,6 +103,8 @@
           "name": "Safari"
         },
         "display": {
+          "id": "display_0",
+          "is_primary": true,
           "logical_size": [
             1512,
             982

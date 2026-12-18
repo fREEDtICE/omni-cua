@@ -71,6 +71,8 @@ impl SystemScanner for TestScanner {
             profile: DeviceProfile {
                 os: TargetOs::Macos,
                 display: DisplayInfo {
+                    id: Some("display_0".to_string()),
+                    is_primary: true,
                     origin: [0, 0],
                     logical_size: [1512, 982],
                     physical_size: [3024, 1964],

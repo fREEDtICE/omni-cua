@@ -85,7 +85,7 @@ pub(crate) fn list_active_displays() -> Result<Vec<DisplayInfo>, ScanError> {
     let mut out = Vec::with_capacity(ordered.len());
     for id in ordered {
         let display = CGDisplay::new(id);
-        if let Some(info) = display_to_info(&display) {
+        if let Some(info) = display_to_info(&display, id == main_id) {
             out.push(info);
         }
     }
@@ -97,7 +97,7 @@ pub(crate) fn list_active_displays() -> Result<Vec<DisplayInfo>, ScanError> {
     Ok(out)
 }
 
-fn display_to_info(display: &CGDisplay) -> Option<DisplayInfo> {
+fn display_to_info(display: &CGDisplay, is_primary: bool) -> Option<DisplayInfo> {
     let bounds = display.bounds();
     if !bounds.origin.x.is_finite()
         || !bounds.origin.y.is_finite()
@@ -136,6 +136,8 @@ fn display_to_info(display: &CGDisplay) -> Option<DisplayInfo> {
     let rotation = rotation_from_degrees(display.rotation());
 
     Some(DisplayInfo {
+        id: Some(display.id.to_string()),
+        is_primary,
         origin: [origin_x, origin_y],
         logical_size: [logical_w, logical_h],
         physical_size: [phys_w, phys_h],

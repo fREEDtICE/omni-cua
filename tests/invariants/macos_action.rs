@@ -394,6 +394,8 @@ mod macos_host {
 
     fn sample_secondary_display() -> DisplayInfo {
         DisplayInfo {
+            id: Some("display_1".to_string()),
+            is_primary: false,
             origin: [-1920, 0],
             logical_size: [1920, 1080],
             physical_size: [3840, 2160],

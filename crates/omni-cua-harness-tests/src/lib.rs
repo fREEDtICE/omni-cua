@@ -37,6 +37,8 @@ impl StaticScanner {
             profile: DeviceProfile {
                 os: TargetOs::Macos,
                 display: DisplayInfo {
+                    id: Some("display_0".to_string()),
+                    is_primary: true,
                     origin: [0, 0],
                     logical_size: [logical_w, logical_h],
                     physical_size: [phys_w, phys_h],
