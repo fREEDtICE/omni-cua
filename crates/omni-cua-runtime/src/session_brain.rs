@@ -1,5 +1,5 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
-use crate::prefix_cache::AppendOnlySession;
+use crate::prefix_cache::{AppendOnlySession, default_system_prompt};
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
     FrameWaitOutcome, TaskContext, emit_frame_delta, map_device_error, resolve_exact_secrets,
@@ -17,9 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedMutexGuard, mpsc, watch};
 
-const DEFAULT_SYSTEM_PROMPT: &str = "You are omni-cua, a cross-platform atomic Computer Use engine. \
-Emit newline-delimited JSON using only the 13 canonical AtomOp primitives or {\"done\":true,\"summary\":\"...\"}.";
-const DEFAULT_POST_ACTION_SETTLE_MS: u64 = 120;
+const DEFAULT_POST_ACTION_SETTLE_MS: u64 = 300;
 
 fn default_max_steps() -> u32 {
     32
@@ -318,7 +316,8 @@ impl SessionBrain {
             }
         };
 
-        let mut session = match AppendOnlySession::new(DEFAULT_SYSTEM_PROMPT, &scan.profile) {
+        let prompt = default_system_prompt(self.transport.config().coord_space);
+        let mut session = match AppendOnlySession::new(&prompt, &scan.profile) {
             Ok(s) => s,
             Err(err) => {
                 ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())

@@ -18,14 +18,20 @@ enum WireActionLine {
     Single(AtomOp),
 }
 
-/// Incremental newline-delimited JSON parser converting streaming model text deltas
-/// into normalized `ModelEvent`s as soon as each complete line arrives (`E2E-08`).
+/// Incremental JSON-object stream parser converting streaming model text deltas into normalized
+/// `ModelEvent`s as soon as each complete `{...}` arrives (`E2E-08`), while tolerating real-VLM
+/// pretty-printed multi-line JSON, markdown code fences, brief prose, and `<think>...</think>` blocks.
 #[derive(Debug)]
 pub(crate) struct ActionStreamParser {
     coord_space: CoordSpace,
     resized_width: u32,
     resized_height: u32,
-    buffer: String,
+    outside_tail: String,
+    in_think: bool,
+    obj_buf: String,
+    brace_depth: usize,
+    in_string: bool,
+    escaped: bool,
     saw_done: bool,
 }
 
@@ -35,7 +41,12 @@ impl ActionStreamParser {
             coord_space,
             resized_width,
             resized_height,
-            buffer: String::new(),
+            outside_tail: String::new(),
+            in_think: false,
+            obj_buf: String::new(),
+            brace_depth: 0,
+            in_string: false,
+            escaped: false,
             saw_done: false,
         }
     }
@@ -44,38 +55,95 @@ impl ActionStreamParser {
         &mut self,
         delta: &str,
     ) -> Result<Vec<ModelEvent>, ModelTransportError> {
-        self.buffer.push_str(delta);
         let mut events = Vec::new();
-        while let Some(newline_idx) = self.buffer.find('\n') {
-            let line = self.buffer[..newline_idx].to_string();
-            self.buffer.drain(..=newline_idx);
-            if let Some(ev) = self.parse_line(&line)? {
-                events.push(ev);
+        for ch in delta.chars() {
+            if self.brace_depth > 0 {
+                self.push_inside_object(ch, &mut events)?;
+            } else if self.in_think {
+                self.push_outside_tail(ch);
+                if self.outside_tail.ends_with("</think>") {
+                    self.in_think = false;
+                    self.outside_tail.clear();
+                }
+            } else if ch == '{' {
+                self.outside_tail.clear();
+                self.obj_buf.clear();
+                self.obj_buf.push('{');
+                self.brace_depth = 1;
+                self.in_string = false;
+                self.escaped = false;
+            } else {
+                self.push_outside_tail(ch);
+                if self.outside_tail.ends_with("<think>") {
+                    self.in_think = true;
+                    self.outside_tail.clear();
+                }
             }
         }
         Ok(events)
     }
 
     pub(crate) fn finish(&mut self) -> Result<Vec<ModelEvent>, ModelTransportError> {
-        let mut events = Vec::new();
-        let remaining = std::mem::take(&mut self.buffer);
-        if let Some(ev) = self.parse_line(&remaining)? {
-            events.push(ev);
+        if self.brace_depth > 0 {
+            self.obj_buf.clear();
+            self.brace_depth = 0;
+            return Err(ModelTransportError::StreamAborted(
+                "malformed action line from model: unterminated JSON object".to_string(),
+            ));
         }
-        Ok(events)
+        Ok(Vec::new())
     }
 
     pub(crate) fn saw_done(&self) -> bool {
         self.saw_done
     }
 
-    fn parse_line(&mut self, raw_line: &str) -> Result<Option<ModelEvent>, ModelTransportError> {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("```") {
-            return Ok(None);
+    fn push_outside_tail(&mut self, ch: char) {
+        self.outside_tail.push(ch);
+        if self.outside_tail.len() > 32 {
+            let mut boundary = self.outside_tail.len() - 16;
+            while !self.outside_tail.is_char_boundary(boundary) {
+                boundary += 1;
+            }
+            self.outside_tail.drain(..boundary);
         }
+    }
 
-        let parsed: WireActionLine = serde_json::from_str(trimmed).map_err(|err| {
+    fn push_inside_object(
+        &mut self,
+        ch: char,
+        events: &mut Vec<ModelEvent>,
+    ) -> Result<(), ModelTransportError> {
+        self.obj_buf.push(ch);
+        if self.in_string {
+            if self.escaped {
+                self.escaped = false;
+            } else if ch == '\\' {
+                self.escaped = true;
+            } else if ch == '"' {
+                self.in_string = false;
+            }
+            return Ok(());
+        }
+        match ch {
+            '"' => self.in_string = true,
+            '{' => self.brace_depth = self.brace_depth.saturating_add(1),
+            '}' => {
+                self.brace_depth = self.brace_depth.saturating_sub(1);
+                if self.brace_depth == 0 {
+                    let raw = std::mem::take(&mut self.obj_buf);
+                    if let Some(ev) = self.parse_object(&raw)? {
+                        events.push(ev);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn parse_object(&mut self, raw_obj: &str) -> Result<Option<ModelEvent>, ModelTransportError> {
+        let parsed: WireActionLine = serde_json::from_str(raw_obj.trim()).map_err(|err| {
             ModelTransportError::StreamAborted(format!("malformed action line from model: {err}"))
         })?;
 
