@@ -4,7 +4,8 @@ use omni_cua_capture::{
     EncodedFrameImage, FramePerfMetrics, LatestFrameImageReader, LatestFrameSlot,
 };
 use omni_cua_protocol::{
-    AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, StreamConfig,
+    AtomErrorCode, AtomOp, AtomReceipt, DisplayInfo, FramePacket, ScanRequest, ScanResult,
+    StreamConfig,
 };
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -53,12 +54,55 @@ pub trait DeviceNode: Send + Sync {
 
     async fn emergency_stop(&self) -> Result<(), DeviceNodeError>;
 
+    /// Enumerates all active displays on this device node (primary first).
+    async fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError> {
+        let scan = self
+            .scan(ScanRequest {
+                include_installed_apps: false,
+                app_query: None,
+            })
+            .await?;
+        Ok(vec![scan.profile.display])
+    }
+
+    /// Hot-switches the single active capture stream & coordinate mapper to `display_id`.
+    /// Implementations MUST ensure `ActiveState` is clean (zero stuck keys/buttons) before
+    /// changing coordinate frames.
+    async fn select_display(&self, _display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
+        Err(DeviceNodeError::ActionFailed(ActionExecError::Driver {
+            code: AtomErrorCode::UnsupportedOnPlatform,
+            message: "display switching is not supported on this device node".to_string(),
+        }))
+    }
+
+    /// Lightweight on-demand lookup returning the display ID currently hosting `app_id`
+    /// (or the frontmost app window when `app_id` is `None`), if determinable.
+    async fn locate_app_display(
+        &self,
+        _app_id: Option<&str>,
+    ) -> Result<Option<String>, DeviceNodeError> {
+        Ok(None)
+    }
+
     /// Idempotent session teardown: stops resident capture streams off the async runtime thread
     /// before releasing the session so concurrent `Arc` holders never trigger blocking drops on
     /// Tokio worker threads.
     async fn shutdown(&self) {
         let _ = self.emergency_stop().await;
     }
+}
+
+/// Pluggable local single-active display controller attached to [`LocalDeviceNode`].
+#[async_trait]
+pub trait LocalDisplayController: Send + Sync {
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError>;
+    fn active_display(&self) -> DisplayInfo;
+    async fn switch_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError>;
+    async fn locate_app_display(
+        &self,
+        app_id: Option<&str>,
+    ) -> Result<Option<String>, DeviceNodeError>;
+    async fn shutdown(&self);
 }
 
 /// Default in-process zero-copy `DeviceNode` binding `LatestFrameSlot`, `SystemScanner`,
@@ -69,6 +113,8 @@ pub struct LocalDeviceNode<S, D> {
     scanner: Arc<S>,
     runner: BatchRunner<D>,
     capture_guard: Mutex<Option<Box<dyn Send + Sync>>>,
+    display_controller: Mutex<Option<Arc<dyn LocalDisplayController>>>,
+    display_rw: tokio::sync::RwLock<()>,
 }
 
 impl<S: std::fmt::Debug, D: std::fmt::Debug> std::fmt::Debug for LocalDeviceNode<S, D> {
@@ -91,6 +137,8 @@ impl<S: SystemScanner, D: ActionDriver + 'static> LocalDeviceNode<S, D> {
                 scanner,
                 runner: BatchRunner::new(driver),
                 capture_guard: Mutex::new(None),
+                display_controller: Mutex::new(None),
+                display_rw: tokio::sync::RwLock::new(()),
             },
             slot,
         )
@@ -104,6 +152,24 @@ impl<S: SystemScanner, D: ActionDriver + 'static> LocalDeviceNode<S, D> {
             Err(poisoned) => poisoned.into_inner(),
         };
         *slot = Some(guard);
+    }
+
+    /// Attaches a single-active display controller enabling in-place hot-switching, active-display
+    /// profile synchronization, and on-demand window-to-display lookup.
+    pub fn attach_display_controller(&self, controller: Arc<dyn LocalDisplayController>) {
+        let mut slot = match self.display_controller.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(controller);
+    }
+
+    fn current_display_controller(&self) -> Option<Arc<dyn LocalDisplayController>> {
+        let slot = match self.display_controller.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.clone()
     }
 
     pub async fn is_action_state_clean(&self) -> bool {
@@ -126,13 +192,19 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
     }
 
     async fn scan(&self, req: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
-        self.scanner
+        let mut result = self
+            .scanner
             .scan(&req)
             .await
-            .map_err(|e| DeviceNodeError::ScanFailed(e.to_string()))
+            .map_err(|e| DeviceNodeError::ScanFailed(e.to_string()))?;
+        if let Some(controller) = self.current_display_controller() {
+            result.profile.display = controller.active_display();
+        }
+        Ok(result)
     }
 
     async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        let _read = self.display_rw.read().await;
         self.runner
             .execute_batch(&batch)
             .await
@@ -144,8 +216,67 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
         Ok(())
     }
 
+    async fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError> {
+        if let Some(controller) = self.current_display_controller() {
+            return controller.list_displays();
+        }
+        let scan = self
+            .scan(ScanRequest {
+                include_installed_apps: false,
+                app_query: None,
+            })
+            .await?;
+        Ok(vec![scan.profile.display])
+    }
+
+    async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
+        let trimmed = display_id.trim();
+        if trimmed.is_empty() {
+            return Err(DeviceNodeError::ActionFailed(ActionExecError::Driver {
+                code: AtomErrorCode::InvalidCoordinate,
+                message: "display_id must not be empty".to_string(),
+            }));
+        }
+        let Some(controller) = self.current_display_controller() else {
+            return Err(DeviceNodeError::ActionFailed(ActionExecError::Driver {
+                code: AtomErrorCode::UnsupportedOnPlatform,
+                message: "display switching is not supported on this device node".to_string(),
+            }));
+        };
+        let active = controller.active_display();
+        if active.id.as_deref() == Some(trimmed) {
+            return Ok(active);
+        }
+        // Abort any in-flight `execute_atoms` first, then acquire the exclusive display write lock
+        // and re-verify zero held keys/buttons before mutating coordinate frames.
+        self.runner.emergency_stop().await;
+        let _write = self.display_rw.write().await;
+        self.runner.emergency_stop().await;
+        controller.switch_display(trimmed).await
+    }
+
+    async fn locate_app_display(
+        &self,
+        app_id: Option<&str>,
+    ) -> Result<Option<String>, DeviceNodeError> {
+        if let Some(controller) = self.current_display_controller() {
+            return controller.locate_app_display(app_id).await;
+        }
+        Ok(None)
+    }
+
     async fn shutdown(&self) {
         self.runner.emergency_stop().await;
+        let controller = {
+            let mut slot = match self.display_controller.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.take()
+        };
+        if let Some(controller) = controller {
+            controller.shutdown().await;
+        }
         let guard = {
             let mut slot = match self.capture_guard.lock() {
                 Ok(g) => g,

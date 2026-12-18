@@ -18,7 +18,8 @@ use omni_cua_protocol::{
 use omni_cua_runtime::{
     DeviceFactory, DeviceFactoryError, DeviceNode, DeviceNodeError, NativeDesktopDeviceFactory,
     NodeAtomsRequest, NodeAtomsResponse, NodeCreateSessionRequest, NodeCreateSessionResponse,
-    NodeErrorBody, NodeErrorKind, NodeFrameEnvelope, validate_atoms_batch,
+    NodeDisplaySelectRequest, NodeDisplaysResponse, NodeErrorBody, NodeErrorKind,
+    NodeFrameEnvelope, NodeLocateDisplayRequest, NodeLocateDisplayResponse, validate_atoms_batch,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -72,6 +73,18 @@ fn build_node_router_with_state(state: NodeServerState) -> Router {
         .route("/node/v1/sessions", post(create_session_handler))
         .route("/node/v1/sessions/{id}", delete(delete_session_handler))
         .route("/node/v1/sessions/{id}/scan", post(scan_handler))
+        .route(
+            "/node/v1/sessions/{id}/displays",
+            get(list_displays_handler),
+        )
+        .route(
+            "/node/v1/sessions/{id}/display",
+            post(select_display_handler),
+        )
+        .route(
+            "/node/v1/sessions/{id}/locate-display",
+            post(locate_display_handler),
+        )
         .route("/node/v1/sessions/{id}/atoms", post(execute_atoms_handler))
         .route("/node/v1/sessions/{id}/stop", post(emergency_stop_handler))
         .route(
@@ -260,6 +273,77 @@ async fn scan_handler(
     };
     match hosted.device.scan(req).await {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(err) => device_node_error_response(&err),
+    }
+}
+
+async fn list_displays_handler(
+    State(state): State<NodeServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(hosted) = lookup_session(&state, &id).await else {
+        return not_found_response(&id);
+    };
+    match hosted.device.list_displays().await {
+        Ok(displays) => (StatusCode::OK, Json(NodeDisplaysResponse { displays })).into_response(),
+        Err(err) => device_node_error_response(&err),
+    }
+}
+
+async fn select_display_handler(
+    State(state): State<NodeServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<NodeDisplaySelectRequest>,
+) -> Response {
+    let Some(hosted) = lookup_session(&state, &id).await else {
+        return not_found_response(&id);
+    };
+    let mut closed_rx = hosted.closed_tx.subscribe();
+    if *closed_rx.borrow() {
+        return not_found_response(&id);
+    }
+    let res = tokio::select! {
+        biased;
+        _ = async {
+            while !*closed_rx.borrow() {
+                if closed_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            return node_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                NodeErrorKind::Disconnected,
+                AtomErrorCode::DeviceDisconnected,
+                "remote node session closed during display switch".to_string(),
+            );
+        }
+        res = hosted.device.select_display(&req.display_id) => res,
+    };
+    match res {
+        Ok(display) => (StatusCode::OK, Json(display)).into_response(),
+        Err(err) => device_node_error_response(&err),
+    }
+}
+
+async fn locate_display_handler(
+    State(state): State<NodeServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<NodeLocateDisplayRequest>,
+) -> Response {
+    let Some(hosted) = lookup_session(&state, &id).await else {
+        return not_found_response(&id);
+    };
+    match hosted
+        .device
+        .locate_app_display(req.app_id.as_deref())
+        .await
+    {
+        Ok(display_id) => (
+            StatusCode::OK,
+            Json(NodeLocateDisplayResponse { display_id }),
+        )
+            .into_response(),
         Err(err) => device_node_error_response(&err),
     }
 }

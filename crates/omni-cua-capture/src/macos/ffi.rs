@@ -28,17 +28,110 @@ use objc2_screen_capture_kit::{
     SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
 };
 use omni_cua_protocol::StreamConfig;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Debug)]
+struct CaptureControlState {
+    stopped: bool,
+    pending_switch: Option<(u32, mpsc::SyncSender<Result<(), CaptureError>>)>,
+}
+
+#[derive(Debug)]
+struct CaptureControl {
+    state: Mutex<CaptureControlState>,
+    cvar: Condvar,
+}
+
+impl CaptureControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CaptureControlState {
+                stopped: false,
+                pending_switch: None,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn request_stop(&self) {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        st.stopped = true;
+        // Dropping any pending reply sender immediately wakes waiting callers with Disconnected.
+        let _ = st.pending_switch.take();
+        self.cvar.notify_all();
+    }
+
+    fn request_switch(
+        &self,
+        display_id: u32,
+    ) -> Result<mpsc::Receiver<Result<(), CaptureError>>, CaptureError> {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if st.stopped {
+            return Err(CaptureError::Disconnected(
+                "capture stream is already stopped".to_string(),
+            ));
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), CaptureError>>(1);
+        st.pending_switch = Some((display_id, reply_tx));
+        self.cvar.notify_all();
+        Ok(reply_rx)
+    }
+
+    fn wait_next_switch(&self) -> Option<(u32, mpsc::SyncSender<Result<(), CaptureError>>)> {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if st.stopped {
+                let _ = st.pending_switch.take();
+                return None;
+            }
+            if let Some(req) = st.pending_switch.take() {
+                return Some(req);
+            }
+            st = match self.cvar.wait(st) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+}
+
+struct SuppressFramesGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> SuppressFramesGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self { flag }
+    }
+}
+
+impl Drop for SuppressFramesGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
 struct OutputIvars {
     processor: Mutex<BgraFrameProcessor>,
     slot: Arc<LatestFrameSlot>,
     started_at: Instant,
-    stop_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+    control: Arc<CaptureControl>,
+    suppress_frames: AtomicBool,
 }
 
 define_class!(
@@ -95,27 +188,39 @@ impl CaptureOutputDelegate {
         stream_config: StreamConfig,
         encoding: FrameEncoding,
         slot: Arc<LatestFrameSlot>,
-        stop_tx: mpsc::SyncSender<()>,
+        control: Arc<CaptureControl>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             processor: Mutex::new(BgraFrameProcessor::with_encoding(stream_config, encoding)),
             slot,
             started_at: Instant::now(),
-            stop_tx: Mutex::new(Some(stop_tx)),
+            control,
+            suppress_frames: AtomicBool::new(false),
         });
         // SAFETY: `NSObject::init` is the designated initializer for our `NSObject` subclass.
         unsafe { msg_send![super(this), init] }
     }
 
+    fn reset_for_display_switch(&self) {
+        let mut proc_guard = match self.ivars().processor.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        proc_guard.reset_for_display_switch();
+    }
+
+    fn suppress_frames_guard(&self) -> SuppressFramesGuard<'_> {
+        SuppressFramesGuard::new(&self.ivars().suppress_frames)
+    }
+
     fn signal_disconnect(&self) {
-        if let Ok(mut guard) = self.ivars().stop_tx.lock()
-            && let Some(tx) = guard.take()
-        {
-            let _ = tx.try_send(());
-        }
+        self.ivars().control.request_stop();
     }
 
     fn handle_screen_sample(&self, sample_buffer: &CMSampleBuffer) {
+        if self.ivars().suppress_frames.load(Ordering::SeqCst) {
+            return;
+        }
         // SAFETY: `sample_buffer` is a valid `CMSampleBuffer` reference provided by
         // `ScreenCaptureKit` for the duration of this delegate callback.
         let is_valid = unsafe { sample_buffer.is_valid() };
@@ -191,8 +296,8 @@ pub(crate) fn is_screen_capture_authorized() -> bool {
 /// downstream `FrameReceiver` subscribers observe stream closure immediately.
 #[derive(Debug)]
 pub struct MacosScreenCapture {
-    stop_tx: Option<mpsc::SyncSender<()>>,
-    join_handle: Option<std::thread::JoinHandle<()>>,
+    control: Arc<CaptureControl>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl MacosScreenCapture {
@@ -213,6 +318,17 @@ impl MacosScreenCapture {
         config: StreamConfig,
         encoding: FrameEncoding,
     ) -> Result<Self, CaptureError> {
+        Self::start_for_display_with_encoding(slot, config, encoding, None)
+    }
+
+    /// Starts a resident hardware `ScreenCaptureKit` stream targeting `target_display_id`
+    /// (`None` selects the macOS primary display) using the requested [`FrameEncoding`].
+    pub fn start_for_display_with_encoding(
+        slot: LatestFrameSlot,
+        config: StreamConfig,
+        encoding: FrameEncoding,
+        target_display_id: Option<u32>,
+    ) -> Result<Self, CaptureError> {
         if !is_screen_capture_authorized() {
             return Err(CaptureError::PermissionDenied(
                 "macOS Screen Recording permission is required \
@@ -220,13 +336,33 @@ impl MacosScreenCapture {
                     .to_string(),
             ));
         }
-        match Self::start_once(slot, config.clone(), encoding) {
+        match Self::start_once(slot, config.clone(), encoding, target_display_id) {
             Ok(cap) => Ok(cap),
             Err((CaptureError::Unavailable(_), Some(returned_slot))) => {
                 std::thread::sleep(Duration::from_millis(250));
-                Self::start_once(returned_slot, config, encoding).map_err(|(e, _)| e)
+                Self::start_once(returned_slot, config, encoding, target_display_id)
+                    .map_err(|(e, _)| e)
             }
             Err((err, _)) => Err(err),
+        }
+    }
+
+    /// In-place hot-switches this single active `SCStream` to `display_id` via
+    /// `updateContentFilter` + `updateConfiguration`, resetting the L1 diff gate so the new
+    /// display immediately emits a fresh keyframe without tearing down the session.
+    pub fn switch_display(&self, display_id: u32) -> Result<(), CaptureError> {
+        let reply_rx = self.control.request_switch(display_id)?;
+        let switch_timeout = STARTUP_TIMEOUT
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(1));
+        match reply_rx.recv_timeout(switch_timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CaptureError::Disconnected(
+                "macOS capture stream stopped or superseded during display switch".to_string(),
+            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(CaptureError::Unavailable(format!(
+                "timed out hot-switching macOS capture stream to display {display_id}"
+            ))),
         }
     }
 
@@ -234,16 +370,24 @@ impl MacosScreenCapture {
         slot: LatestFrameSlot,
         config: StreamConfig,
         encoding: FrameEncoding,
+        target_display_id: Option<u32>,
     ) -> Result<Self, (CaptureError, Option<LatestFrameSlot>)> {
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<Result<(), (CaptureError, Option<LatestFrameSlot>)>>(1);
-        let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
-        let delegate_stop_tx = stop_tx.clone();
+        let control = Arc::new(CaptureControl::new());
+        let manager_control = Arc::clone(&control);
 
         let join_handle = std::thread::Builder::new()
             .name("omni-cua-macos-capture".to_string())
             .spawn(move || {
-                run_capture_manager(slot, config, encoding, ready_tx, delegate_stop_tx, stop_rx);
+                run_capture_manager(
+                    slot,
+                    config,
+                    encoding,
+                    target_display_id,
+                    ready_tx,
+                    manager_control,
+                );
             })
             .map_err(|err| {
                 (
@@ -260,15 +404,15 @@ impl MacosScreenCapture {
             .saturating_add(Duration::from_secs(2));
         match ready_rx.recv_timeout(outer_timeout) {
             Ok(Ok(())) => Ok(Self {
-                stop_tx: Some(stop_tx),
-                join_handle: Some(join_handle),
+                control,
+                join_handle: Mutex::new(Some(join_handle)),
             }),
             Ok(Err((err, maybe_slot))) => {
                 let _ = join_handle.join();
                 Err((err, maybe_slot))
             }
             Err(_) => {
-                let _ = stop_tx.try_send(());
+                control.request_stop();
                 Err((
                     CaptureError::Unavailable(
                         "timed out starting macOS ScreenCaptureKit stream".to_string(),
@@ -280,15 +424,22 @@ impl MacosScreenCapture {
     }
 
     /// Stops the active capture stream and waits for clean teardown.
-    pub fn stop(mut self) {
-        self.stop_inner();
+    pub fn stop(self) {
+        self.stop_in_place();
     }
 
-    fn stop_inner(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.try_send(());
-        }
-        if let Some(handle) = self.join_handle.take() {
+    /// Idempotent `&self` teardown: infallibly signals stop (never blocked by queued switches)
+    /// and waits for the manager thread to stop `SCStream` and exit.
+    pub fn stop_in_place(&self) {
+        self.control.request_stop();
+        let handle = {
+            let mut guard = match self.join_handle.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
@@ -296,11 +447,13 @@ impl MacosScreenCapture {
 
 impl Drop for MacosScreenCapture {
     fn drop(&mut self) {
-        self.stop_inner();
+        self.stop_in_place();
     }
 }
 
-fn fetch_shareable_display() -> Result<Retained<SCDisplay>, CaptureError> {
+fn fetch_shareable_display(
+    target_display_id: Option<u32>,
+) -> Result<Retained<SCDisplay>, CaptureError> {
     let (tx, rx) = mpsc::sync_channel::<Result<Retained<SCDisplay>, CaptureError>>(1);
     let tx_cell = Mutex::new(Some(tx));
     let main_id = CGMainDisplayID();
@@ -320,19 +473,23 @@ fn fetch_shareable_display() -> Result<Retained<SCDisplay>, CaptureError> {
             // SAFETY: `content` is verified non-null and valid for the callback duration.
             let displays = unsafe { (&*content).displays() };
             let mut chosen: Option<Retained<SCDisplay>> = None;
+            let wanted_id = target_display_id.unwrap_or(main_id);
             for idx in 0..displays.count() {
                 let d = displays.objectAtIndex(idx);
                 // SAFETY: `d` is a valid retained `SCDisplay` from the shareable content array.
-                if unsafe { d.displayID() } == main_id {
+                if unsafe { d.displayID() } == wanted_id {
                     chosen = Some(d);
                     break;
                 }
-                if chosen.is_none() {
+                if target_display_id.is_none() && chosen.is_none() {
                     chosen = Some(d);
                 }
             }
-            chosen.ok_or_else(|| {
-                CaptureError::Unavailable("no shareable macOS display found".to_string())
+            chosen.ok_or_else(|| match target_display_id {
+                Some(id) => {
+                    CaptureError::Unavailable(format!("shareable macOS display {id} not found"))
+                }
+                None => CaptureError::Unavailable("no shareable macOS display found".to_string()),
             })
         };
 
@@ -357,22 +514,10 @@ fn fetch_shareable_display() -> Result<Retained<SCDisplay>, CaptureError> {
     })?
 }
 
-fn run_capture_manager(
-    slot: LatestFrameSlot,
-    config: StreamConfig,
-    encoding: FrameEncoding,
-    ready_tx: mpsc::SyncSender<Result<(), (CaptureError, Option<LatestFrameSlot>)>>,
-    delegate_stop_tx: mpsc::SyncSender<()>,
-    stop_rx: mpsc::Receiver<()>,
-) {
-    let display = match fetch_shareable_display() {
-        Ok(d) => d,
-        Err(err) => {
-            let _ = ready_tx.send(Err((err, Some(slot))));
-            return;
-        }
-    };
-
+fn build_filter_and_config(
+    display: &SCDisplay,
+    config: &StreamConfig,
+) -> (Retained<SCContentFilter>, Retained<SCStreamConfiguration>) {
     // SAFETY: `display` is a valid retained `SCDisplay` returned by `SCShareableContent`.
     let (src_w, src_h) = unsafe {
         let w = u32::try_from(display.width()).unwrap_or(1280).max(1);
@@ -402,14 +547,106 @@ fn run_capture_manager(
     let filter = unsafe {
         SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
-            &display,
+            display,
             &empty_windows,
         )
     };
+    (filter, sc_config)
+}
+
+fn run_completion_op<F>(op_name: &str, invoke: F) -> Result<(), CaptureError>
+where
+    F: FnOnce(&RcBlock<dyn Fn(*mut NSError)>),
+{
+    let (tx, rx) = mpsc::sync_channel::<Result<(), CaptureError>>(1);
+    let cell = Mutex::new(Some(tx));
+    let label = op_name.to_string();
+    let block = RcBlock::new(move |err: *mut NSError| {
+        let res = if err.is_null() {
+            Ok(())
+        } else {
+            // SAFETY: `err` is verified non-null and valid for the callback duration.
+            let desc = unsafe { (&*err).localizedDescription().to_string() };
+            Err(CaptureError::Unavailable(format!(
+                "SCStream {label} failed: {desc}"
+            )))
+        };
+        if let Ok(mut guard) = cell.lock()
+            && let Some(sender) = guard.take()
+        {
+            let _ = sender.send(res);
+        }
+    });
+    invoke(&block);
+    rx.recv_timeout(STARTUP_TIMEOUT).map_err(|_| {
+        CaptureError::Unavailable(format!(
+            "timed out waiting for SCStream {op_name} completion"
+        ))
+    })?
+}
+
+fn apply_display_switch(
+    stream: &SCStream,
+    delegate: &CaptureOutputDelegate,
+    queue: &DispatchQueue,
+    config: &StreamConfig,
+    display_id: u32,
+) -> Result<(), CaptureError> {
+    let display = fetch_shareable_display(Some(display_id))?;
+    let (new_filter, new_cfg) = build_filter_and_config(&display, config);
+    // Suppress outgoing frames across filter + config transition so neither trailing old-display
+    // frames nor stretched intermediate-aspect frames leak into LatestFrameSlot.
+    let _suppress = delegate.suppress_frames_guard();
+    run_completion_op("updateContentFilter", |block| {
+        // SAFETY: `stream`, `new_filter`, and `block` are valid Objective-C objects.
+        unsafe {
+            stream.updateContentFilter_completionHandler(&new_filter, Some(block));
+        }
+    })?;
+    if let Err(err) = run_completion_op("updateConfiguration", |block| {
+        // SAFETY: `stream`, `new_cfg`, and `block` are valid Objective-C objects.
+        unsafe {
+            stream.updateConfiguration_completionHandler(&new_cfg, Some(block));
+        }
+    }) {
+        // Filter already moved to the target display while configuration failed: stop the stream
+        // fail-closed so capture and action driver can never silently operate on split displays.
+        delegate.signal_disconnect();
+        return Err(CaptureError::Disconnected(format!(
+            "capture stopped after partial display switch failure: {err}"
+        )));
+    }
+    // Drain any queued pre-switch frames on the serial GCD queue, then reset L1 reference so the
+    // very first frame of the newly active display emits as a fresh keyframe.
+    queue.exec_sync(|| {});
+    delegate.reset_for_display_switch();
+    Ok(())
+}
+
+fn run_capture_manager(
+    slot: LatestFrameSlot,
+    config: StreamConfig,
+    encoding: FrameEncoding,
+    target_display_id: Option<u32>,
+    ready_tx: mpsc::SyncSender<Result<(), (CaptureError, Option<LatestFrameSlot>)>>,
+    control: Arc<CaptureControl>,
+) {
+    let display = match fetch_shareable_display(target_display_id) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = ready_tx.send(Err((err, Some(slot))));
+            return;
+        }
+    };
+    let (filter, sc_config) = build_filter_and_config(&display, &config);
 
     let slot_arc = Arc::new(slot);
-    let delegate =
-        CaptureOutputDelegate::new(config, encoding, Arc::clone(&slot_arc), delegate_stop_tx);
+    let delegate = CaptureOutputDelegate::new(
+        config.clone(),
+        encoding,
+        Arc::clone(&slot_arc),
+        Arc::clone(&control),
+    );
     let delegate_proto = ProtocolObject::from_ref(&*delegate);
     // SAFETY: `filter`, `sc_config`, and `delegate_proto` are valid Objective-C objects;
     // `delegate` stays retained for the full lifetime of `stream` below.
@@ -446,59 +683,29 @@ fn run_capture_manager(
         return;
     }
 
-    let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), CaptureError>>(1);
-    let start_cell = Mutex::new(Some(start_tx));
-    let start_block = RcBlock::new(move |err: *mut NSError| {
-        let res = if err.is_null() {
-            Ok(())
-        } else {
-            // SAFETY: `err` is verified non-null and valid for the callback duration.
-            let desc = unsafe { (&*err).localizedDescription().to_string() };
-            Err(CaptureError::Unavailable(format!(
-                "SCStream startCapture failed: {desc}"
-            )))
-        };
-        if let Ok(mut guard) = start_cell.lock()
-            && let Some(sender) = guard.take()
-        {
-            let _ = sender.send(res);
+    match run_completion_op("startCapture", |block| {
+        // SAFETY: `block` is a valid `RcBlock` retained by `ScreenCaptureKit` until completion.
+        unsafe {
+            stream.startCaptureWithCompletionHandler(Some(block));
         }
-    });
-
-    // SAFETY: `start_block` is a valid `RcBlock` retained by `ScreenCaptureKit` until completion.
-    unsafe {
-        stream.startCaptureWithCompletionHandler(Some(&start_block));
-    }
-
-    match start_rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(Ok(())) => {
+    }) {
+        Ok(()) => {
             let _ = ready_tx.send(Ok(()));
         }
-        Ok(Err(err)) => {
-            detach_stream_output(&stream, output_proto, &queue);
+        Err(err) => {
+            stop_stream_gracefully(&stream, output_proto, &queue);
             drop(stream);
             drop(delegate);
             let returned = Arc::try_unwrap(slot_arc).ok();
             let _ = ready_tx.send(Err((err, returned)));
             return;
         }
-        Err(_) => {
-            stop_stream_gracefully(&stream, output_proto, &queue);
-            drop(stream);
-            drop(delegate);
-            let returned = Arc::try_unwrap(slot_arc).ok();
-            let _ = ready_tx.send(Err((
-                CaptureError::Unavailable(
-                    "timed out waiting for SCStream startCapture completion".to_string(),
-                ),
-                returned,
-            )));
-            return;
-        }
     }
 
-    // Keep stream alive until caller calls `stop()` / `Drop` or delegate reports disconnect.
-    let _ = stop_rx.recv();
+    while let Some((display_id, reply)) = control.wait_next_switch() {
+        let res = apply_display_switch(&stream, &delegate, &queue, &config, display_id);
+        let _ = reply.send(res);
+    }
     stop_stream_gracefully(&stream, output_proto, &queue);
 }
 

@@ -61,6 +61,10 @@ struct McpCreateSessionArgs {
     endpoint: Option<DeviceEndpoint>,
     #[serde(default)]
     remote_node_url: Option<String>,
+    #[serde(default)]
+    display_id: Option<String>,
+    #[serde(default = "default_true")]
+    auto_follow_display: bool,
     model: WireModelConfig,
 }
 
@@ -393,14 +397,19 @@ async fn tool_create_session(state: &McpState, args: McpCreateSessionArgs) -> Va
         ) => return tool_err(code, &redact_secrets(&message, &[])),
     };
 
+    if let Some(display_id) = args.display_id.as_deref()
+        && let Err(err) = device.select_display(display_id).await
+    {
+        device.shutdown().await;
+        return device_tool_err(&err);
+    }
+
     let id_num = state.next_id.fetch_add(1, Ordering::Relaxed);
     let session_id = format!("sess_{id_num:06}");
-    let brain = Arc::new(SessionBrain::new(
-        session_id.clone(),
-        deploy_mode,
-        device,
-        transport,
-    ));
+    let brain = Arc::new(
+        SessionBrain::new(session_id.clone(), deploy_mode, device, transport)
+            .with_auto_follow_display(args.auto_follow_display),
+    );
 
     let rejected_by_shutdown = {
         let mut map = state.sessions.write().await;
@@ -433,8 +442,17 @@ async fn tool_scan_device(state: &McpState, args: McpScanArgs) -> Value {
         include_installed_apps: args.include_installed_apps,
         app_query: args.app_query,
     };
+    let displays = session.list_displays().await.ok();
     match session.scan(req).await {
-        Ok(result) => tool_ok(serde_json::to_value(result).unwrap_or_else(|_| json!({}))),
+        Ok(result) => {
+            let mut val = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+            if let (Some(obj), Some(ds)) = (val.as_object_mut(), displays)
+                && let Ok(ds_val) = serde_json::to_value(ds)
+            {
+                obj.insert("displays".to_string(), ds_val);
+            }
+            tool_ok(val)
+        }
         Err(err) => device_tool_err(&err),
     }
 }
@@ -611,6 +629,8 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "endpoint": { "type": "object" },
                     "remote_node_url": { "type": "string" },
+                    "display_id": { "type": "string" },
+                    "auto_follow_display": { "type": "boolean" },
                     "model": { "type": "object" }
                 }
             }

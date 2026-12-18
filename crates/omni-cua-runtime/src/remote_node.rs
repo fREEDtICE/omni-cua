@@ -14,8 +14,8 @@ use omni_cua_capture::{CapturedFrame, EncodedFrameImage, LatestFrameImageReader,
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::redact_secrets;
 use omni_cua_protocol::{
-    AtomErrorCode, AtomOp, AtomReceipt, DeviceEndpoint, FramePacket, ScanRequest, ScanResult,
-    StreamConfig,
+    AtomErrorCode, AtomOp, AtomReceipt, DeviceEndpoint, DisplayInfo, FramePacket, ScanRequest,
+    ScanResult, StreamConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +50,32 @@ pub struct NodeAtomsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeAtomsResponse {
     pub receipts: Vec<AtomReceipt>,
+}
+
+/// Response body for `GET /node/v1/sessions/{id}/displays`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDisplaysResponse {
+    pub displays: Vec<DisplayInfo>,
+}
+
+/// Request body for `POST /node/v1/sessions/{id}/display`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDisplaySelectRequest {
+    pub display_id: String,
+}
+
+/// Request body for `POST /node/v1/sessions/{id}/locate-display`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeLocateDisplayRequest {
+    #[serde(default)]
+    pub app_id: Option<String>,
+}
+
+/// Response body for `POST /node/v1/sessions/{id}/locate-display`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeLocateDisplayResponse {
+    #[serde(default)]
+    pub display_id: Option<String>,
 }
 
 /// SSE `event: frame` payload emitted by `POST /node/v1/sessions/{id}/frames`.
@@ -392,6 +418,71 @@ impl DeviceNode for RemoteDeviceNode {
             return Err(parse_node_error(status, resp).await);
         }
         Ok(())
+    }
+
+    async fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError> {
+        let resp = self
+            .client
+            .get(self.session_url("/displays"))
+            .timeout(SCAN_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| disconnected_err("list_displays", &err))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(parse_node_error(status, resp).await);
+        }
+        let body: NodeDisplaysResponse = resp.json().await.map_err(|err| {
+            DeviceNodeError::ScanFailed(format!("invalid remote displays JSON: {err}"))
+        })?;
+        Ok(body.displays)
+    }
+
+    async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
+        let resp = self
+            .client
+            .post(self.session_url("/display"))
+            .timeout(SCAN_TIMEOUT)
+            .json(&NodeDisplaySelectRequest {
+                display_id: display_id.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|err| disconnected_err("select_display", &err))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(parse_node_error(status, resp).await);
+        }
+        resp.json::<DisplayInfo>()
+            .await
+            .map_err(|err| DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: format!("malformed remote display response: {err}"),
+            })
+    }
+
+    async fn locate_app_display(
+        &self,
+        app_id: Option<&str>,
+    ) -> Result<Option<String>, DeviceNodeError> {
+        let resp = self
+            .client
+            .post(self.session_url("/locate-display"))
+            .timeout(SCAN_TIMEOUT)
+            .json(&NodeLocateDisplayRequest {
+                app_id: app_id.map(ToOwned::to_owned),
+            })
+            .send()
+            .await
+            .map_err(|err| disconnected_err("locate_app_display", &err))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(parse_node_error(status, resp).await);
+        }
+        let body: NodeLocateDisplayResponse = resp.json().await.map_err(|err| {
+            DeviceNodeError::ScanFailed(format!("invalid remote locate-display JSON: {err}"))
+        })?;
+        Ok(body.display_id)
     }
 
     async fn shutdown(&self) {

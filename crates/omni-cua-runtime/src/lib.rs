@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod device_node;
+mod display_switch;
 pub mod http_server;
 pub mod mcp_server;
 pub mod perf_trace;
@@ -21,7 +22,9 @@ pub mod stagnation;
 mod task_context;
 
 pub use config::parse_model_config_toml;
-pub use device_node::{DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode};
+pub use device_node::{
+    DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode, LocalDisplayController,
+};
 pub use http_server::{
     DeviceFactory, DeviceFactoryError, NativeDesktopDeviceFactory, build_router,
     validate_atoms_batch,
@@ -32,7 +35,9 @@ pub use perf_trace::{PERF_TRACE_ENV, PerfTracer};
 pub use prefix_cache::{AppendOnlySession, PrefixError, SealedPrefix, SessionEntry};
 pub use remote_node::{
     NodeAtomsRequest, NodeAtomsResponse, NodeCreateSessionRequest, NodeCreateSessionResponse,
-    NodeErrorBody, NodeErrorKind, NodeFrameEnvelope, RemoteDeviceNode, validate_remote_node_url,
+    NodeDisplaySelectRequest, NodeDisplaysResponse, NodeErrorBody, NodeErrorKind,
+    NodeFrameEnvelope, NodeLocateDisplayRequest, NodeLocateDisplayResponse, RemoteDeviceNode,
+    validate_remote_node_url,
 };
 pub use session_brain::{SessionBrain, TaskRequest};
 pub use sse_guard::{SseStreamTerminus, run_task_stream_with_terminus};

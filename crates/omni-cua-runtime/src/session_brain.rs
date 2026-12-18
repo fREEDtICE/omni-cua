@@ -1,29 +1,25 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
+use crate::display_switch::observe_post_turn_delta;
 use crate::perf_trace::PerfTracer;
 use crate::prefix_cache::{AppendOnlySession, default_system_prompt};
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
-    FrameWaitOutcome, SettleWindows, TaskContext, TaskContextInit, TurnPerfAcc,
-    append_scan_feedback, emit_dry_run_receipts, emit_frame_delta, frame_has_visual_change,
-    handle_batch_result, is_read_only_atom, map_device_error, resolve_exact_secrets,
-    snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame,
-    wait_for_post_action_frame, wait_single_cancel,
+    FrameWaitOutcome, TaskContext, TaskContextInit, TurnPerfAcc, append_scan_feedback,
+    emit_dry_run_receipts, emit_frame_delta, handle_batch_result, is_read_only_atom,
+    map_device_error, resolve_exact_secrets, snapshot_latest_frame_seq, wait_cancelled,
+    wait_for_l1_changed_frame, wait_single_cancel,
 };
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ModelEvent, ModelMessage, ModelTransport, ModelTurnRequest};
 use omni_cua_protocol::{
-    AtomErrorCode, AtomOp, AtomReceipt, DeployMode, ScanRequest, ScanResult, SseEvent, StreamConfig,
+    AtomErrorCode, AtomOp, AtomReceipt, DeployMode, DisplayInfo, OpenTarget, ScanRequest,
+    ScanResult, SseEvent, StreamConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::{OwnedMutexGuard, mpsc, watch};
-
-const DEFAULT_POST_ACTION_SETTLE_MS: u64 = 350;
-const DEFAULT_POST_ACTION_COALESCE_MS: u64 = 120;
-const OS_OPEN_POST_ACTION_SETTLE_MS: u64 = 1500;
-const OS_OPEN_POST_ACTION_COALESCE_MS: u64 = 200;
 
 fn default_max_steps() -> u32 {
     32
@@ -63,6 +59,7 @@ pub struct SessionBrain {
     active_cancels: Mutex<Vec<watch::Sender<bool>>>,
     closed_tx: watch::Sender<bool>,
     tracer: PerfTracer,
+    auto_follow_display: bool,
 }
 
 impl std::fmt::Debug for SessionBrain {
@@ -91,6 +88,7 @@ impl Drop for ActiveCancelGuard<'_> {
 struct TurnExecFlags {
     actions_executed: bool,
     has_os_open: bool,
+    opened_app_id: Option<Option<String>>,
     has_mutating_op: bool,
 }
 
@@ -117,12 +115,20 @@ impl SessionBrain {
             active_cancels: Mutex::new(Vec::new()),
             closed_tx: watch::channel(false).0,
             tracer: PerfTracer::from_env(),
+            auto_follow_display: true,
         }
     }
 
     /// Overrides the session's performance tracer (useful for deterministic profiling/tests).
     pub fn with_perf_tracer(mut self, tracer: PerfTracer) -> Self {
         self.tracer = tracer;
+        self
+    }
+
+    /// Configures whether `os_open` automatically hot-switches to a secondary display when the
+    /// launched application opens outside the currently active display (defaults to `true`).
+    pub fn with_auto_follow_display(mut self, enabled: bool) -> Self {
+        self.auto_follow_display = enabled;
         self
     }
 
@@ -144,6 +150,30 @@ impl SessionBrain {
     /// Acquires exclusive task slot; returns `None` if a task is already running on this session.
     pub fn try_acquire_task_slot(&self) -> Option<OwnedMutexGuard<()>> {
         Arc::clone(&self.task_lock).try_lock_owned().ok()
+    }
+
+    pub async fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError> {
+        if *self.closed_tx.borrow() {
+            return Err(Self::session_closed_err());
+        }
+        let mut closed_rx = self.closed_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
+            res = self.device.list_displays() => res,
+        }
+    }
+
+    pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
+        if *self.closed_tx.borrow() {
+            return Err(Self::session_closed_err());
+        }
+        let mut closed_rx = self.closed_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
+            res = self.device.select_display(display_id) => res,
+        }
     }
 
     pub async fn scan(&self, req: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
@@ -293,15 +323,16 @@ impl SessionBrain {
                         return;
                     }
                     if flags.has_mutating_op
-                        && !self
-                            .observe_post_turn_delta(
-                                &mut frame_rx,
-                                &mut session,
-                                &mut stagnation,
-                                ctx,
-                                flags.has_os_open,
-                            )
-                            .await
+                        && !observe_post_turn_delta(
+                            &mut frame_rx,
+                            &mut session,
+                            &mut stagnation,
+                            ctx,
+                            flags.has_os_open,
+                            flags.opened_app_id.as_ref().map(|opt| opt.as_deref()),
+                            self.auto_follow_display && !ctx.req.dry_run,
+                        )
+                        .await
                     {
                         return;
                     }
@@ -349,6 +380,7 @@ impl SessionBrain {
                 return None;
             }
         };
+        ctx.active_display_id = scan.profile.display.id.clone();
 
         let prompt = default_system_prompt(self.transport.config().coord_space);
         let mut session = match AppendOnlySession::new(&prompt, &scan.profile) {
@@ -499,7 +531,16 @@ impl SessionBrain {
                         snapshot_latest_frame_seq(frame_rx, &mut ctx.last_frame_seq);
                     }
                     flags.actions_executed = true;
-                    if atoms.iter().any(|op| matches!(op, AtomOp::OsOpen { .. })) {
+                    let batch_open_hint = atoms.iter().rev().find_map(|op| match op {
+                        AtomOp::OsOpen {
+                            target: OpenTarget::AppId(id),
+                        } => Some(Some(id.clone())),
+                        AtomOp::OsOpen {
+                            target: OpenTarget::Url(_),
+                        } => Some(None),
+                        _ => None,
+                    });
+                    if batch_open_hint.is_some() {
                         flags.has_os_open = true;
                     }
                     if atoms.iter().any(|op| !is_read_only_atom(op)) {
@@ -518,12 +559,20 @@ impl SessionBrain {
                         turn_perf.flush(ctx);
                         return TurnOutcome::Terminated;
                     }
-                    if !self
+                    match self
                         .execute_planned_batch(atoms, raw_macro, session, ctx, &mut stream_handle)
                         .await
                     {
-                        turn_perf.flush(ctx);
-                        return TurnOutcome::Terminated;
+                        BatchExecOutcome::Succeeded => {
+                            if let Some(hint) = batch_open_hint {
+                                flags.opened_app_id = Some(hint);
+                            }
+                        }
+                        BatchExecOutcome::RecoverableFailure => {}
+                        BatchExecOutcome::Terminated => {
+                            turn_perf.flush(ctx);
+                            return TurnOutcome::Terminated;
+                        }
                     }
                 }
                 ModelEvent::Usage {
@@ -639,13 +688,13 @@ impl SessionBrain {
         session: &mut AppendOnlySession,
         ctx: &mut TaskContext<'_>,
         stream_handle: &mut StreamHandle,
-    ) -> bool {
+    ) -> BatchExecOutcome {
         if ctx.req.dry_run {
             if !emit_dry_run_receipts(&atoms, session, ctx).await {
                 stream_handle.abort();
-                return false;
+                return BatchExecOutcome::Terminated;
             }
-            return true;
+            return BatchExecOutcome::Succeeded;
         }
 
         let exec_start = Instant::now();
@@ -654,7 +703,7 @@ impl SessionBrain {
             _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
                 stream_handle.abort();
                 ctx.cancel_and_emit().await;
-                return false;
+                return BatchExecOutcome::Terminated;
             }
             _ = tokio::time::sleep_until(ctx.deadline) => {
                 stream_handle.abort();
@@ -663,7 +712,7 @@ impl SessionBrain {
                     "task exceeded timeout_ms during atom execution",
                 )
                 .await;
-                return false;
+                return BatchExecOutcome::Terminated;
             }
             res = self.device.execute_atoms(atoms.clone()) => res,
         };
@@ -675,7 +724,7 @@ impl SessionBrain {
             stream_handle.abort();
             ctx.fail_and_emit(AtomErrorCode::InternalError, reason)
                 .await;
-            return false;
+            return BatchExecOutcome::Terminated;
         }
 
         let exec_ok = exec_result.is_ok();
@@ -692,93 +741,22 @@ impl SessionBrain {
         .await
         {
             stream_handle.abort();
-            return false;
+            return BatchExecOutcome::Terminated;
         }
         if exec_ok && !append_scan_feedback(&atoms, session, ctx).await {
             stream_handle.abort();
-            return false;
+            return BatchExecOutcome::Terminated;
         }
-        true
-    }
-
-    async fn observe_post_turn_delta(
-        &self,
-        frame_rx: &mut FrameReceiver,
-        session: &mut AppendOnlySession,
-        stagnation: &mut StagnationGuard,
-        ctx: &mut TaskContext<'_>,
-        has_os_open: bool,
-    ) -> bool {
-        let (settle_ms_cfg, coalesce_ms_cfg) = if has_os_open {
-            (
-                OS_OPEN_POST_ACTION_SETTLE_MS,
-                OS_OPEN_POST_ACTION_COALESCE_MS,
-            )
+        if exec_ok {
+            BatchExecOutcome::Succeeded
         } else {
-            (
-                DEFAULT_POST_ACTION_SETTLE_MS,
-                DEFAULT_POST_ACTION_COALESCE_MS,
-            )
-        };
-        let settle_start = Instant::now();
-        let maybe_frame = wait_for_post_action_frame(
-            frame_rx,
-            &mut ctx.last_frame_seq,
-            ctx.req.stream_config.diff_threshold,
-            SettleWindows {
-                settle: Duration::from_millis(settle_ms_cfg),
-                coalesce: Duration::from_millis(coalesce_ms_cfg),
-            },
-            ctx.cancel_rx,
-            ctx.sdk_cancel_rx,
-            ctx.deadline,
-        )
-        .await;
-        let settle_ms = u64::try_from(settle_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        match maybe_frame {
-            FrameWaitOutcome::Ready(frame) => {
-                ctx.trace_settle(settle_ms, "frame_ready", Some(frame.changed_ratio));
-                ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
-                let diff_threshold = ctx.req.stream_config.diff_threshold;
-                let effective_ratio = if frame_has_visual_change(&frame, diff_threshold) {
-                    frame.changed_ratio.max(diff_threshold + f32::EPSILON)
-                } else {
-                    frame.changed_ratio
-                };
-                if let Some(stagnated) =
-                    stagnation.observe_step(effective_ratio, ctx.total_steps, ctx.elapsed_ms())
-                {
-                    ctx.finish_terminal(stagnated).await;
-                    return false;
-                }
-                emit_frame_delta(ctx, session, &frame).await
-            }
-            FrameWaitOutcome::Cancelled => {
-                ctx.trace_settle(settle_ms, "cancelled", None);
-                ctx.cancel_and_emit().await;
-                false
-            }
-            FrameWaitOutcome::Disconnected => {
-                ctx.trace_settle(settle_ms, "disconnected", None);
-                ctx.fail_and_emit(
-                    AtomErrorCode::DeviceDisconnected,
-                    "device video frame stream closed",
-                )
-                .await;
-                false
-            }
-            FrameWaitOutcome::TimedOut => {
-                ctx.trace_settle(settle_ms, "timeout_no_change", Some(0.0));
-                if let Some(stagnated) =
-                    stagnation.observe_step(0.0, ctx.total_steps, ctx.elapsed_ms())
-                {
-                    ctx.finish_terminal(stagnated).await;
-                    return false;
-                }
-                session.append_turn("user", "post_action_observation: no_visual_change");
-                true
-            }
+            BatchExecOutcome::RecoverableFailure
         }
     }
+}
+
+enum BatchExecOutcome {
+    Succeeded,
+    RecoverableFailure,
+    Terminated,
 }

@@ -125,6 +125,10 @@ async fn create_macos_local_desktop()
             code: AtomErrorCode::DeviceDisconnected,
             message: "no active macOS display available".to_string(),
         })?;
+    let initial_display_id = primary_display
+        .id
+        .as_deref()
+        .and_then(|raw| raw.parse::<u32>().ok());
     let driver = Arc::new(MacosActionDriver::new(primary_display).map_err(|err| {
         DeviceFactoryError::Unavailable {
             code: AtomErrorCode::InternalError,
@@ -132,10 +136,15 @@ async fn create_macos_local_desktop()
         }
     })?);
 
-    let (node, slot) = LocalDeviceNode::new(scanner, driver);
+    let (node, slot) = LocalDeviceNode::new(Arc::clone(&scanner), Arc::clone(&driver));
     let encoding = FrameEncoding::from_env();
     let capture = tokio::task::spawn_blocking(move || {
-        MacosScreenCapture::start_with_encoding(slot, StreamConfig::default(), encoding)
+        MacosScreenCapture::start_for_display_with_encoding(
+            slot,
+            StreamConfig::default(),
+            encoding,
+            initial_display_id,
+        )
     })
     .await
     .map_err(|err| DeviceFactoryError::Unavailable {
@@ -152,8 +161,15 @@ async fn create_macos_local_desktop()
             message: other.to_string(),
         },
     })?;
-    node.attach_capture_guard(Box::new(capture));
+    let controller = Arc::new(crate::display_switch::MacosLocalDisplayController::new(
+        scanner, driver, capture,
+    ));
+    node.attach_display_controller(controller);
     Ok((Arc::new(node), DeployMode::Local))
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,7 +178,16 @@ struct CreateSessionRequest {
     endpoint: Option<DeviceEndpoint>,
     #[serde(default)]
     remote_node_url: Option<String>,
+    #[serde(default)]
+    display_id: Option<String>,
+    #[serde(default = "default_true")]
+    auto_follow_display: bool,
     model: WireModelConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectDisplayRequest {
+    display_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,6 +267,8 @@ pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
         .route("/v1/sessions/{id}/tasks", post(run_task_handler))
         .route("/v1/sessions/{id}/stop", post(stop_session_handler))
         .route("/v1/sessions/{id}/scan", get(scan_session_handler))
+        .route("/v1/sessions/{id}/displays", get(list_displays_handler))
+        .route("/v1/sessions/{id}/display", post(select_display_handler))
         .route("/v1/sessions/{id}/atoms", post(execute_atoms_handler))
         .with_state(state)
 }
@@ -311,14 +338,19 @@ async fn create_session_handler(
         }
     };
 
+    if let Some(display_id) = req.display_id.as_deref()
+        && let Err(err) = device.select_display(display_id).await
+    {
+        device.shutdown().await;
+        return device_error_response(&err);
+    }
+
     let id_num = state.next_id.fetch_add(1, Ordering::Relaxed);
     let session_id = format!("sess_{id_num:06}");
-    let brain = Arc::new(SessionBrain::new(
-        session_id.clone(),
-        deploy_mode,
-        device,
-        transport,
-    ));
+    let brain = Arc::new(
+        SessionBrain::new(session_id.clone(), deploy_mode, device, transport)
+            .with_auto_follow_display(req.auto_follow_display),
+    );
 
     {
         let mut map = state.sessions.write().await;
@@ -433,6 +465,53 @@ async fn scan_session_handler(State(state): State<ApiState>, Path(id): Path<Stri
     };
     match session.scan(req).await {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(err) => device_error_response(&err),
+    }
+}
+
+async fn list_displays_handler(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+    let Some(session) = lookup_session(&state, &id).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' not found"),
+        );
+    };
+    match session.list_displays().await {
+        Ok(displays) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "displays": displays })),
+        )
+            .into_response(),
+        Err(err) => device_error_response(&err),
+    }
+}
+
+async fn select_display_handler(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<SelectDisplayRequest>,
+) -> Response {
+    let Some(session) = lookup_session(&state, &id).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' not found"),
+        );
+    };
+    let Some(_task_slot) = session.try_acquire_task_slot() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' has an active task; stop it before switching displays"),
+        );
+    };
+    match session.select_display(&req.display_id).await {
+        Ok(display) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "display": display })),
+        )
+            .into_response(),
         Err(err) => device_error_response(&err),
     }
 }
