@@ -335,3 +335,180 @@ fn blackbox_omni_cua_validates_deepseek_qwen_byom_toml_configs() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn spawn_listening_binary(bin_name: &str, args: &[&str], prefix: &str) -> (String, ChildKillGuard) {
+    use std::io::{BufRead, BufReader};
+    let bin = require_binary(bin_name);
+    let mut child = Command::new(&bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {bin_name}: {e}"));
+    let stdout = child.stdout.take().expect("capture stdout");
+    let guard = ChildKillGuard(child);
+    let mut banner = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut banner)
+        .expect("read listening banner");
+    let url = banner
+        .trim()
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("expected banner starting with '{prefix}', got '{banner}'"))
+        .to_string();
+    (url, guard)
+}
+
+#[tokio::test]
+async fn blackbox_dual_process_omni_cua_to_node_server_remote_lifecycle() {
+    // 1. Spawn both real compiled binaries over real TCP loopback.
+    let (node_url, node_guard) = spawn_listening_binary(
+        "omni-cua-node-server",
+        &["serve", "--bind", "127.0.0.1:0"],
+        "omni-cua-node-server listening on ",
+    );
+    let mut node_guard = Some(node_guard);
+    let (api_url, _api_guard) = spawn_listening_binary(
+        "omni-cua",
+        &["serve", "--bind", "127.0.0.1:0"],
+        "omni-cua listening on ",
+    );
+
+    let client = reqwest::Client::new();
+
+    // 3. Real HTTP `/health` on `omni-cua-node-server`.
+    let node_health: Value = client
+        .get(format!("{node_url}/health"))
+        .send()
+        .await
+        .expect("GET node /health")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(node_health["binary"], "omni-cua-node-server");
+    assert_eq!(node_health["role"], "device_node_server");
+    assert_eq!(node_health["protocol_version"], "1.1");
+    assert_eq!(node_health["atom_primitive_count"], 13);
+
+    let valid_model = serde_json::json!({
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "coord_space": "normalized_1000",
+        "image_max_long_edge": 1280,
+        "stream": true
+    });
+
+    // 4. Invalid `remote_node_url` and missing endpoint/remote_node_url are rejected with 400.
+    let bad_url_resp = client
+        .post(format!("{api_url}/v1/sessions"))
+        .json(&serde_json::json!({
+            "remote_node_url": "ftp://127.0.0.1:9999",
+            "model": valid_model
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_url_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let missing_target_resp = client
+        .post(format!("{api_url}/v1/sessions"))
+        .json(&serde_json::json!({ "model": valid_model }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_target_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // 5. Unwired endpoint proxied across both real binaries returns honest 501.
+    let unwired_remote = client
+        .post(format!("{api_url}/v1/sessions"))
+        .json(&serde_json::json!({
+            "remote_node_url": node_url,
+            "endpoint": {
+                "kind": "android_scrcpy",
+                "video_addr": "127.0.0.1:27183",
+                "control_addr": "127.0.0.1:27184",
+                "adb_target": "emulator-5554"
+            },
+            "model": valid_model
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unwired_remote.status(),
+        reqwest::StatusCode::NOT_IMPLEMENTED
+    );
+    let unwired_body: Value = unwired_remote.json().await.unwrap();
+    assert_eq!(unwired_body["error_code"], "UNSUPPORTED_ON_PLATFORM");
+
+    // 6. Remote LocalDesktop across both real binaries matches platform wiring honestly.
+    let remote_local = client
+        .post(format!("{api_url}/v1/sessions"))
+        .json(&serde_json::json!({
+            "remote_node_url": node_url,
+            "model": valid_model
+        }))
+        .send()
+        .await
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let status = remote_local.status();
+        assert_ne!(
+            status,
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+            "macOS remote LocalDesktop must be wired on omni-cua-node-server"
+        );
+        let body: Value = remote_local.json().await.unwrap();
+        if status == reqwest::StatusCode::CREATED {
+            assert_eq!(body["deploy_mode"], "remote");
+            let sid = body["session_id"].as_str().expect("session_id");
+            let scan_resp = client
+                .get(format!("{api_url}/v1/sessions/{sid}/scan"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(scan_resp.status(), reqwest::StatusCode::OK);
+            let scan_json: Value = scan_resp.json().await.unwrap();
+            assert_eq!(scan_json["profile"]["os"], "macos");
+            let del_resp = client
+                .delete(format!("{api_url}/v1/sessions/{sid}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+        } else if status == reqwest::StatusCode::FORBIDDEN {
+            assert_eq!(body["error_code"], "PERMISSION_DENIED");
+        } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(body["error_code"], "DEVICE_DISCONNECTED");
+        } else {
+            panic!("unexpected macOS remote LocalDesktop status {status}: {body}");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(remote_local.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+        let body: Value = remote_local.json().await.unwrap();
+        assert_eq!(body["error_code"], "UNSUPPORTED_ON_PLATFORM");
+    }
+
+    // 7. Kill real `omni-cua-node-server` process and verify fast 503 DEVICE_DISCONNECTED.
+    drop(node_guard.take());
+    let dead_resp = client
+        .post(format!("{api_url}/v1/sessions"))
+        .json(&serde_json::json!({
+            "remote_node_url": node_url,
+            "model": valid_model
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dead_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let dead_json: Value = dead_resp.json().await.unwrap();
+    assert_eq!(dead_json["error_code"], "DEVICE_DISCONNECTED");
+}

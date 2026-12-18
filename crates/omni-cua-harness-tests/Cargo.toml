@@ -16,6 +16,7 @@ failpoints = [
     "omni-cua-action/failpoints",
     "omni-cua-capture/failpoints",
     "omni-cua-model/failpoints",
+    "omni-cua-node-server/failpoints",
     "omni-cua-runtime/failpoints",
 ]
 
@@ -28,6 +29,7 @@ omni-cua-action = { workspace = true }
 omni-cua-capture = { workspace = true }
 omni-cua-failpoints = { workspace = true }
 omni-cua-model = { workspace = true }
+omni-cua-node-server = { workspace = true }
 omni-cua-protocol = { workspace = true }
 omni-cua-runtime = { workspace = true }
 png = { workspace = true }

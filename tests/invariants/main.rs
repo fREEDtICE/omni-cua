@@ -1,5 +1,6 @@
 mod capture_pipeline;
 mod macos_action;
+mod remote_dual_mode;
 mod session_brain;
 
 use omni_cua_action::{ActiveState, AtomComposer, CoordMapper, VirtualDesktopBounds};
