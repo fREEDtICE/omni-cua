@@ -34,7 +34,9 @@ impl ActionDriver for HoldTrackingDriver {
     async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError> {
         self.log.lock().unwrap().push(op.clone());
         if matches!(op, AtomOp::PointerDown { .. } | AtomOp::KeyDown { .. }) {
-            self.entered_pointer_down.notify_waiters();
+            // `notify_one` stores a permit so callers awaiting `notified()` after `send().await`
+            // never miss the wakeup under CI thread scheduling.
+            self.entered_pointer_down.notify_one();
         }
         Ok(None)
     }
