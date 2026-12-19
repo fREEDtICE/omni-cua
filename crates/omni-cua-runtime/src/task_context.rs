@@ -644,6 +644,36 @@ pub(crate) async fn handle_batch_result(
     }
 }
 
+const MAX_CONSECUTIVE_EMPTY_TURNS: u8 = 1;
+const MAX_TOTAL_EMPTY_TURNS: u8 = 3;
+
+/// Bounded protocol-reminder retry when a fast no-thinking model emits plain prose without any
+/// JSON action or completion; preserves L2 `SealedPrefix` immutability by appending strictly at
+/// the tail, and fails closed once consecutive or total retry budgets are exhausted.
+pub(crate) async fn handle_empty_model_turn(
+    consecutive_empty: &mut u8,
+    total_empty: &mut u8,
+    session: &mut AppendOnlySession,
+    ctx: &mut TaskContext<'_>,
+) -> bool {
+    *consecutive_empty = consecutive_empty.saturating_add(1);
+    *total_empty = total_empty.saturating_add(1);
+    if *consecutive_empty <= MAX_CONSECUTIVE_EMPTY_TURNS && *total_empty <= MAX_TOTAL_EMPTY_TURNS {
+        session.append_turn(
+            "user",
+            "protocol_reminder: your last turn emitted no JSON action or completion; \
+             output ONLY a valid JSON AtomOp/batch or {\"done\":true,\"summary\":\"...\"}.",
+        );
+        return true;
+    }
+    ctx.fail_and_emit(
+        AtomErrorCode::InternalError,
+        "model turn ended without action or completion",
+    )
+    .await;
+    false
+}
+
 pub(crate) fn map_device_error(err: &DeviceNodeError) -> (AtomErrorCode, String) {
     match err {
         DeviceNodeError::Disconnected { code, message } => (*code, message.clone()),

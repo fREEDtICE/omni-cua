@@ -5,9 +5,9 @@ use crate::prefix_cache::{AppendOnlySession, default_system_prompt};
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
     FrameWaitOutcome, TaskContext, TaskContextInit, TurnPerfAcc, append_scan_feedback,
-    emit_dry_run_receipts, emit_frame_delta, handle_batch_result, is_read_only_atom,
-    map_device_error, resolve_exact_secrets, snapshot_latest_frame_seq, wait_cancelled,
-    wait_for_l1_changed_frame, wait_single_cancel,
+    emit_dry_run_receipts, emit_frame_delta, handle_batch_result, handle_empty_model_turn,
+    is_read_only_atom, map_device_error, resolve_exact_secrets, snapshot_latest_frame_seq,
+    wait_cancelled, wait_for_l1_changed_frame, wait_single_cancel,
 };
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
@@ -286,6 +286,8 @@ impl SessionBrain {
         );
         let max_steps = ctx.req.max_steps.max(1);
         let mut need_initial_frame = true;
+        let mut consecutive_empty_turns: u8 = 0;
+        let mut total_empty_turns: u8 = 0;
 
         while ctx.total_steps < max_steps && !ctx.terminated {
             if ctx.is_cancelled() {
@@ -315,13 +317,19 @@ impl SessionBrain {
                 TurnOutcome::Terminated => return,
                 TurnOutcome::Continue(flags) => {
                     if !flags.actions_executed {
-                        ctx.fail_and_emit(
-                            AtomErrorCode::InternalError,
-                            "model turn ended without action or completion",
+                        if handle_empty_model_turn(
+                            &mut consecutive_empty_turns,
+                            &mut total_empty_turns,
+                            &mut session,
+                            ctx,
                         )
-                        .await;
+                        .await
+                        {
+                            continue;
+                        }
                         return;
                     }
+                    consecutive_empty_turns = 0;
                     if flags.has_mutating_op
                         && !observe_post_turn_delta(
                             &mut frame_rx,

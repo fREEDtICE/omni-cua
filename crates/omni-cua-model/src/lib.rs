@@ -13,7 +13,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-pub use http_transport::OpenAiCompatibleTransport;
+pub use http_transport::{OpenAiCompatibleTransport, ThinkingMode};
 pub use redact::redact_secrets;
 
 /// Zero-copy encoded image attached to a multimodal `ModelMessage` (`docs/01` §7.2).
