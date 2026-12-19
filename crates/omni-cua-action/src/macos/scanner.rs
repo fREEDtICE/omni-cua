@@ -1,7 +1,8 @@
+use crate::coord_mapper::display_for_logical_rect;
 use crate::macos::ffi;
 use crate::macos::parse::{
     fallback_name_from_bundle_id, filter_and_sort_apps, parse_lsappinfo_front,
-    parse_lsappinfo_front_asn, scan_app_bundles,
+    parse_lsappinfo_front_asn, parse_lsappinfo_pid, scan_app_bundles, validate_bundle_id,
 };
 use crate::scanner::{ScanError, SystemScanner};
 use async_trait::async_trait;
@@ -32,6 +33,34 @@ impl MacosSystemScanner {
     /// Enumerates all active macOS displays (primary first), including negative secondary monitor origins.
     pub fn list_displays(&self) -> Result<Vec<DisplayInfo>, ScanError> {
         ffi::list_active_displays()
+    }
+
+    /// Lightweight on-demand display lookup for `app_id` (or the frontmost app when `None`).
+    ///
+    /// Zero-overhead fast-path: short-circuits immediately when only a single display is active
+    /// without invoking `lsappinfo` or `CGWindowList`.
+    pub async fn locate_app_display(
+        &self,
+        app_id: Option<&str>,
+    ) -> Result<Option<DisplayInfo>, ScanError> {
+        let displays = self.list_displays()?;
+        if displays.len() <= 1 {
+            return Ok(displays.into_iter().next());
+        }
+        let pid = match app_id {
+            Some(raw_id) => match validate_bundle_id(raw_id) {
+                Ok(valid) => query_pid_for_bundle_id(valid).await,
+                Err(_) => None,
+            },
+            None => query_front_pid().await,
+        };
+        let Some(pid) = pid else {
+            return Ok(None);
+        };
+        let Some((x, y, w, h)) = ffi::top_window_bounds_for_pid(pid) else {
+            return Ok(None);
+        };
+        Ok(display_for_logical_rect(x, y, w, h, &displays).cloned())
     }
 
     fn candidate_app_dirs() -> Vec<PathBuf> {
@@ -130,4 +159,16 @@ async fn query_foreground_app() -> Option<ForegroundInfo> {
     let asn = parse_lsappinfo_front_asn(&front_raw)?;
     let info_raw = run_lsappinfo(&["info", "-only", "bundleid", "-only", "name", &asn]).await?;
     parse_lsappinfo_front(&info_raw)
+}
+
+async fn query_front_pid() -> Option<i32> {
+    let front_raw = run_lsappinfo(&["front"]).await?;
+    let asn = parse_lsappinfo_front_asn(&front_raw)?;
+    let info_raw = run_lsappinfo(&["info", "-only", "pid", &asn]).await?;
+    parse_lsappinfo_pid(&info_raw)
+}
+
+async fn query_pid_for_bundle_id(bundle_id: &str) -> Option<i32> {
+    let info_raw = run_lsappinfo(&["info", "-only", "pid", "-app", bundle_id]).await?;
+    parse_lsappinfo_pid(&info_raw)
 }

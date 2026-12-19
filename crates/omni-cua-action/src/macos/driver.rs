@@ -54,6 +54,20 @@ impl MacosActionDriver {
         })
     }
 
+    /// Atomically hot-switches the coordinate mapper to a new active display and clears the
+    /// cached pointer location so subsequent clicks never reuse coordinates from the previous display.
+    pub fn set_display(&self, display: DisplayInfo) -> Result<(), CoordMapError> {
+        let new_mapper = CoordMapper::new(display)?;
+        *self.lock_mapper() = new_mapper;
+        self.lock_state().last_logical_pos = None;
+        Ok(())
+    }
+
+    /// Returns the display geometry currently targeted by this driver's `CoordMapper`.
+    pub fn active_display(&self) -> DisplayInfo {
+        self.lock_mapper().display().clone()
+    }
+
     /// Queries macOS Accessibility permission status (`AXIsProcessTrusted()`).
     pub fn is_accessibility_trusted() -> bool {
         ffi::is_accessibility_trusted()

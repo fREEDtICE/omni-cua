@@ -153,3 +153,75 @@ impl CoordMapper {
         Ok((vx, vy))
     }
 }
+
+/// Resolves which display in `displays` hosts a logical window rectangle `(x, y, w, h)` in virtual
+/// desktop coordinates (including negative secondary monitor origins).
+///
+/// Selects the display with the largest positive intersection area; if the rectangle lies outside
+/// all bounds, falls back to the display whose bounds are closest to the rectangle's center.
+pub fn display_for_logical_rect(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    displays: &[DisplayInfo],
+) -> Option<&DisplayInfo> {
+    if displays.is_empty()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return None;
+    }
+    let rx2 = x + w;
+    let ry2 = y + h;
+    let mut best_overlap: Option<(&DisplayInfo, f64)> = None;
+    for d in displays {
+        let dx1 = f64::from(d.origin[0]);
+        let dy1 = f64::from(d.origin[1]);
+        let dx2 = dx1 + f64::from(d.logical_size[0]);
+        let dy2 = dy1 + f64::from(d.logical_size[1]);
+        let iw = (rx2.min(dx2) - x.max(dx1)).max(0.0);
+        let ih = (ry2.min(dy2) - y.max(dy1)).max(0.0);
+        let area = iw * ih;
+        if area > 0.0 && best_overlap.is_none_or(|(_, cur)| area > cur) {
+            best_overlap = Some((d, area));
+        }
+    }
+    if let Some((winner, _)) = best_overlap {
+        return Some(winner);
+    }
+
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    displays.iter().min_by(|a, b| {
+        let da = dist_sq_to_display(cx, cy, a);
+        let db = dist_sq_to_display(cx, cy, b);
+        da.total_cmp(&db)
+    })
+}
+
+fn dist_sq_to_display(cx: f64, cy: f64, d: &DisplayInfo) -> f64 {
+    let x1 = f64::from(d.origin[0]);
+    let y1 = f64::from(d.origin[1]);
+    let x2 = x1 + f64::from(d.logical_size[0]);
+    let y2 = y1 + f64::from(d.logical_size[1]);
+    let dx = if cx < x1 {
+        x1 - cx
+    } else if cx > x2 {
+        cx - x2
+    } else {
+        0.0
+    };
+    let dy = if cy < y1 {
+        y1 - cy
+    } else if cy > y2 {
+        cy - y2
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}

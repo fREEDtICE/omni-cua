@@ -142,6 +142,22 @@ pub fn parse_lsappinfo_front(raw: &str) -> Option<ForegroundInfo> {
     Some(ForegroundInfo { app_id, title })
 }
 
+/// Parses `"pid"=12345` from `/usr/bin/lsappinfo info -only pid ...`.
+pub fn parse_lsappinfo_pid(raw: &str) -> Option<i32> {
+    for line in raw.lines() {
+        let Some((lhs, rhs)) = line.trim().split_once('=') else {
+            continue;
+        };
+        if unquote_lsappinfo_value(lhs) == "pid"
+            && let Ok(pid) = unquote_lsappinfo_value(rhs).parse::<i32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 fn unquote_lsappinfo_value(token: &str) -> String {
     let trimmed = token.trim();
     if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {

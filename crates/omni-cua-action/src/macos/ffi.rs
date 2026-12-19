@@ -1,14 +1,17 @@
 //! Isolated macOS OS FFI boundary for `omni-cua-action` (`docs/03-engineering-harness.md` §2.1).
 //!
 //! This module is the ONLY place in `omni-cua-action` where `unsafe` is permitted, strictly
-//! scoped to minimal ApplicationServices C calls (`AXIsProcessTrusted` and
-//! `LSCopyDefaultHandlerForURLScheme`) with explicit `// SAFETY:` proofs on every block.
+//! scoped to minimal ApplicationServices/CoreServices/CoreGraphics C calls (`AXIsProcessTrusted`,
+//! `LSCopyDefaultHandlerForURLScheme`, and `CGWindowList` bounds extraction) with explicit
+//! `// SAFETY:` proofs on every block.
 #![allow(unsafe_code)]
 
 use crate::active_state::ActionExecError;
 use crate::macos::parse::rotation_from_degrees;
 use crate::scanner::ScanError;
-use core_foundation::base::TCFType;
+use core_foundation::base::{CFType, TCFType};
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -17,6 +20,10 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
+use core_graphics::window::{
+    create_description_from_array, create_window_list, kCGNullWindowID,
+    kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
+};
 use omni_cua_protocol::{AtomErrorCode, DisplayInfo, PointerButton};
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -282,4 +289,80 @@ pub(crate) fn post_unicode_chunk(utf16: &[u16]) -> Result<(), ActionExecError> {
     up.set_string_from_utf16_unchecked(utf16);
     up.post(CGEventTapLocation::HID);
     Ok(())
+}
+
+/// Returns the logical bounds `(x, y, width, height)` of the topmost visible normal (`layer == 0`)
+/// on-screen window owned by `target_pid` (excluding tiny helper windows `< 80×80`), using pure
+/// in-memory CoreGraphics window list queries (`< 2ms`, zero capture/GPU overhead).
+pub(crate) fn top_window_bounds_for_pid(target_pid: i32) -> Option<(f64, f64, f64, f64)> {
+    const MIN_WINDOW_EDGE_PT: f64 = 80.0;
+    let options = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    let ids = create_window_list(options, kCGNullWindowID)?;
+    let descs = create_description_from_array(ids)?;
+
+    let k_pid = CFString::new("kCGWindowOwnerPID");
+    let k_layer = CFString::new("kCGWindowLayer");
+    let k_alpha = CFString::new("kCGWindowAlpha");
+    let k_bounds = CFString::new("kCGWindowBounds");
+    let k_x = CFString::new("X");
+    let k_y = CFString::new("Y");
+    let k_w = CFString::new("Width");
+    let k_h = CFString::new("Height");
+
+    for desc in descs.iter() {
+        let Some(pid_val) = desc.find(&k_pid) else {
+            continue;
+        };
+        let Some(pid) = pid_val.downcast::<CFNumber>().and_then(|n| n.to_i32()) else {
+            continue;
+        };
+        if pid != target_pid {
+            continue;
+        }
+        let layer = desc
+            .find(&k_layer)
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i32())
+            .unwrap_or(-1);
+        if layer != 0 {
+            continue;
+        }
+        let alpha = desc
+            .find(&k_alpha)
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_f64())
+            .unwrap_or(1.0);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let Some(bounds_val) = desc.find(&k_bounds) else {
+            continue;
+        };
+        let Some(bounds_dict) = bounds_val.downcast::<CFDictionary>() else {
+            continue;
+        };
+        let read_num = |key: &CFString| -> Option<f64> {
+            let ptr = bounds_dict.find(key.as_CFTypeRef())?;
+            let raw = *ptr;
+            if raw.is_null() {
+                return None;
+            }
+            // SAFETY: `raw` is verified non-null and is a borrowed valid `CFTypeRef` owned by
+            // `bounds_dict` for this scope (`wrap_under_get_rule` retains it cleanly).
+            let cf = unsafe { CFType::wrap_under_get_rule(raw) };
+            cf.downcast::<CFNumber>().and_then(|n| n.to_f64())
+        };
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            read_num(&k_x),
+            read_num(&k_y),
+            read_num(&k_w),
+            read_num(&k_h),
+        ) else {
+            continue;
+        };
+        if w >= MIN_WINDOW_EDGE_PT && h >= MIN_WINDOW_EDGE_PT {
+            return Some((x, y, w, h));
+        }
+    }
+    None
 }

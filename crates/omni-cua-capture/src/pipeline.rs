@@ -482,6 +482,13 @@ impl BgraFrameProcessor {
         )))
     }
 
+    /// Resets the L1 reference frame and tracked dimensions when hot-switching to another display,
+    /// guaranteeing the very first frame from the newly active display emits as a fresh keyframe.
+    pub fn reset_for_display_switch(&mut self) {
+        self.last_src_dims = None;
+        self.reset_gate();
+    }
+
     fn reset_gate(&mut self) {
         let diff_cfg = TileDiffConfig {
             static_ratio_threshold: self.stream_config.diff_threshold,

@@ -12,7 +12,9 @@ pub mod scanner;
 
 pub use active_state::{ActionDriver, ActionExecError, ActiveState, BatchRunner};
 pub use composer::AtomComposer;
-pub use coord_mapper::{CoordMapError, CoordMapper, VirtualDesktopBounds};
+pub use coord_mapper::{
+    CoordMapError, CoordMapper, VirtualDesktopBounds, display_for_logical_rect,
+};
 #[cfg(target_os = "macos")]
 pub use macos::{MacosActionDriver, MacosSystemScanner};
 pub use scanner::SystemScanner;
