@@ -20,7 +20,7 @@ authority: contract
 
 ---
 
-## 2. 端到端测试用例明细（E2E-01 ~ E2E-18）
+## 2. 端到端测试用例明细（E2E-01 ~ E2E-20）
 
 ### 用例组 A：五端核心闭环（系统扫描 + 原生意图直达 + 视频流交互）
 
@@ -220,6 +220,37 @@ authority: contract
 
 ---
 
+### 用例组 G：交互式长会话记忆与受限上下文压缩（Wave 7A 增补）
+
+#### E2E-19 · 交互式长会话跨任务续接（`continue`）、显式重置（`fresh`）与实时只读状态摘要验证
+* **目标平台**：全平台通用（同进程与远端 `DeviceNode` 等价）
+* **前置条件**：通过 `POST /v1/sessions` 创建常驻会话，接入真实或本地兼容视觉模型端点。
+* **用户操作流程**：
+  1. 任务开始前调用 `GET /v1/sessions/{id}/status` 确认初始态为 `idle`（`completed_tasks = 0`）；
+  2. 发起任务 1（含敏感令牌样本的 `goal`），在模型执行中途并发调用 `GET /v1/sessions/{id}/status` 查询实时状态；
+  3. 任务 1 完成后，在同一会话发起任务 2（默认 `context_mode = "continue"`，依赖任务 1 的执行结论进行连续追问）；
+  4. 任务 2 完成后，在同一会话发起任务 3（显式 `context_mode = "fresh"`，切换至完全无关的新主题）；
+  5. 调用 `DELETE /v1/sessions/{id}` 销毁会话后再次查询状态。
+* **验收标准（Pass Criteria）**：
+  * 运行中 `GET /v1/sessions/{id}/status` 实时返回 `phase = "running"` 与脱敏后的 `active_goal`（**严禁**包含明文 API Key / Bearer Token 或任何 Base64 图像载荷）；
+  * 任务 1、2、3 发送给模型的静态系统前缀（`SealedPrefix`）**逐字节 100% 一致**；
+  * 任务 2 完整继承任务 1 的目标与 `task_outcome(completed)` 结论；任务 3 清空旧对话条目与旧截图且不受前序任务污染；
+  * `DELETE` 会话后 `GET /v1/sessions/{id}/status` 返回 `404`，无状态残留。
+
+#### E2E-20 · 受限上下文窗口（本地/云端）双水位 L1/L2 块状压缩与硬熔断验证
+* **目标平台**：全平台通用（重点覆盖本地 Ollama / vLLM / SGLang 等受限上下文视觉模型及云端低预算配置）
+* **前置条件**：配置 `context_window`（如 `4096`）、`max_context_images`、`compaction_mode = "deterministic"`、`compaction_trigger_ratio = 0.75`、`keep_recent_images = 1` 与 `request_timeout_secs`，并开启 `OMNI_CUA_TRACE_FILE` 观测落盘。
+* **用户操作流程**：
+  1. **长步数自动压实**：提交一个 4 步及以上多帧带回执的连续操作任务，观察中间轮次图片保留与触达高水位后的压缩行为；
+  2. **极小窗口硬熔断**：新建会话并故意配置无法容纳静态前缀与单帧图像的极小 `context_window`（如 `512`），发起任务。
+* **验收标准（Pass Criteria）**：
+  * 未达水位线的中间轮次严格保持 Append-Only（不逐轮滑窗删图破坏 L2 Prefix KV Cache）；
+  * 触达高水位后自动触发 L1 整批卸图及（文本仍超水位时）L2 确定性结构化账本折叠（请求体包含 `compacted_session_ledger(` 且活跃 `goal` 始终锚定），任务最终以 `task_completed` 正常完成；
+  * `GET /v1/sessions/{id}/status` 报告 `compaction_count >= 1`，`OMNI_CUA_TRACE_FILE` 记录 `context_compacted` span；
+  * 极小窗口场景在发出任何上游模型请求前（上游收到 **0 次**请求）立即经 SSE 返回显式 `task_failed`（明确提示 `context_window` 过小），零死循环、零静默截断。
+
+---
+
 ## 3. 一期通用量化验收基准汇总
 
 | 指标项 | 验收基准 | 对应验证用例 |
@@ -232,3 +263,5 @@ authority: contract
 | `emergency_stop()` 急停响应时间 | **`<50ms`** 停止输入且 **0 卡键** | E2E-13, E2E-17 |
 | 移动端断连快速失败时间 | **`≤2s`** 返回 `DEVICE_DISCONNECTED`，无 Panic/泄漏 | E2E-15 |
 | 连续指针路径画圆精度与收尾 | 单笔连续 ≥16 点、闭合缺口 `≤ 15%` 直径、`aspect_ratio ∈ [0.75, 1.35]`、`radius_cv ≤ 0.15`、0 卡键 | E2E-18 |
+| 交互式长会话续接/重置与状态摘要 | `SealedPrefix` 跨任务逐字节一致；`status` 零图片载荷且凭据双重脱敏；`DELETE` 后 `404` | E2E-19 |
+| 受限上下文 L1/L2 块状压缩与硬熔断 | 水位内 0 滑窗失效；超水位自动压实并记录 `context_compacted`；过小窗口 0 次上游请求即报 `task_failed` | E2E-20 |
