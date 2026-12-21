@@ -1,8 +1,9 @@
 use omni_cua_model::{
-    ModelTransportError, OpenAiCompatibleTransport, ThinkingMode, validate_model_config,
+    ContextConfig, ModelTransport, ModelTransportError, OpenAiCompatibleTransport, ThinkingMode,
 };
 use omni_cua_protocol::{CoordSpace, ModelConfig, ModelProvider};
 use serde::Deserialize;
+use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +38,12 @@ pub(crate) struct WireModelConfig {
     image_max_long_edge: u32,
     stream: bool,
     #[serde(default)]
+    request_timeout_secs: Option<u64>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_context_images: Option<usize>,
+    #[serde(default)]
     thinking: ThinkingMode,
     #[serde(default)]
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
@@ -44,6 +51,11 @@ pub(crate) struct WireModelConfig {
 
 impl WireModelConfig {
     pub(crate) fn into_transport(self) -> Result<OpenAiCompatibleTransport, ModelTransportError> {
+        let request_timeout_secs = self.request_timeout_secs;
+        let context = ContextConfig {
+            context_window: self.context_window,
+            max_context_images: self.max_context_images,
+        };
         let thinking = self.thinking;
         let extra_body = self.extra_body;
         let cfg = ModelConfig {
@@ -55,24 +67,15 @@ impl WireModelConfig {
             image_max_long_edge: self.image_max_long_edge,
             stream: self.stream,
         };
-        let transport = OpenAiCompatibleTransport::new(cfg)?.with_thinking(thinking);
+        let mut transport = OpenAiCompatibleTransport::new(cfg)?
+            .with_context_config(context)?
+            .with_thinking(thinking);
+        if let Some(secs) = request_timeout_secs {
+            transport = transport.with_request_timeout(Duration::from_secs(secs))?;
+        }
         match extra_body {
             Some(extra) => transport.with_extra_body(extra),
             None => Ok(transport),
-        }
-    }
-}
-
-impl From<WireModelConfig> for ModelConfig {
-    fn from(w: WireModelConfig) -> Self {
-        Self {
-            provider: w.provider,
-            model: w.model,
-            base_url: w.base_url,
-            api_key_env: w.api_key_env,
-            coord_space: w.coord_space.into(),
-            image_max_long_edge: w.image_max_long_edge,
-            stream: w.stream,
         }
     }
 }
@@ -83,12 +86,12 @@ struct ModelConfigDocument {
 }
 
 /// Parses a `[model]` TOML configuration (`docs/01-architecture-design.md` §7.1)
-/// and enforces credential & endpoint safety via `validate_model_config`.
+/// and enforces credential, endpoint, timeout, context, and `extra_body` safety
+/// via the exact same transport validation path used by HTTP and MCP sessions.
 pub fn parse_model_config_toml(raw: &str) -> Result<ModelConfig, ModelTransportError> {
     let doc: ModelConfigDocument = toml::from_str(raw).map_err(|err| {
         ModelTransportError::InvalidConfig(format!("failed parsing model TOML: {err}"))
     })?;
-    let cfg: ModelConfig = doc.model.into();
-    validate_model_config(&cfg)?;
-    Ok(cfg)
+    let transport = doc.model.into_transport()?;
+    Ok(transport.config().clone())
 }

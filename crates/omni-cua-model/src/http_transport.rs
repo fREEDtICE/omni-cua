@@ -1,6 +1,7 @@
 use crate::action_parser::ActionStreamParser;
 use crate::{
-    ModelEvent, ModelTransport, ModelTransportError, ModelTurnRequest, validate_model_config,
+    ContextConfig, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS, ModelEvent,
+    ModelTransport, ModelTransportError, ModelTurnRequest, validate_model_config,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -11,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS);
+const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(MAX_REQUEST_TIMEOUT_SECS);
 
 #[derive(Debug, Serialize)]
 struct ChatCompletionRequest<'a> {
@@ -151,6 +153,8 @@ pub struct OpenAiCompatibleTransport {
     config: ModelConfig,
     client: reqwest::Client,
     endpoint_url: String,
+    request_timeout: Duration,
+    context: ContextConfig,
     thinking: ThinkingMode,
     user_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     effective_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
@@ -159,12 +163,9 @@ pub struct OpenAiCompatibleTransport {
 impl OpenAiCompatibleTransport {
     pub fn new(config: ModelConfig) -> Result<Self, ModelTransportError> {
         validate_model_config(&config)?;
-        let client = reqwest::Client::builder()
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|err| {
-                ModelTransportError::InvalidConfig(format!("failed creating HTTP client: {err}"))
-            })?;
+        let client = reqwest::Client::builder().build().map_err(|err| {
+            ModelTransportError::InvalidConfig(format!("failed creating HTTP client: {err}"))
+        })?;
         let trimmed = config.base_url.trim_end_matches('/');
         let endpoint_url = if trimmed.ends_with("/chat/completions") {
             trimmed.to_string()
@@ -175,12 +176,41 @@ impl OpenAiCompatibleTransport {
             config,
             client,
             endpoint_url,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            context: ContextConfig::default(),
             thinking: ThinkingMode::Disabled,
             user_extra_body: None,
             effective_extra_body: None,
         };
         transport.rebuild_effective_extra_body();
         Ok(transport)
+    }
+
+    /// Overrides the per-request HTTP/SSE timeout (defaults to 60 seconds).
+    /// Rejects zero or excessively large durations (> 24 hours).
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self, ModelTransportError> {
+        if timeout.is_zero() {
+            return Err(ModelTransportError::InvalidConfig(
+                "request_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if timeout > MAX_REQUEST_TIMEOUT {
+            return Err(ModelTransportError::InvalidConfig(format!(
+                "request_timeout_secs must not exceed {MAX_REQUEST_TIMEOUT_SECS} seconds"
+            )));
+        }
+        self.request_timeout = timeout;
+        Ok(self)
+    }
+
+    /// Configures system-wide context window and screenshot retention bounds.
+    pub fn with_context_config(
+        mut self,
+        context: ContextConfig,
+    ) -> Result<Self, ModelTransportError> {
+        context.validate()?;
+        self.context = context;
+        Ok(self)
     }
 
     /// Configures provider-native thinking behavior (`disabled` by default for `Deepseek`/`Qwen`;
@@ -320,7 +350,11 @@ impl OpenAiCompatibleTransport {
         api_key: Option<&str>,
     ) -> Result<reqwest::Response, ModelTransportError> {
         let body = self.build_request_body(request);
-        let mut builder = self.client.post(&self.endpoint_url).json(&body);
+        let mut builder = self
+            .client
+            .post(&self.endpoint_url)
+            .timeout(self.request_timeout)
+            .json(&body);
         if let Some(secret) = api_key {
             builder = builder.bearer_auth(secret);
         }
@@ -513,6 +547,14 @@ async fn process_sse_line(
 impl ModelTransport for OpenAiCompatibleTransport {
     fn config(&self) -> &ModelConfig {
         &self.config
+    }
+
+    fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
+    fn context_config(&self) -> ContextConfig {
+        self.context
     }
 
     async fn next_turn(&self) -> Result<Vec<ModelEvent>, ModelTransportError> {

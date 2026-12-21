@@ -299,6 +299,11 @@ fn blackbox_omni_cua_validates_deepseek_qwen_byom_toml_configs() {
             "[model]\nprovider = \"openai_compatible\"\nmodel = \"custom-vl\"\nbase_url = \"http://127.0.0.1:8000/v1\"\ncoord_space = \"pixel_resized\"\nimage_max_long_edge = 1280\nstream = false\n",
             "openai_compatible",
         ),
+        (
+            "ollama_custom_bounds.toml",
+            "[model]\nprovider = \"openai_compatible\"\nmodel = \"qwen2.5vl:7b\"\nbase_url = \"http://127.0.0.1:11434/v1\"\ncoord_space = \"pixel_resized\"\nimage_max_long_edge = 1280\nstream = true\nrequest_timeout_secs = 180\ncontext_window = 32768\nmax_context_images = 4\n",
+            "openai_compatible",
+        ),
     ];
 
     for (file, content, expected_provider) in cases {
@@ -316,6 +321,30 @@ fn blackbox_omni_cua_validates_deepseek_qwen_byom_toml_configs() {
         );
         let json: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(json["provider"], expected_provider);
+    }
+
+    for (file, bad_field) in [
+        ("bad_timeout.toml", "request_timeout_secs = 0"),
+        ("bad_context_window.toml", "context_window = 0"),
+        ("bad_context_images.toml", "max_context_images = 0"),
+    ] {
+        let path = tmp_dir.join(file);
+        std::fs::write(
+            &path,
+            format!(
+                "[model]\nprovider = \"openai_compatible\"\nmodel = \"qwen2.5vl:7b\"\nbase_url = \"http://127.0.0.1:11434/v1\"\ncoord_space = \"pixel_resized\"\nimage_max_long_edge = 1280\nstream = true\n{bad_field}\n"
+            ),
+        )
+        .unwrap();
+        let out = Command::new(&bin)
+            .arg("--validate-model-config")
+            .arg(&path)
+            .output()
+            .expect("spawn --validate-model-config invalid bounds");
+        assert!(
+            !out.status.success(),
+            "expected rejection for {file} ({bad_field})"
+        );
     }
 
     let bad_path = tmp_dir.join("bad_secret.toml");
