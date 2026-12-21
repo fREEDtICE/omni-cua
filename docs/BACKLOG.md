@@ -11,4 +11,4 @@ authority: reference
 - [ ] **Phase 2 (`omni-cua-connector`)**：Android/iOS USB 热插拔守护、局域网 mDNS 自动发现、断线重连池与配对管理
 - [ ] **Phase 2 (L3 ViT Patch 增量推理)**：对接支持 `dirty_rects` + `is_keyframe` 的私有化增量 ViT 推理引擎
 - [ ] **工程体验**：Wave 2 后引入录屏帧回放（Golden Frame Replay）做确定性 L1 差分与坐标回归基准
-- [ ] **工程体验**：接入真实设备/模拟器 E2E Runner（带自动凭据脱敏失败尾日志），覆盖 `E2E-01`~`E2E-18`
+- [ ] **工程体验**：接入真实设备/模拟器 E2E Runner（带自动凭据脱敏失败尾日志），覆盖 `E2E-01`~`E2E-20`
