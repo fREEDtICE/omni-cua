@@ -602,10 +602,23 @@ class AntiBloatGateTests(unittest.TestCase):
         self.assertTrue(any("scripts/check-anti-bloat.py" in l for l in vf_lines))
         self.assertTrue(any("scripts/check-anti-bloat.py --self-test" in l for l in c_lines))
         self.assertTrue(any("scripts/check-anti-bloat.py" in l and "--base" in l for l in c_lines))
-        self.assertTrue(any("GC_WAVE:" in l and "gc-wave" in l for l in c_lines))
-        self.assertTrue(any("ALLOW_PROTECTED_TEST_EDIT:" in l and "gc-wave" in l for l in c_lines))
+        self.assertTrue(any("GC_WAVE:" in l and "gc-wave" in l and "refactor/gc-" in l and "chore/gc-" in l for l in c_lines))
+        self.assertTrue(
+            any(
+                "ALLOW_PROTECTED_TEST_EDIT:" in l
+                and "gc-wave" in l
+                and "refactor/gc-" not in l
+                and "chore/gc-" not in l
+                for l in c_lines
+            )
+        )
+        # Lock job-level `shell: bash` under cross-platform-smoke so Windows pwsh never masks failures.
+        smoke_section = ci_yml.split("cross-platform-smoke:", 1)[1].split("\n  cargo-deny:", 1)[0]
+        self.assertIn("defaults:\n      run:\n        shell: bash", smoke_section)
         self.assertTrue(any("-F clippy::unwrap_used" in l for l in va_lines))
-        self.assertTrue(any("-F clippy::unwrap_used" in l for l in c_lines))
+        self.assertGreaterEqual(sum(1 for l in c_lines if "-F clippy::unwrap_used" in l), 2)
+        self.assertGreaterEqual(sum(1 for l in c_lines if "--features live-device --tests" in l), 2)
+        self.assertGreaterEqual(sum(1 for l in c_lines if "--features failpoints --test failpoints" in l), 2)
         self.assertTrue(any("--ignored --list" in l for l in va_lines))
         self.assertTrue(any("--ignored --list" in l for l in c_lines))
 

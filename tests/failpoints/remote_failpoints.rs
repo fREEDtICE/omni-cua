@@ -355,6 +355,157 @@ async fn concurrent_create_session_during_node_server_shutdown_invokes_device_sh
     );
 }
 
+/// Regression for E2E-15 (`<= 2s` remote disconnect SLA) on Windows loopback TCP SYN retries
+/// (~2.05s to closed port) and real blackholed networks: when `/frames` drops and `/stop` stalls,
+/// `RemoteDeviceNode::emergency_stop()` must time out well under 2s so `TaskFailed` is emitted
+/// promptly without breaching the E2E-15 budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_blackholed_stop_still_fails_fast_within_2s() {
+    use axum::http::StatusCode;
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::json;
+    use std::convert::Infallible;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (drop_tx, drop_rx) = watch::channel(false);
+    let app = Router::new()
+        .route(
+            "/node/v1/sessions",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({ "node_session_id": "node_blackhole_1" })),
+                )
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/scan",
+            post(|| async {
+                Json(json!({
+                    "profile": {
+                        "os": "macos",
+                        "display": {
+                            "id": "display_0",
+                            "is_primary": true,
+                            "origin": [0, 0],
+                            "logical_size": [640, 400],
+                            "physical_size": [640, 400],
+                            "scale_factor": 1.0,
+                            "rotation": 0
+                        },
+                        "installed_apps": []
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/frames",
+            post(move || {
+                let mut rx = drop_rx.clone();
+                async move {
+                    let (tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(2);
+                    tokio::spawn(async move {
+                        let _keep = tx;
+                        let _ = rx.changed().await;
+                    });
+                    Sse::new(ReceiverStream::new(sse_rx))
+                }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/stop",
+            post(|| async {
+                // Simulates blackholed remote host or Windows loopback TCP SYN backoff (>2s).
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Json(json!({ "stopped": true }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let remote =
+        RemoteDeviceNode::connect(&format!("http://{addr}"), &DeviceEndpoint::LocalDesktop)
+            .await
+            .unwrap();
+    let transport = Arc::new(NeverCalledTransport {
+        cfg: ModelConfig {
+            provider: ModelProvider::OpenaiCompatible,
+            model: "mock-vlm".to_string(),
+            base_url: "http://127.0.0.1:9999/v1".to_string(),
+            api_key_env: None,
+            coord_space: CoordSpace::Normalized1000,
+            image_max_long_edge: 1280,
+            stream: true,
+        },
+    });
+    let brain = Arc::new(SessionBrain::new(
+        "sess_blackhole_stop",
+        DeployMode::Remote,
+        Arc::new(remote),
+        transport,
+    ));
+    let (sse_tx, mut sse_rx) = mpsc::channel(16);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let brain_bg = Arc::clone(&brain);
+    let task_handle = tokio::spawn(async move {
+        brain_bg
+            .run_task(
+                TaskRequest {
+                    goal: "detect blackholed remote node within 2s".to_string(),
+                    max_steps: 4,
+                    timeout_ms: 15_000,
+                    dry_run: false,
+                    max_stagnant_steps: 3,
+                    stream_config: StreamConfig::default(),
+                    context_mode: Default::default(),
+                },
+                sse_tx,
+                cancel_rx,
+            )
+            .await;
+    });
+
+    let first_ev = tokio::time::timeout(Duration::from_secs(3), sse_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first_ev, SseEvent::SessionReady { .. }));
+
+    let dropped_at = Instant::now();
+    let _ = drop_tx.send(true);
+
+    let mut terminal = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv())
+        .await
+        .expect("E2E-15: remote disconnect with stalled /stop must still fail fast within 2s")
+    {
+        if ev.is_terminal() {
+            terminal = Some(ev);
+        }
+    }
+    let elapsed = dropped_at.elapsed();
+    task_handle.await.unwrap();
+    server_handle.abort();
+
+    assert!(
+        elapsed <= Duration::from_secs(2),
+        "remote disconnect exceeded 2s budget: {elapsed:?}"
+    );
+    assert!(matches!(
+        terminal,
+        Some(SseEvent::TaskFailed {
+            error_code: Some(AtomErrorCode::DeviceDisconnected),
+            ..
+        })
+    ));
+}
+
 #[cfg(feature = "failpoints")]
 mod injected_remote {
     use super::*;

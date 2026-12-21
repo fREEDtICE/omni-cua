@@ -54,17 +54,23 @@ jobs:
             --cap-lints=true \
             --package omni-cua-action \
             --package omni-cua-capture \
+            --package omni-cua-model \
             --package omni-cua-runtime \
             --file crates/omni-cua-action/src/active_state.rs \
             --file crates/omni-cua-action/src/composer.rs \
             --file crates/omni-cua-action/src/coord_mapper.rs \
             --file crates/omni-cua-capture/src/tile_diff.rs \
             --file crates/omni-cua-capture/src/latest_frame.rs \
+            --file crates/omni-cua-model/src/action_parser.rs \
+            --file crates/omni-cua-model/src/redact.rs \
             --file crates/omni-cua-runtime/src/device_node.rs \
+            --file crates/omni-cua-runtime/src/display_switch.rs \
+            --file crates/omni-cua-runtime/src/frame_wait.rs \
             --file crates/omni-cua-runtime/src/prefix_cache.rs \
-            --file crates/omni-cua-runtime/src/redact.rs \
+            --file crates/omni-cua-runtime/src/session_memory.rs \
             --file crates/omni-cua-runtime/src/sse_guard.rs \
             --file crates/omni-cua-runtime/src/stagnation.rs \
+            --file crates/omni-cua-runtime/src/steer.rs \
             --test-package omni-cua-harness-tests \
             --features failpoints \
             -- --test invariants --test failpoints -- --test-threads=1

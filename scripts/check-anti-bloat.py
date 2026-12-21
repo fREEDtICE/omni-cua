@@ -414,9 +414,12 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(__file__).resolve().parent.parent
     if args.self_test:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         return subprocess.call(
-            [sys.executable, "-B", "-m", "unittest", "-v", str(root / "tests/contracts/anti_bloat_test.py")],
+            [sys.executable, "-B", str(root / "tests" / "contracts" / "anti_bloat_test.py"), "-v"],
             cwd=root,
+            env=env,
         )
 
     baseline_path = root / "scripts" / "anti-bloat-baseline.json"

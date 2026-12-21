@@ -349,14 +349,87 @@ fn defense4_ci_and_verify_script_cover_all_harness_test_targets() {
 
 #[test]
 fn e2e_test_plan_ids_e2e_01_through_e2e_22_exist() {
-    let plan = std::fs::read_to_string(repo_root().join("docs/02-e2e-test-plan.md")).unwrap();
-    for i in 1..=22 {
+    let root = repo_root();
+    let plan = std::fs::read_to_string(root.join("docs/02-e2e-test-plan.md")).unwrap();
+    let mut heading_ids: Vec<u32> = Vec::new();
+    for line in plan.lines() {
+        if let Some(rest) = line.strip_prefix("#### E2E-") {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let num: u32 = digits.parse().unwrap_or_else(|_| {
+                panic!("invalid E2E heading in docs/02-e2e-test-plan.md: {line}")
+            });
+            heading_ids.push(num);
+        }
+    }
+    let count = u32::try_from(heading_ids.len()).unwrap();
+    assert!(
+        count >= 22,
+        "K2 E2E test plan must define at least 22 acceptance cases, found {count}"
+    );
+    let expected: Vec<u32> = (1..=count).collect();
+    assert_eq!(
+        heading_ids, expected,
+        "K2 E2E headings in docs/02-e2e-test-plan.md must be contiguous 01..={count:02} without gaps or duplicates"
+    );
+    for i in 1..=count {
         let id = format!("E2E-{i:02}");
         assert!(
             plan.contains(&id),
             "K2 E2E test plan missing required acceptance case '{id}'"
         );
     }
+
+    // Cross-document E2E index consistency lock: prevent silent drift across index docs.
+    let end_id = format!("E2E-{count:02}");
+    let range_tilde = format!("`E2E-01`~`{end_id}`");
+    let count_label = format!("{count} 条");
+    assert!(
+        plan.contains(&format!("E2E-01 ~ {end_id}")),
+        "docs/02-e2e-test-plan.md section header must match E2E-01 ~ {end_id}"
+    );
+    let agents = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.contains(&count_label) && agents.contains(&range_tilde),
+        "AGENTS.md E2E count/range must stay in sync with docs/02-e2e-test-plan.md ({count_label}, {range_tilde})"
+    );
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    assert!(
+        readme.contains(&count_label),
+        "README.md E2E count must stay in sync with docs/02-e2e-test-plan.md ({count_label})"
+    );
+    let harness = std::fs::read_to_string(root.join("docs/03-engineering-harness.md")).unwrap();
+    assert!(
+        harness.contains(&range_tilde),
+        "docs/03-engineering-harness.md E2E range must stay in sync ({range_tilde})"
+    );
+    let backlog = std::fs::read_to_string(root.join("docs/BACKLOG.md")).unwrap();
+    assert!(
+        backlog.contains(&range_tilde),
+        "docs/BACKLOG.md E2E range must stay in sync ({range_tilde})"
+    );
+}
+
+#[test]
+fn scheduled_audit_mutants_files_all_exist() {
+    let root = repo_root();
+    let audit =
+        std::fs::read_to_string(root.join(".github/workflows/scheduled-audit.yml")).unwrap();
+    let mut checked = 0usize;
+    for line in audit.lines() {
+        let trimmed = line.trim().trim_end_matches('\\').trim();
+        if let Some(rel) = trimmed.strip_prefix("--file ") {
+            let path = root.join(rel.trim());
+            assert!(
+                path.is_file(),
+                "scheduled-audit.yml cargo-mutants target does not exist: {rel}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 15,
+        "scheduled-audit.yml must list core invariant & Wave 5-7 state-machine modules (found {checked})"
+    );
 }
 
 #[test]

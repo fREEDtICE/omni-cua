@@ -101,7 +101,7 @@ jobs:
       - name: Anti-bloat PR diff gate (dual-track, merge-base ratchet & gc-wave)
         if: github.event_name == 'pull_request'
         env:
-          GC_WAVE: ${{ contains(github.event.pull_request.labels.*.name, 'gc-wave') && '1' || '0' }}
+          GC_WAVE: ${{ (contains(github.event.pull_request.labels.*.name, 'gc-wave') || startsWith(github.head_ref, 'refactor/gc-') || startsWith(github.head_ref, 'chore/gc-')) && '1' || '0' }}
         run: python3 scripts/check-anti-bloat.py --base "origin/${{ github.base_ref }}"
 
       - name: Knowledge layer frontmatter check (push & PR)
@@ -137,21 +137,37 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: smoke-${{ matrix.os }}
 
-      - name: Build & run unit, invariant, contract & black-box tests
+      - name: Platform-specific Clippy (-F forbid & live-device compile check)
+        run: |
+          PROD_FORBID_LINTS=(
+            -F clippy::unwrap_used -F clippy::expect_used -F clippy::panic -F clippy::todo
+            -F clippy::unimplemented -F clippy::dbg_macro -F clippy::undocumented_unsafe_blocks
+            -F clippy::await_holding_lock
+          )
+          cargo clippy --workspace --lib --bins -- -D warnings "${PROD_FORBID_LINTS[@]}"
+          cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
+
+      - name: Build & run unit, invariant, contract, failpoints & black-box tests
         run: |
           cargo build -p omni-cua-runtime -p omni-cua-node-server
           cargo test --workspace --lib --bins
           cargo test -p omni-cua-harness-tests --test invariants
           cargo test -p omni-cua-harness-tests --test contracts
+          cargo test -p omni-cua-harness-tests --features failpoints --test failpoints -- --test-threads=1
           cargo test -p omni-cua-harness-tests --test acceptance_blackbox
 
   cargo-deny:
