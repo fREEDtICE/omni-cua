@@ -4,11 +4,12 @@
 //! in-place switching to secondary monitors without breaking L2 Prefix KV Cache immutability.
 
 use crate::device_node::{DeviceNodeError, FrameReceiver};
-use crate::prefix_cache::AppendOnlySession;
+use crate::session_memory::WorkingMemory;
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
     FrameWaitOutcome, SettleWindows, TaskContext, emit_frame_delta, map_device_error,
-    snapshot_latest_frame_seq, wait_cancelled, wait_for_post_action_frame,
+    snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame,
+    wait_for_post_action_frame,
 };
 use omni_cua_protocol::AtomErrorCode;
 use serde_json::json;
@@ -22,11 +23,55 @@ const AUTO_FOLLOW_RETRY_DELAY: Duration = Duration::from_millis(350);
 const AUTO_FOLLOW_KEYFRAME_SETTLE: Duration = Duration::from_millis(1200);
 const AUTO_FOLLOW_SMALL_DELTA_RATIO: f32 = 0.05;
 
+/// Waits for the first non-stationary L1 frame at the start of a task and emits it into
+/// `WorkingMemory` + SSE stream.
+pub(crate) async fn await_initial_changed_frame(
+    frame_rx: &mut FrameReceiver,
+    memory: &mut WorkingMemory,
+    ctx: &mut TaskContext<'_>,
+) -> bool {
+    match wait_for_l1_changed_frame(
+        frame_rx,
+        &mut ctx.last_frame_seq,
+        ctx.req.stream_config.diff_threshold,
+        ctx.cancel_rx,
+        ctx.sdk_cancel_rx,
+        ctx.deadline,
+    )
+    .await
+    {
+        FrameWaitOutcome::Ready(frame) => {
+            ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
+            emit_frame_delta(ctx, memory, &frame).await
+        }
+        FrameWaitOutcome::Cancelled => {
+            ctx.cancel_and_emit().await;
+            false
+        }
+        FrameWaitOutcome::TimedOut => {
+            ctx.fail_and_emit(
+                AtomErrorCode::InternalError,
+                "timed out waiting for non-stationary frame",
+            )
+            .await;
+            false
+        }
+        FrameWaitOutcome::Disconnected => {
+            ctx.fail_and_emit(
+                AtomErrorCode::DeviceDisconnected,
+                "device video frame stream closed",
+            )
+            .await;
+            false
+        }
+    }
+}
+
 /// Waits for post-action UI settling after mutating ops, automatically hot-switching displays
 /// when `auto_follow_display` is enabled and an `os_open` app landed on a secondary display.
 pub(crate) async fn observe_post_turn_delta(
     frame_rx: &mut FrameReceiver,
-    session: &mut AppendOnlySession,
+    memory: &mut WorkingMemory,
     stagnation: &mut StagnationGuard,
     ctx: &mut TaskContext<'_>,
     has_os_open: bool,
@@ -66,7 +111,7 @@ pub(crate) async fn observe_post_turn_delta(
                 && let Some(app_hint) = opened_app_id
                 && frame.changed_ratio < AUTO_FOLLOW_SMALL_DELTA_RATIO
             {
-                match maybe_auto_follow_display(frame_rx, session, stagnation, ctx, app_hint, true)
+                match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, true)
                     .await
                 {
                     AutoFollowOutcome::SwitchedContinue => return true,
@@ -89,7 +134,7 @@ pub(crate) async fn observe_post_turn_delta(
                 ctx.finish_terminal(stagnated).await;
                 return false;
             }
-            emit_frame_delta(ctx, session, &frame).await
+            emit_frame_delta(ctx, memory, &frame).await
         }
         FrameWaitOutcome::Cancelled => {
             ctx.trace_settle(settle_ms, "cancelled", None);
@@ -107,7 +152,7 @@ pub(crate) async fn observe_post_turn_delta(
         }
         FrameWaitOutcome::TimedOut => {
             if auto_follow_display && let Some(app_hint) = opened_app_id {
-                match maybe_auto_follow_display(frame_rx, session, stagnation, ctx, app_hint, false)
+                match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, false)
                     .await
                 {
                     AutoFollowOutcome::SwitchedContinue => return true,
@@ -121,7 +166,7 @@ pub(crate) async fn observe_post_turn_delta(
                 ctx.finish_terminal(stagnated).await;
                 return false;
             }
-            session.append_turn("user", "post_action_observation: no_visual_change");
+            memory.append_turn("user", "post_action_observation: no_visual_change");
             true
         }
     }
@@ -141,7 +186,7 @@ pub(crate) enum AutoFollowOutcome {
 /// message (preserving L2 Prefix KV Cache immutability), and delivers the new display's keyframe.
 pub(crate) async fn maybe_auto_follow_display(
     frame_rx: &mut FrameReceiver,
-    session: &mut AppendOnlySession,
+    memory: &mut WorkingMemory,
     stagnation: &mut StagnationGuard,
     ctx: &mut TaskContext<'_>,
     opened_app_id: Option<&str>,
@@ -201,7 +246,11 @@ pub(crate) async fn maybe_auto_follow_display(
     let switch_ms = u64::try_from(switch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     ctx.active_display_id = new_display.id.clone().or(Some(target_id));
     let payload = serde_json::to_string(&new_display).unwrap_or_else(|_| "{}".to_string());
-    session.append_turn("user", format!("display_switched: {payload}"));
+    memory.append_turn("user", format!("display_switched: {payload}"));
+    memory.push_ledger_note(format!(
+        "display_switched: {}",
+        new_display.id.as_deref().unwrap_or("unknown")
+    ));
     ctx.trace(
         "display_switched",
         json!({
@@ -227,7 +276,7 @@ pub(crate) async fn maybe_auto_follow_display(
         FrameWaitOutcome::Ready(frame) => {
             ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
             let _ = stagnation.observe_step(1.0, ctx.total_steps, ctx.elapsed_ms());
-            if emit_frame_delta(ctx, session, &frame).await {
+            if emit_frame_delta(ctx, memory, &frame).await {
                 AutoFollowOutcome::SwitchedContinue
             } else {
                 AutoFollowOutcome::Terminated

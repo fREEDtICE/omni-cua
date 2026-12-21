@@ -331,6 +331,7 @@ async fn empty_non_json_turn_retries_once_preserving_l2_prefix_and_fails_on_seco
                 dry_run: false,
                 max_stagnant_steps: 3,
                 stream_config: StreamConfig::default(),
+                context_mode: Default::default(),
             },
             sse_tx,
             crx,

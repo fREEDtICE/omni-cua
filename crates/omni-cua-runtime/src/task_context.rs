@@ -1,15 +1,14 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::perf_trace::PerfTracer;
-use crate::prefix_cache::AppendOnlySession;
 use crate::session_brain::TaskRequest;
+use crate::session_memory::{CompactionReport, SentTurnSnapshot, WorkingMemory};
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::{ContextConfig, ModelImage, ModelMessage, redact_secrets};
+use omni_cua_model::{ContextConfig, ModelImage, ModelTurnRequest, redact_secrets};
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, SseEvent,
 };
 use serde_json::json;
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -79,7 +78,7 @@ impl TurnPerfAcc {
                 "prompt_cache_hit_tokens": self.prompt_cache_hit_tokens,
                 "completion_tokens": self.completion_tokens,
                 "reasoning_tokens": self.reasoning_tokens,
-                "images_in_context": ctx.turn_images.len(),
+                "images_in_context": ctx.images_in_context,
                 "context_window": ctx.context_config.context_window,
                 "max_context_images": ctx.context_config.max_context_images,
                 "context_window_exceeded": self
@@ -109,11 +108,12 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) last_frame_size: (u32, u32),
     pub(crate) active_display_id: Option<String>,
     pub(crate) latest_image_bytes: usize,
-    pub(crate) turn_images: HashMap<u64, ModelImage>,
+    pub(crate) images_in_context: usize,
     pub(crate) context_config: ContextConfig,
     pub(crate) request_timeout_ms: u64,
     pub(crate) exact_secrets: Vec<String>,
     pub(crate) terminated: bool,
+    pub(crate) terminal_record: Option<(&'static str, String)>,
 }
 
 pub(crate) struct TaskContextInit<'a> {
@@ -154,11 +154,12 @@ impl<'a> TaskContext<'a> {
             last_frame_size: (edge, edge),
             active_display_id: None,
             latest_image_bytes: 0,
-            turn_images: HashMap::new(),
+            images_in_context: 0,
             context_config: init.context_config,
             request_timeout_ms: init.request_timeout_ms,
             exact_secrets: init.exact_secrets,
             terminated: false,
+            terminal_record: None,
         }
     }
 
@@ -200,6 +201,20 @@ impl<'a> TaskContext<'a> {
                 "sleep_ms": sleep_ms,
                 "os_exec_ms": exec_ms.saturating_sub(sleep_ms),
                 "ok": ok,
+            }),
+        );
+    }
+
+    pub(crate) fn trace_compaction(&self, report: &CompactionReport) {
+        self.trace(
+            "context_compacted",
+            json!({
+                "level": report.level,
+                "before_tokens": report.before_tokens,
+                "after_tokens": report.after_tokens,
+                "dropped_images": report.dropped_images,
+                "folded_entries": report.folded_entries,
+                "compaction_count": report.compaction_count,
             }),
         );
     }
@@ -253,6 +268,19 @@ impl<'a> TaskContext<'a> {
             return;
         }
         let outcome = event.terminal_outcome();
+        let record = match &event {
+            SseEvent::TaskCompleted {
+                reason, summary, ..
+            } => Some((
+                "completed",
+                self.redact(summary.as_deref().unwrap_or(reason.as_str())),
+            )),
+            SseEvent::TaskFailed { reason, .. } => Some(("failed", self.redact(reason))),
+            SseEvent::TaskCancelled { reason, .. } => Some(("cancelled", self.redact(reason))),
+            SseEvent::TaskStagnated { reason, .. } => Some(("stagnated", self.redact(reason))),
+            _ => None,
+        };
+        self.terminal_record = record;
         let _ = self.device.emergency_stop().await;
         self.terminated = true;
         self.trace(
@@ -356,7 +384,7 @@ pub(crate) fn is_read_only_atom(op: &AtomOp) -> bool {
 
 pub(crate) async fn append_scan_feedback(
     atoms: &[AtomOp],
-    session: &mut AppendOnlySession,
+    memory: &mut WorkingMemory,
     ctx: &mut TaskContext<'_>,
 ) -> bool {
     for op in atoms {
@@ -398,12 +426,12 @@ pub(crate) async fn append_scan_feedback(
                 Some(q) => {
                     let payload = serde_json::to_string(&res.profile.installed_apps)
                         .unwrap_or_else(|_| "[]".to_string());
-                    session.append_turn("user", format!("scan_apps_result({q}): {payload}"));
+                    memory.append_turn("user", format!("scan_apps_result({q}): {payload}"));
                 }
                 None => {
                     let payload =
                         serde_json::to_string(&res.profile).unwrap_or_else(|_| "{}".to_string());
-                    session.append_turn("user", format!("scan_device_result: {payload}"));
+                    memory.append_turn("user", format!("scan_device_result: {payload}"));
                 }
             },
             Err(err) => {
@@ -502,18 +530,18 @@ pub(crate) async fn wait_for_post_action_frame(
 
 pub(crate) async fn emit_frame_delta(
     ctx: &mut TaskContext<'_>,
-    session: &mut AppendOnlySession,
+    memory: &mut WorkingMemory,
     frame: &FramePacket,
 ) -> bool {
     let serialized = serde_json::to_string(frame).unwrap_or_default();
-    let entry_seq = session.append_turn("user", format!("frame_delta: {serialized}"));
+    let entry_seq = memory.append_turn("user", format!("frame_delta: {serialized}"));
     let mut mime_type: Option<&'static str> = None;
     let mut image_bytes: usize = 0;
     if let Some(img) = ctx.device.latest_frame_image(frame.frame_seq).await {
         mime_type = Some(img.mime_type);
         image_bytes = img.bytes.len();
         ctx.latest_image_bytes = image_bytes;
-        ctx.turn_images.insert(
+        memory.turn_images.insert(
             entry_seq,
             ModelImage {
                 mime_type: img.mime_type.to_string(),
@@ -521,6 +549,7 @@ pub(crate) async fn emit_frame_delta(
             },
         );
     }
+    ctx.images_in_context = memory.turn_images.len();
     let perf = if ctx.tracer.is_enabled() {
         ctx.device.latest_frame_perf(frame.frame_seq).await
     } else {
@@ -554,7 +583,7 @@ pub(crate) async fn emit_frame_delta(
 
 pub(crate) async fn emit_dry_run_receipts(
     atoms: &[AtomOp],
-    session: &mut AppendOnlySession,
+    memory: &mut WorkingMemory,
     ctx: &mut TaskContext<'_>,
 ) -> bool {
     let receipts: Vec<AtomReceipt> = atoms
@@ -570,7 +599,7 @@ pub(crate) async fn emit_dry_run_receipts(
             clipboard_text: None,
         })
         .collect();
-    session.append_turn(
+    memory.append_turn(
         "user",
         format!(
             "dry_run_receipts: step={} count={}",
@@ -578,6 +607,11 @@ pub(crate) async fn emit_dry_run_receipts(
             receipts.len()
         ),
     );
+    memory.push_ledger_note(format!(
+        "step {} (dry_run): ok ({} ops)",
+        ctx.total_steps,
+        receipts.len()
+    ));
     ctx.emit(SseEvent::ActionExecuted {
         step: ctx.total_steps,
         receipts,
@@ -592,7 +626,7 @@ pub(crate) async fn handle_batch_result(
     atoms: &[AtomOp],
     raw_macro: Option<&str>,
     exec_elapsed: u64,
-    session: &mut AppendOnlySession,
+    memory: &mut WorkingMemory,
     ctx: &mut TaskContext<'_>,
 ) -> bool {
     match exec_result {
@@ -603,13 +637,19 @@ pub(crate) async fn handle_batch_result(
                 .filter(|m| !m.is_empty())
                 .map(|m| format!(" ({m})"))
                 .unwrap_or_default();
-            session.append_turn(
+            memory.append_turn(
                 "user",
                 format!(
                     "action_receipts step={}{macro_tag}: {summary}",
                     ctx.total_steps
                 ),
             );
+            memory.push_ledger_note(format!(
+                "step {}{}: ok ({} ops)",
+                ctx.total_steps,
+                ctx.redact(&macro_tag),
+                receipts.len()
+            ));
             ctx.emit(SseEvent::ActionExecuted {
                 step: ctx.total_steps,
                 receipts,
@@ -636,13 +676,14 @@ pub(crate) async fn handle_batch_result(
                 error_message: Some(clean.clone()),
                 clipboard_text: None,
             };
-            session.append_turn(
+            memory.append_turn(
                 "user",
                 format!(
                     "action_error step={}: APP_NOT_FOUND {clean}",
                     ctx.total_steps
                 ),
             );
+            memory.push_ledger_note(format!("step {}: APP_NOT_FOUND {clean}", ctx.total_steps));
             ctx.emit(SseEvent::ActionExecuted {
                 step: ctx.total_steps,
                 receipts: vec![receipt],
@@ -668,13 +709,13 @@ const MAX_TOTAL_EMPTY_TURNS: u8 = 3;
 pub(crate) async fn handle_empty_model_turn(
     consecutive_empty: &mut u8,
     total_empty: &mut u8,
-    session: &mut AppendOnlySession,
+    memory: &mut WorkingMemory,
     ctx: &mut TaskContext<'_>,
 ) -> bool {
     *consecutive_empty = consecutive_empty.saturating_add(1);
     *total_empty = total_empty.saturating_add(1);
     if *consecutive_empty <= MAX_CONSECUTIVE_EMPTY_TURNS && *total_empty <= MAX_TOTAL_EMPTY_TURNS {
-        session.append_turn(
+        memory.append_turn(
             "user",
             "protocol_reminder: your last turn emitted no JSON action or completion; \
              output ONLY a valid JSON AtomOp/batch or {\"done\":true,\"summary\":\"...\"}.",
@@ -702,32 +743,33 @@ pub(crate) fn map_device_error(err: &DeviceNodeError) -> (AtomErrorCode, String)
     }
 }
 
-pub(crate) fn build_turn_messages(
-    session: &AppendOnlySession,
+pub(crate) async fn prepare_turn_request(
+    mem: &mut crate::session_memory::WorkingMemoryGuard<'_>,
     ctx: &mut TaskContext<'_>,
-) -> Vec<ModelMessage> {
-    if let Some(max_images) = ctx.context_config.max_context_images {
-        let image_seqs: Vec<u64> = session
-            .entries()
-            .iter()
-            .filter_map(|e| ctx.turn_images.contains_key(&e.seq).then_some(e.seq))
-            .collect();
-        if max_images == 0 {
-            ctx.turn_images.clear();
-        } else if image_seqs.len() > max_images {
-            let min_kept_seq = image_seqs[image_seqs.len() - max_images];
-            ctx.turn_images.retain(|seq, _| *seq >= min_kept_seq);
+) -> Option<(ModelTurnRequest, SentTurnSnapshot)> {
+    let (messages, compaction) = match mem.working_mut().prepare_turn_messages(ctx.context_config) {
+        Ok(pair) => pair,
+        Err(err) => {
+            ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
+                .await;
+            return None;
         }
+    };
+    if let Some(report) = compaction {
+        ctx.trace_compaction(&report);
     }
-    session
-        .entries()
-        .iter()
-        .map(|e| ModelMessage {
-            role: e.role.clone(),
-            content: e.content.clone(),
-            image: ctx.turn_images.get(&e.seq).cloned(),
-        })
-        .collect()
+    let snapshot = mem.working_mut().snapshot_sent_turn();
+    ctx.images_in_context = snapshot.image_count;
+    mem.sync_status();
+    Some((
+        ModelTurnRequest {
+            static_prefix_json: mem.working_mut().prefix_json().unwrap_or_default(),
+            messages,
+            resized_width: ctx.last_frame_size.0,
+            resized_height: ctx.last_frame_size.1,
+        },
+        snapshot,
+    ))
 }
 
 pub(crate) fn resolve_exact_secrets(api_key_env: Option<&str>) -> Vec<String> {

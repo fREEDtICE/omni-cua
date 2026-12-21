@@ -58,6 +58,7 @@ pub struct SessionEntry {
 pub struct AppendOnlySession {
     prefix: SealedPrefix,
     entries: Vec<SessionEntry>,
+    next_seq: u64,
 }
 
 /// Builds the immutable static system prompt describing all 13 canonical `AtomOp` schemas and the
@@ -154,6 +155,7 @@ impl AppendOnlySession {
                 _sealed: (),
             },
             entries: Vec::new(),
+            next_seq: 1,
         })
     }
 
@@ -167,12 +169,35 @@ impl AppendOnlySession {
 
     /// Appends a new turn strictly at the tail; never mutates `prefix` or prior entries.
     pub fn append_turn(&mut self, role: impl Into<String>, content: impl Into<String>) -> u64 {
-        let seq = u64::try_from(self.entries.len()).unwrap_or(0) + 1;
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.entries.push(SessionEntry {
             seq,
             role: role.into(),
             content: content.into(),
         });
+        seq
+    }
+
+    /// Clears historical conversation turns while preserving the immutable `SealedPrefix`
+    /// and strictly monotonic sequence numbering (`ContextMode::Fresh`).
+    pub(crate) fn clear_entries(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Replaces historical turns during epoch compaction while preserving `SealedPrefix`
+    /// and strictly monotonic sequence numbering.
+    pub(crate) fn replace_entries(&mut self, new_entries: Vec<SessionEntry>) {
+        if let Some(max_seq) = new_entries.iter().map(|e| e.seq).max() {
+            self.next_seq = self.next_seq.max(max_seq.saturating_add(1));
+        }
+        self.entries = new_entries;
+    }
+
+    /// Allocates the next monotonic entry sequence number for a synthetic ledger entry.
+    pub(crate) fn allocate_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
         seq
     }
 

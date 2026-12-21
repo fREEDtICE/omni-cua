@@ -1,0 +1,636 @@
+//! Persistent session memory, two-watermark deterministic epoch compaction (L1 image offload
+//! and L2 structured ledger folding), and lightweight read-only status snapshots for control-plane
+//! routers (`Wave 7A`).
+
+use crate::prefix_cache::{AppendOnlySession, PrefixError, SessionEntry, default_system_prompt};
+use omni_cua_model::{
+    CompactionMode, ContextConfig, DEFAULT_COMPACTION_TARGET_RATIO, ModelImage, ModelMessage,
+};
+use omni_cua_protocol::{CoordSpace, DeployMode, DeviceProfile};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
+use thiserror::Error;
+
+const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1024;
+const MAX_RECENT_LEDGER_ITEMS: usize = 6;
+const MAX_LEDGER_ITEM_CHARS: usize = 160;
+const KEEP_RECENT_TAIL_ENTRIES: usize = 2;
+
+/// Controls whether a `run_task` call inherits persisted session history (`continue`, default)
+/// or clears prior conversation entries while preserving the immutable `SealedPrefix` (`fresh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMode {
+    #[default]
+    Continue,
+    Fresh,
+}
+
+/// Lifecycle phase of a `SessionBrain` reported in [`SessionStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPhase {
+    Idle,
+    Running,
+    Closed,
+}
+
+/// Compact, zero-image read-only status snapshot designed for external control-plane routers
+/// (`<300` tokens) and operational observability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatus {
+    pub session_id: String,
+    pub deploy_mode: DeployMode,
+    pub phase: SessionPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_goal: Option<String>,
+    pub completed_tasks: u32,
+    pub compaction_count: u32,
+    pub history_entries: usize,
+    pub images_in_memory: usize,
+    pub estimated_prompt_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reported_prompt_tokens: Option<u64>,
+    pub recent_ledger: Vec<String>,
+}
+
+/// Structured telemetry describing a single epoch compaction pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompactionReport {
+    pub(crate) level: &'static str,
+    pub(crate) before_tokens: u64,
+    pub(crate) after_tokens: u64,
+    pub(crate) dropped_images: usize,
+    pub(crate) folded_entries: usize,
+    pub(crate) compaction_count: u32,
+}
+
+/// Hard-guard error emitted when even the irreducible anchor (`SealedPrefix + active goal + 1 frame`)
+/// cannot fit within the configured `context_window`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub(crate) enum CompactionError {
+    #[error(
+        "context_window ({context_window} tokens) is too small to fit static prefix and latest frame (requires ~{required_tokens} tokens)"
+    )]
+    ContextWindowTooSmall {
+        required_tokens: u64,
+        context_window: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UsageAnchor {
+    prompt_tokens: u64,
+    at_max_seq: u64,
+    at_image_count: usize,
+}
+
+/// Exact memory watermark captured right when a `ModelTurnRequest` is built (before streaming
+/// `ActionBatch` execution can append new receipts or scan results).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SentTurnSnapshot {
+    pub(crate) max_seq: u64,
+    pub(crate) image_count: usize,
+}
+
+/// Owned conversation state checked out exclusively by the active task and returned on drop.
+#[derive(Debug, Default)]
+pub(crate) struct WorkingMemory {
+    session: Option<AppendOnlySession>,
+    pub(crate) turn_images: HashMap<u64, ModelImage>,
+    usage_anchor: Option<UsageAnchor>,
+    pub(crate) compaction_count: u32,
+    pub(crate) completed_tasks: u32,
+    recent_ledger: VecDeque<String>,
+}
+
+impl WorkingMemory {
+    /// Initializes `SealedPrefix` on first task, or reuses it across tasks (`Continue` keeps
+    /// history; `Fresh` clears entries & images while keeping the immutable `SealedPrefix`).
+    pub(crate) fn ensure_session(
+        &mut self,
+        coord_space: CoordSpace,
+        initial_profile: &DeviceProfile,
+        mode: ContextMode,
+    ) -> Result<&mut AppendOnlySession, PrefixError> {
+        if self.session.is_none() {
+            let prompt = default_system_prompt(coord_space);
+            self.session = Some(AppendOnlySession::new(&prompt, initial_profile)?);
+        } else if mode == ContextMode::Fresh {
+            if let Some(session) = self.session.as_mut() {
+                session.clear_entries();
+            }
+            self.turn_images.clear();
+            self.usage_anchor = None;
+            self.recent_ledger.clear();
+        }
+        match self.session.as_mut() {
+            Some(session) => Ok(session),
+            None => Err(PrefixError::EmptySystemPrompt),
+        }
+    }
+
+    pub(crate) fn append_turn(
+        &mut self,
+        role: impl Into<String>,
+        content: impl Into<String>,
+    ) -> u64 {
+        match self.session.as_mut() {
+            Some(session) => session.append_turn(role, content),
+            None => 0,
+        }
+    }
+
+    pub(crate) fn prefix_json(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(|s| String::from_utf8_lossy(s.prefix().canonical_bytes()).into_owned())
+    }
+
+    pub(crate) fn record_task_outcome(&mut self, outcome: &str, detail: &str) {
+        if self.session.is_none() {
+            return;
+        }
+        if outcome == "completed" {
+            self.completed_tasks = self.completed_tasks.saturating_add(1);
+        }
+        let clean_detail = truncate_chars(detail.trim(), MAX_LEDGER_ITEM_CHARS);
+        let entry = format!("task_outcome({outcome}): {clean_detail}");
+        self.append_turn("user", entry.clone());
+        self.push_ledger_note(entry);
+    }
+
+    pub(crate) fn push_ledger_note(&mut self, note: impl AsRef<str>) {
+        let compact = truncate_chars(note.as_ref().trim(), MAX_LEDGER_ITEM_CHARS);
+        if compact.is_empty() {
+            return;
+        }
+        if self.recent_ledger.len() >= MAX_RECENT_LEDGER_ITEMS {
+            self.recent_ledger.pop_front();
+        }
+        self.recent_ledger.push_back(compact);
+    }
+
+    pub(crate) fn snapshot_sent_turn(&self) -> SentTurnSnapshot {
+        let max_seq = self
+            .session
+            .as_ref()
+            .and_then(|s| s.entries().iter().map(|e| e.seq).max())
+            .unwrap_or(0);
+        SentTurnSnapshot {
+            max_seq,
+            image_count: self.turn_images.len(),
+        }
+    }
+
+    pub(crate) fn note_upstream_usage(&mut self, prompt_tokens: u64, sent: SentTurnSnapshot) {
+        self.usage_anchor = Some(UsageAnchor {
+            prompt_tokens,
+            at_max_seq: sent.max_seq,
+            at_image_count: sent.image_count,
+        });
+    }
+
+    pub(crate) fn estimate_prompt_tokens(&self) -> u64 {
+        let Some(session) = self.session.as_ref() else {
+            return 0;
+        };
+        if let Some(anchor) = self.usage_anchor {
+            let delta_text: u64 = session
+                .entries()
+                .iter()
+                .filter(|e| e.seq > anchor.at_max_seq)
+                .map(|e| estimate_text_tokens(&e.content))
+                .sum();
+            let delta_images = self.turn_images.len().saturating_sub(anchor.at_image_count) as u64;
+            return anchor
+                .prompt_tokens
+                .saturating_add(delta_text)
+                .saturating_add(delta_images.saturating_mul(ESTIMATED_TOKENS_PER_IMAGE));
+        }
+        self.estimate_structural_tokens()
+    }
+
+    fn estimate_structural_tokens(&self) -> u64 {
+        let Some(session) = self.session.as_ref() else {
+            return 0;
+        };
+        let prefix_tokens = bytes_to_tokens(session.prefix().canonical_bytes().len());
+        let text_tokens: u64 = session
+            .entries()
+            .iter()
+            .map(|e| estimate_text_tokens(&e.content))
+            .sum();
+        let img_tokens = (self.turn_images.len() as u64).saturating_mul(ESTIMATED_TOKENS_PER_IMAGE);
+        prefix_tokens
+            .saturating_add(text_tokens)
+            .saturating_add(img_tokens)
+    }
+
+    /// Runs two-watermark epoch compaction (when configured & triggered) and returns the
+    /// ready-to-send message sequence plus an optional [`CompactionReport`].
+    pub(crate) fn prepare_turn_messages(
+        &mut self,
+        cfg: ContextConfig,
+    ) -> Result<(Vec<ModelMessage>, Option<CompactionReport>), CompactionError> {
+        let before_tokens = self.estimate_prompt_tokens();
+        let mut dropped_images = 0usize;
+        let mut folded_entries = 0usize;
+        let mut level: Option<&'static str> = None;
+
+        // 1. Hard image cap (batch offload down to `effective_keep_images()` preserves KV cache
+        //    across intermediate turns when `keep < max`).
+        if let Some(max_images) = cfg.max_context_images
+            && self.turn_images.len() > max_images
+        {
+            let keep = cfg.effective_keep_images();
+            let compact_text = cfg.compaction_mode == CompactionMode::Deterministic;
+            let dropped = self.offload_oldest_images(keep, compact_text);
+            if dropped > 0 {
+                dropped_images = dropped_images.saturating_add(dropped);
+                self.usage_anchor = None;
+                level = Some("l1_image_offload");
+            }
+        }
+
+        // 2. Two-watermark deterministic epoch compaction against `context_window`.
+        if cfg.compaction_mode == CompactionMode::Deterministic
+            && let Some(window) = cfg.context_window
+        {
+            let window_u64 = u64::from(window);
+            let high_watermark = ((f64::from(window) * f64::from(cfg.effective_trigger_ratio()))
+                .floor() as u64)
+                .max(1);
+            let target_tokens = ((f64::from(window) * f64::from(DEFAULT_COMPACTION_TARGET_RATIO))
+                .floor() as u64)
+                .max(1);
+
+            if self.estimate_prompt_tokens() >= high_watermark {
+                // Level 1: batch offload older frame images down to `keep_recent_images`.
+                let keep = cfg.effective_keep_images();
+                let dropped = self.offload_oldest_images(keep, true);
+                if dropped > 0 {
+                    dropped_images = dropped_images.saturating_add(dropped);
+                    self.usage_anchor = None;
+                    level = Some("l1_image_offload");
+                }
+
+                // Level 2: deterministic structured ledger folding if still at/above watermark.
+                let after_l1 = self.estimate_prompt_tokens();
+                if after_l1 >= high_watermark || after_l1 > window_u64 {
+                    let folded = self.fold_history_into_ledger(target_tokens);
+                    if folded > 0 {
+                        folded_entries = folded_entries.saturating_add(folded);
+                        self.usage_anchor = None;
+                        level = Some("l2_deterministic_ledger");
+                    }
+                }
+
+                // Emergency visual trim: keep only the latest screenshot if still over window.
+                if self.estimate_prompt_tokens() > window_u64 && self.turn_images.len() > 1 {
+                    let extra_dropped = self.offload_oldest_images(1, true);
+                    if extra_dropped > 0 {
+                        dropped_images = dropped_images.saturating_add(extra_dropped);
+                        self.usage_anchor = None;
+                        if level.is_none() {
+                            level = Some("l1_image_offload");
+                        }
+                    }
+                }
+
+                let final_est = self.estimate_prompt_tokens();
+                if final_est > window_u64 {
+                    return Err(CompactionError::ContextWindowTooSmall {
+                        required_tokens: final_est,
+                        context_window: window,
+                    });
+                }
+            }
+        }
+
+        let report = level.map(|lvl| {
+            self.compaction_count = self.compaction_count.saturating_add(1);
+            let after_tokens = self.estimate_prompt_tokens();
+            self.push_ledger_note(format!(
+                "compacted({lvl}): {before_tokens}->{after_tokens} tok (-{dropped_images} img, -{folded_entries} entries)"
+            ));
+            CompactionReport {
+                level: lvl,
+                before_tokens,
+                after_tokens,
+                dropped_images,
+                folded_entries,
+                compaction_count: self.compaction_count,
+            }
+        });
+
+        let messages = self
+            .session
+            .as_ref()
+            .map(|s| {
+                s.entries()
+                    .iter()
+                    .map(|e| ModelMessage {
+                        role: e.role.clone(),
+                        content: e.content.clone(),
+                        image: self.turn_images.get(&e.seq).cloned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok((messages, report))
+    }
+
+    fn offload_oldest_images(&mut self, keep_recent: usize, compact_frame_text: bool) -> usize {
+        let Some(session) = self.session.as_mut() else {
+            return 0;
+        };
+        let image_seqs: Vec<u64> = session
+            .entries()
+            .iter()
+            .filter_map(|e| self.turn_images.contains_key(&e.seq).then_some(e.seq))
+            .collect();
+        if image_seqs.len() <= keep_recent {
+            return 0;
+        }
+        let drop_count = image_seqs.len() - keep_recent;
+        let dropped_seqs: HashSet<u64> = image_seqs.into_iter().take(drop_count).collect();
+        let before = self.turn_images.len();
+        self.turn_images
+            .retain(|seq, _| !dropped_seqs.contains(seq));
+        let actually_dropped = before.saturating_sub(self.turn_images.len());
+
+        if compact_frame_text && actually_dropped > 0 {
+            let updated: Vec<SessionEntry> = session
+                .entries()
+                .iter()
+                .cloned()
+                .map(|mut e| {
+                    if dropped_seqs.contains(&e.seq) && e.content.starts_with("frame_delta:") {
+                        e.content = format!("frame_delta(compacted): seq={}", e.seq);
+                    }
+                    e
+                })
+                .collect();
+            session.replace_entries(updated);
+        }
+        actually_dropped
+    }
+
+    fn fold_history_into_ledger(&mut self, target_tokens: u64) -> usize {
+        let Some(session) = self.session.as_mut() else {
+            return 0;
+        };
+        let entries = session.entries();
+        if entries.len() <= KEEP_RECENT_TAIL_ENTRIES + 1 {
+            return 0;
+        }
+
+        // Pin: active goal (latest `goal:` entry), all entries still holding images,
+        // and the most recent tail entries so immediate turn feedback stays verbatim.
+        let active_goal_idx = entries.iter().rposition(|e| e.content.starts_with("goal:"));
+        let tail_start = entries.len().saturating_sub(KEEP_RECENT_TAIL_ENTRIES);
+        let mut pinned_indices: HashSet<usize> = (tail_start..entries.len()).collect();
+        if let Some(idx) = active_goal_idx {
+            pinned_indices.insert(idx);
+        }
+        for (idx, e) in entries.iter().enumerate() {
+            if self.turn_images.contains_key(&e.seq) {
+                pinned_indices.insert(idx);
+            }
+        }
+
+        let mut compactable = Vec::new();
+        let mut kept = Vec::new();
+        for (idx, e) in entries.iter().enumerate() {
+            if pinned_indices.contains(&idx) {
+                kept.push(e.clone());
+            } else {
+                compactable.push(e.clone());
+            }
+        }
+        if compactable.is_empty() {
+            return 0;
+        }
+
+        let max_ledger_chars = usize::try_from(target_tokens.saturating_mul(2))
+            .unwrap_or(2048)
+            .clamp(256, 4096);
+        let ledger_text = build_deterministic_ledger(&compactable, max_ledger_chars);
+        let ledger_seq = session.allocate_seq();
+        let mut replaced = Vec::with_capacity(kept.len() + 1);
+        replaced.push(SessionEntry {
+            seq: ledger_seq,
+            role: "user".to_string(),
+            content: ledger_text,
+        });
+        replaced.extend(kept);
+
+        let kept_seqs: HashSet<u64> = replaced.iter().map(|e| e.seq).collect();
+        self.turn_images.retain(|seq, _| kept_seqs.contains(seq));
+        let folded_count = compactable.len();
+        session.replace_entries(replaced);
+        folded_count
+    }
+
+    fn snapshot_counts(&self) -> (usize, usize, u64, Option<u64>, u32, u32, Vec<String>) {
+        let entries = self.session.as_ref().map_or(0, |s| s.entries().len());
+        let imgs = self.turn_images.len();
+        let est = self.estimate_prompt_tokens();
+        let reported = self.usage_anchor.map(|a| a.prompt_tokens);
+        (
+            entries,
+            imgs,
+            est,
+            reported,
+            self.compaction_count,
+            self.completed_tasks,
+            self.recent_ledger.iter().cloned().collect(),
+        )
+    }
+}
+
+/// Session-scoped durable memory + live read-only status cache held inside `SessionBrain`.
+///
+/// Locked only in short synchronous critical sections — NEVER held across `.await`.
+#[derive(Debug)]
+pub(crate) struct SessionMemory {
+    working: Option<WorkingMemory>,
+    status: SessionStatus,
+}
+
+impl SessionMemory {
+    pub(crate) fn new(session_id: String, deploy_mode: DeployMode) -> Self {
+        Self {
+            working: Some(WorkingMemory::default()),
+            status: SessionStatus {
+                session_id,
+                deploy_mode,
+                phase: SessionPhase::Idle,
+                active_goal: None,
+                completed_tasks: 0,
+                compaction_count: 0,
+                history_entries: 0,
+                images_in_memory: 0,
+                estimated_prompt_tokens: 0,
+                last_reported_prompt_tokens: None,
+                recent_ledger: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn status(&self) -> SessionStatus {
+        self.status.clone()
+    }
+
+    pub(crate) fn mark_closed(&mut self) {
+        self.status.phase = SessionPhase::Closed;
+        self.status.active_goal = None;
+    }
+
+    fn sync_from_working(&mut self, working: &WorkingMemory) {
+        let (entries, imgs, est, reported, compactions, completed, ledger) =
+            working.snapshot_counts();
+        self.status.history_entries = entries;
+        self.status.images_in_memory = imgs;
+        self.status.estimated_prompt_tokens = est;
+        self.status.last_reported_prompt_tokens = reported;
+        self.status.compaction_count = compactions;
+        self.status.completed_tasks = completed;
+        self.status.recent_ledger = ledger;
+    }
+}
+
+/// Cancellation-safe RAII checkout guard ensuring [`WorkingMemory`] is always returned to
+/// `SessionBrain` and `phase` reverts from `Running` to `Idle` even if the task future drops.
+pub(crate) struct WorkingMemoryGuard<'a> {
+    slot: &'a Mutex<SessionMemory>,
+    working: Option<WorkingMemory>,
+}
+
+impl<'a> WorkingMemoryGuard<'a> {
+    pub(crate) fn checkout(slot: &'a Mutex<SessionMemory>, goal: &str) -> Self {
+        let working = if let Ok(mut guard) = slot.lock() {
+            if guard.status.phase != SessionPhase::Closed {
+                guard.status.phase = SessionPhase::Running;
+                let trimmed = truncate_chars(goal.trim(), MAX_LEDGER_ITEM_CHARS);
+                guard.status.active_goal = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            guard.working.take().unwrap_or_default()
+        } else {
+            WorkingMemory::default()
+        };
+        Self {
+            slot,
+            working: Some(working),
+        }
+    }
+
+    pub(crate) fn working_mut(&mut self) -> &mut WorkingMemory {
+        self.working.get_or_insert_with(WorkingMemory::default)
+    }
+
+    pub(crate) fn sync_status(&self) {
+        if let Some(working) = self.working.as_ref()
+            && let Ok(mut guard) = self.slot.lock()
+        {
+            guard.sync_from_working(working);
+        }
+    }
+}
+
+impl Drop for WorkingMemoryGuard<'_> {
+    fn drop(&mut self) {
+        let Some(working) = self.working.take() else {
+            return;
+        };
+        if let Ok(mut guard) = self.slot.lock() {
+            guard.sync_from_working(&working);
+            if guard.status.phase == SessionPhase::Running {
+                guard.status.phase = SessionPhase::Idle;
+            }
+            guard.status.active_goal = None;
+            guard.working = Some(working);
+        }
+    }
+}
+
+fn estimate_text_tokens(text: &str) -> u64 {
+    bytes_to_tokens(text.len())
+}
+
+fn bytes_to_tokens(len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        (len as u64).div_ceil(3)
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn build_deterministic_ledger(entries: &[SessionEntry], max_chars: usize) -> String {
+    let mut milestones: Vec<String> = Vec::new();
+    let mut latest_foreground: Option<String> = None;
+    let mut latest_display: Option<String> = None;
+    let mut latest_scan_apps: Option<String> = None;
+
+    for e in entries {
+        let c = e.content.as_str();
+        if c.starts_with("compacted_session_ledger(") {
+            let carried = c.split_once("): ").map_or(c, |(_, body)| body);
+            milestones.push(truncate_chars(carried, 240));
+        } else if c.starts_with("task_outcome(") || c.starts_with("goal:") {
+            milestones.push(truncate_chars(c, 180));
+        } else if c.starts_with("action_receipts ")
+            || c.starts_with("action_error ")
+            || c.starts_with("dry_run_receipts:")
+        {
+            let head = c.split(':').next().unwrap_or(c);
+            let ok_tag = if c.contains("\"ok\":false") || c.starts_with("action_error ") {
+                "err"
+            } else {
+                "ok"
+            };
+            milestones.push(format!("{head}={ok_tag}"));
+        } else if c.starts_with("foreground_update:") {
+            latest_foreground = Some(truncate_chars(c, 120));
+        } else if c.starts_with("display_switched:") {
+            latest_display = Some(truncate_chars(c, 160));
+        } else if c.starts_with("scan_apps_result(") {
+            latest_scan_apps = Some(truncate_chars(c, 220));
+        }
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if !milestones.is_empty() {
+        sections.push(milestones.join(" | "));
+    }
+    if let Some(d) = latest_display {
+        sections.push(d);
+    }
+    if let Some(fg) = latest_foreground {
+        sections.push(fg);
+    }
+    if let Some(apps) = latest_scan_apps {
+        sections.push(apps);
+    }
+    let body = if sections.is_empty() {
+        format!("{} earlier turns compacted", entries.len())
+    } else {
+        sections.join("; ")
+    };
+    let prefix = format!("compacted_session_ledger({} entries): ", entries.len());
+    let budget = max_chars.saturating_sub(prefix.len()).max(64);
+    format!("{prefix}{}", truncate_chars(&body, budget))
+}

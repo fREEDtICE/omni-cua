@@ -1,5 +1,6 @@
 use omni_cua_model::{
-    ContextConfig, ModelTransport, ModelTransportError, OpenAiCompatibleTransport, ThinkingMode,
+    CompactionMode, ContextConfig, ModelTransport, ModelTransportError, OpenAiCompatibleTransport,
+    ThinkingMode,
 };
 use omni_cua_protocol::{CoordSpace, ModelConfig, ModelProvider};
 use serde::Deserialize;
@@ -44,6 +45,12 @@ pub(crate) struct WireModelConfig {
     #[serde(default)]
     max_context_images: Option<usize>,
     #[serde(default)]
+    compaction_mode: CompactionMode,
+    #[serde(default)]
+    compaction_trigger_ratio: Option<f32>,
+    #[serde(default)]
+    keep_recent_images: Option<usize>,
+    #[serde(default)]
     thinking: ThinkingMode,
     #[serde(default)]
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
@@ -55,6 +62,9 @@ impl WireModelConfig {
         let context = ContextConfig {
             context_window: self.context_window,
             max_context_images: self.max_context_images,
+            compaction_mode: self.compaction_mode,
+            compaction_trigger_ratio: self.compaction_trigger_ratio,
+            keep_recent_images: self.keep_recent_images,
         };
         let thinking = self.thinking;
         let extra_body = self.extra_body;

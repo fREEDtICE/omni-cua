@@ -1,17 +1,19 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
-use crate::display_switch::observe_post_turn_delta;
+use crate::display_switch::{await_initial_changed_frame, observe_post_turn_delta};
 use crate::perf_trace::PerfTracer;
-use crate::prefix_cache::{AppendOnlySession, default_system_prompt};
+use crate::session_memory::{
+    ContextMode, SessionMemory, SessionStatus, WorkingMemory, WorkingMemoryGuard,
+};
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
-    FrameWaitOutcome, TaskContext, TaskContextInit, TurnPerfAcc, append_scan_feedback,
-    build_turn_messages, emit_dry_run_receipts, emit_frame_delta, handle_batch_result,
-    handle_empty_model_turn, is_read_only_atom, map_device_error, resolve_exact_secrets,
-    snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame, wait_single_cancel,
+    TaskContext, TaskContextInit, TurnPerfAcc, append_scan_feedback, emit_dry_run_receipts,
+    handle_batch_result, handle_empty_model_turn, is_read_only_atom, map_device_error,
+    prepare_turn_request, resolve_exact_secrets, snapshot_latest_frame_seq, wait_cancelled,
+    wait_single_cancel,
 };
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::{ModelEvent, ModelTransport, ModelTurnRequest};
+use omni_cua_model::{ModelEvent, ModelTransport};
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, DeployMode, DisplayInfo, OpenTarget, ScanRequest,
     ScanResult, SseEvent, StreamConfig,
@@ -47,6 +49,8 @@ pub struct TaskRequest {
     pub max_stagnant_steps: u32,
     #[serde(default)]
     pub stream_config: StreamConfig,
+    #[serde(default)]
+    pub context_mode: ContextMode,
 }
 
 /// Single-trunk `SessionBrain` binding a `DeviceNode` and `ModelTransport` (`docs/01` §2.1).
@@ -58,6 +62,7 @@ pub struct SessionBrain {
     task_lock: Arc<tokio::sync::Mutex<()>>,
     active_cancels: Mutex<Vec<watch::Sender<bool>>>,
     closed_tx: watch::Sender<bool>,
+    memory: Mutex<SessionMemory>,
     tracer: PerfTracer,
     auto_follow_display: bool,
 }
@@ -106,14 +111,17 @@ impl SessionBrain {
         device: Arc<dyn DeviceNode>,
         transport: Arc<dyn ModelTransport>,
     ) -> Self {
+        let session_id = session_id.into();
+        let memory = Mutex::new(SessionMemory::new(session_id.clone(), deploy_mode));
         Self {
-            session_id: session_id.into(),
+            session_id,
             deploy_mode,
             device,
             transport,
             task_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_cancels: Mutex::new(Vec::new()),
             closed_tx: watch::channel(false).0,
+            memory,
             tracer: PerfTracer::from_env(),
             auto_follow_display: true,
         }
@@ -145,6 +153,15 @@ impl SessionBrain {
 
     pub fn deploy_mode(&self) -> DeployMode {
         self.deploy_mode
+    }
+
+    /// Returns a lightweight, zero-image read-only status snapshot suitable for external
+    /// control-plane routers and operational monitoring.
+    pub fn status(&self) -> SessionStatus {
+        match self.memory.lock() {
+            Ok(mem) => mem.status(),
+            Err(poisoned) => poisoned.into_inner().status(),
+        }
     }
 
     /// Acquires exclusive task slot; returns `None` if a task is already running on this session.
@@ -220,6 +237,9 @@ impl SessionBrain {
     /// Permanently closes the session, cancels active tasks, releases held OS keys/pointers,
     /// and tears down attached capture streams off the async worker thread (idempotent).
     pub async fn shutdown(&self) {
+        if let Ok(mut mem) = self.memory.lock() {
+            mem.mark_closed();
+        }
         if let Ok(guard) = self.active_cancels.lock() {
             self.closed_tx.send_replace(true);
             for tx in guard.iter() {
@@ -274,15 +294,24 @@ impl SessionBrain {
             &mut sdk_rx,
         );
 
-        self.run_task_loop(&mut ctx).await;
+        let safe_goal = ctx.redact(&req.goal);
+        let mut mem_guard = WorkingMemoryGuard::checkout(&self.memory, &safe_goal);
+        self.run_task_loop(&mut ctx, &mut mem_guard).await;
+        if let Some((outcome, detail)) = ctx.terminal_record.take() {
+            mem_guard
+                .working_mut()
+                .record_task_outcome(outcome, &detail);
+        }
+        drop(mem_guard);
         // Belt-and-suspenders: guarantee ActiveState is clean even on early SSE client disconnect.
         let _ = self.device.emergency_stop().await;
     }
 
-    async fn run_task_loop(&self, ctx: &mut TaskContext<'_>) {
-        let Some((mut session, mut frame_rx)) = self.initialize_task(ctx).await else {
+    async fn run_task_loop(&self, ctx: &mut TaskContext<'_>, mem: &mut WorkingMemoryGuard<'_>) {
+        let Some(mut frame_rx) = self.initialize_task(ctx, mem.working_mut()).await else {
             return;
         };
+        mem.sync_status();
 
         let mut stagnation = StagnationGuard::new(
             ctx.req.max_stagnant_steps,
@@ -305,17 +334,15 @@ impl SessionBrain {
             }
 
             if need_initial_frame {
-                if !self
-                    .await_initial_changed_frame(&mut frame_rx, &mut session, ctx)
-                    .await
-                {
+                if !await_initial_changed_frame(&mut frame_rx, mem.working_mut(), ctx).await {
                     return;
                 }
                 need_initial_frame = false;
+                mem.sync_status();
             }
 
             match self
-                .run_single_turn(&mut frame_rx, &mut session, ctx, max_steps)
+                .run_single_turn(&mut frame_rx, mem, ctx, max_steps)
                 .await
             {
                 TurnOutcome::Terminated => return,
@@ -324,7 +351,7 @@ impl SessionBrain {
                         if handle_empty_model_turn(
                             &mut consecutive_empty_turns,
                             &mut total_empty_turns,
-                            &mut session,
+                            mem.working_mut(),
                             ctx,
                         )
                         .await
@@ -337,7 +364,7 @@ impl SessionBrain {
                     if flags.has_mutating_op
                         && !observe_post_turn_delta(
                             &mut frame_rx,
-                            &mut session,
+                            mem.working_mut(),
                             &mut stagnation,
                             ctx,
                             flags.has_os_open,
@@ -348,6 +375,7 @@ impl SessionBrain {
                     {
                         return;
                     }
+                    mem.sync_status();
                 }
             }
         }
@@ -364,7 +392,8 @@ impl SessionBrain {
     async fn initialize_task(
         &self,
         ctx: &mut TaskContext<'_>,
-    ) -> Option<(AppendOnlySession, FrameReceiver)> {
+        memory: &mut WorkingMemory,
+    ) -> Option<FrameReceiver> {
         if ctx.req.goal.trim().is_empty() {
             ctx.fail_and_emit(AtomErrorCode::InternalError, "task goal must not be empty")
                 .await;
@@ -394,15 +423,15 @@ impl SessionBrain {
         };
         ctx.active_display_id = scan.profile.display.id.clone();
 
-        let prompt = default_system_prompt(self.transport.config().coord_space);
-        let mut session = match AppendOnlySession::new(&prompt, &scan.profile) {
-            Ok(s) => s,
-            Err(err) => {
-                ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
-                    .await;
-                return None;
-            }
-        };
+        if let Err(err) = memory.ensure_session(
+            self.transport.config().coord_space,
+            &scan.profile,
+            ctx.req.context_mode,
+        ) {
+            ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
+                .await;
+            return None;
+        }
 
         let sub_start = Instant::now();
         let sub_res = tokio::select! {
@@ -435,72 +464,26 @@ impl SessionBrain {
             return None;
         }
 
-        session.append_turn("user", format!("goal: {}", ctx.req.goal.trim()));
+        memory.append_turn("user", format!("goal: {}", ctx.req.goal.trim()));
+        memory.push_ledger_note(format!("goal: {}", ctx.redact(ctx.req.goal.trim())));
         if let Some(fg) = &scan.profile.foreground {
-            session.append_turn(
+            memory.append_turn(
                 "user",
                 format!("foreground_update: {} ({})", fg.app_id, fg.title),
             );
         }
-        Some((session, frame_rx))
-    }
-
-    async fn await_initial_changed_frame(
-        &self,
-        frame_rx: &mut FrameReceiver,
-        session: &mut AppendOnlySession,
-        ctx: &mut TaskContext<'_>,
-    ) -> bool {
-        match wait_for_l1_changed_frame(
-            frame_rx,
-            &mut ctx.last_frame_seq,
-            ctx.req.stream_config.diff_threshold,
-            ctx.cancel_rx,
-            ctx.sdk_cancel_rx,
-            ctx.deadline,
-        )
-        .await
-        {
-            FrameWaitOutcome::Ready(frame) => {
-                ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
-                emit_frame_delta(ctx, session, &frame).await
-            }
-            FrameWaitOutcome::Cancelled => {
-                ctx.cancel_and_emit().await;
-                false
-            }
-            FrameWaitOutcome::TimedOut => {
-                ctx.fail_and_emit(
-                    AtomErrorCode::InternalError,
-                    "timed out waiting for non-stationary frame",
-                )
-                .await;
-                false
-            }
-            FrameWaitOutcome::Disconnected => {
-                ctx.fail_and_emit(
-                    AtomErrorCode::DeviceDisconnected,
-                    "device video frame stream closed",
-                )
-                .await;
-                false
-            }
-        }
+        Some(frame_rx)
     }
 
     async fn run_single_turn(
         &self,
         frame_rx: &mut FrameReceiver,
-        session: &mut AppendOnlySession,
+        mem: &mut WorkingMemoryGuard<'_>,
         ctx: &mut TaskContext<'_>,
         max_steps: u32,
     ) -> TurnOutcome {
-        let turn_req = ModelTurnRequest {
-            static_prefix_json: String::from_utf8_lossy(session.prefix().canonical_bytes())
-                .into_owned(),
-            messages: build_turn_messages(session, ctx),
-            resized_width: ctx.last_frame_size.0,
-            resized_height: ctx.last_frame_size.1,
+        let Some((turn_req, sent_snapshot)) = prepare_turn_request(mem, ctx).await else {
+            return TurnOutcome::Terminated;
         };
 
         ctx.turn_count = ctx.turn_count.saturating_add(1);
@@ -564,15 +547,24 @@ impl SessionBrain {
                         return TurnOutcome::Terminated;
                     }
                     match self
-                        .execute_planned_batch(atoms, raw_macro, session, ctx, &mut stream_handle)
+                        .execute_planned_batch(
+                            atoms,
+                            raw_macro,
+                            mem.working_mut(),
+                            ctx,
+                            &mut stream_handle,
+                        )
                         .await
                     {
                         BatchExecOutcome::Succeeded => {
                             if let Some(hint) = batch_open_hint {
                                 flags.opened_app_id = Some(hint);
                             }
+                            mem.sync_status();
                         }
-                        BatchExecOutcome::RecoverableFailure => {}
+                        BatchExecOutcome::RecoverableFailure => {
+                            mem.sync_status();
+                        }
                         BatchExecOutcome::Terminated => {
                             turn_perf.flush(ctx);
                             return TurnOutcome::Terminated;
@@ -586,6 +578,9 @@ impl SessionBrain {
                     reasoning_tokens,
                     ttft_ms,
                 } => {
+                    mem.working_mut()
+                        .note_upstream_usage(prompt_tokens, sent_snapshot);
+                    mem.sync_status();
                     turn_perf.note_usage(
                         prompt_tokens,
                         prompt_cache_hit_tokens,
@@ -689,12 +684,12 @@ impl SessionBrain {
         &self,
         atoms: Vec<AtomOp>,
         raw_macro: Option<String>,
-        session: &mut AppendOnlySession,
+        memory: &mut WorkingMemory,
         ctx: &mut TaskContext<'_>,
         stream_handle: &mut StreamHandle,
     ) -> BatchExecOutcome {
         if ctx.req.dry_run {
-            if !emit_dry_run_receipts(&atoms, session, ctx).await {
+            if !emit_dry_run_receipts(&atoms, memory, ctx).await {
                 stream_handle.abort();
                 return BatchExecOutcome::Terminated;
             }
@@ -739,7 +734,7 @@ impl SessionBrain {
             &atoms,
             raw_macro.as_deref(),
             exec_elapsed,
-            session,
+            memory,
             ctx,
         )
         .await
@@ -747,7 +742,7 @@ impl SessionBrain {
             stream_handle.abort();
             return BatchExecOutcome::Terminated;
         }
-        if exec_ok && !append_scan_feedback(&atoms, session, ctx).await {
+        if exec_ok && !append_scan_feedback(&atoms, memory, ctx).await {
             stream_handle.abort();
             return BatchExecOutcome::Terminated;
         }

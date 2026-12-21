@@ -883,6 +883,7 @@ async fn custom_high_diff_threshold_is_not_bypassed_by_dirty_rects_or_small_tile
             diff_threshold: 0.05,
             ..StreamConfig::default()
         },
+        context_mode: Default::default(),
     };
     brain.run_task(req, sse_tx, crx).await;
     let mut events = Vec::new();

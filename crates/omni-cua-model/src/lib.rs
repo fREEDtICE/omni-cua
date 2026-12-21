@@ -22,25 +22,54 @@ pub use redact::redact_secrets;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
 /// Upper bound for per-request HTTP/SSE timeout (24 hours) to prevent timer arithmetic overflow.
 pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
+/// Default high-watermark ratio of `context_window` triggering epoch compaction.
+pub const DEFAULT_COMPACTION_TRIGGER_RATIO: f32 = 0.80;
+/// Default target low-watermark ratio of `context_window` after deterministic epoch compaction.
+pub const DEFAULT_COMPACTION_TARGET_RATIO: f32 = 0.40;
+/// Default number of recent frame screenshots kept after a compaction pass.
+pub const DEFAULT_KEEP_RECENT_IMAGES: usize = 2;
 
-/// System-wide context budget configuration shared across all model providers
+/// Strategy governing automatic context compaction when `context_window` is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionMode {
+    /// Two-watermark epoch compaction: Level 1 batch image offload + Level 2 deterministic
+    /// structured ledger folding (0ms latency, zero extra model calls, preserves L2 KV Cache).
+    #[default]
+    Deterministic,
+    /// Disable automatic token/epoch compaction (only `max_context_images` cap applies if set).
+    Off,
+}
+
+/// System-wide context budget & compaction configuration shared across all model providers
 /// (`DeepSeek` / `Qwen` / `OpenaiCompatible`, including local Ollama/vLLM/SGLang).
 ///
-/// Both fields default to `None` so strict Append-Only L2 Prefix KV Cache behavior
+/// Optional bounds default to `None` so strict Append-Only L2 Prefix KV Cache behavior
 /// is preserved unless explicitly configured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct ContextConfig {
     /// Optional model context window size in tokens (must be `> 0` when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
-    /// Optional cap on how many recent frame screenshots remain attached in the prompt
-    /// (must be `> 0` when set; older frames keep their text metadata without image bytes).
+    /// Optional cap on how many frame screenshots remain attached in the prompt
+    /// (must be `> 0` when set; exceeding triggers batch offload down to `effective_keep_images()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_images: Option<usize>,
+    /// Automatic compaction strategy when `context_window` is configured (default: `deterministic`).
+    #[serde(default)]
+    pub compaction_mode: CompactionMode,
+    /// Optional high-watermark fraction of `context_window` triggering epoch compaction
+    /// (must be finite and in `(0.0, 1.0]`, default `0.80`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_trigger_ratio: Option<f32>,
+    /// Optional number of recent frame screenshots preserved after a compaction pass
+    /// (must be `> 0` and `<= max_context_images` when both set; default `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_recent_images: Option<usize>,
 }
 
 impl ContextConfig {
-    /// Validates optional context fields, rejecting explicit zero limits.
+    /// Validates optional context & compaction fields, rejecting zero or contradictory bounds.
     pub fn validate(&self) -> Result<(), ModelTransportError> {
         if self.context_window == Some(0) {
             return Err(ModelTransportError::InvalidConfig(
@@ -52,7 +81,43 @@ impl ContextConfig {
                 "max_context_images must be greater than 0".to_string(),
             ));
         }
+        if self.keep_recent_images == Some(0) {
+            return Err(ModelTransportError::InvalidConfig(
+                "keep_recent_images must be greater than 0".to_string(),
+            ));
+        }
+        if let (Some(keep), Some(max)) = (self.keep_recent_images, self.max_context_images)
+            && keep > max
+        {
+            return Err(ModelTransportError::InvalidConfig(
+                "keep_recent_images must not exceed max_context_images".to_string(),
+            ));
+        }
+        if let Some(ratio) = self.compaction_trigger_ratio
+            && (!ratio.is_finite() || ratio <= 0.0 || ratio > 1.0)
+        {
+            return Err(ModelTransportError::InvalidConfig(
+                "compaction_trigger_ratio must be finite and in (0.0, 1.0]".to_string(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Returns the effective high-watermark ratio (`0.80` by default).
+    pub fn effective_trigger_ratio(&self) -> f32 {
+        self.compaction_trigger_ratio
+            .unwrap_or(DEFAULT_COMPACTION_TRIGGER_RATIO)
+    }
+
+    /// Returns the effective screenshot retention target after compaction (`>= 1`).
+    pub fn effective_keep_images(&self) -> usize {
+        let base = self
+            .keep_recent_images
+            .unwrap_or(DEFAULT_KEEP_RECENT_IMAGES);
+        match self.max_context_images {
+            Some(max) => base.min(max).max(1),
+            None => base.max(1),
+        }
     }
 }
 

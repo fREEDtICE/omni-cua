@@ -6,6 +6,8 @@ mod multi_display;
 mod perf_observability;
 mod remote_dual_mode;
 mod session_brain;
+mod session_memory;
+mod session_memory_edge;
 mod thinking_policy;
 
 use omni_cua_action::{ActiveState, AtomComposer, CoordMapper, VirtualDesktopBounds};
