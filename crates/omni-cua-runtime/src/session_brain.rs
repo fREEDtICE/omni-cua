@@ -5,13 +5,13 @@ use crate::prefix_cache::{AppendOnlySession, default_system_prompt};
 use crate::stagnation::StagnationGuard;
 use crate::task_context::{
     FrameWaitOutcome, TaskContext, TaskContextInit, TurnPerfAcc, append_scan_feedback,
-    emit_dry_run_receipts, emit_frame_delta, handle_batch_result, handle_empty_model_turn,
-    is_read_only_atom, map_device_error, resolve_exact_secrets, snapshot_latest_frame_seq,
-    wait_cancelled, wait_for_l1_changed_frame, wait_single_cancel,
+    build_turn_messages, emit_dry_run_receipts, emit_frame_delta, handle_batch_result,
+    handle_empty_model_turn, is_read_only_atom, map_device_error, resolve_exact_secrets,
+    snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame, wait_single_cancel,
 };
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::{ModelEvent, ModelMessage, ModelTransport, ModelTurnRequest};
+use omni_cua_model::{ModelEvent, ModelTransport, ModelTurnRequest};
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, DeployMode, DisplayInfo, OpenTarget, ScanRequest,
     ScanResult, SseEvent, StreamConfig,
@@ -256,6 +256,8 @@ impl SessionBrain {
             slot: &self.active_cancels,
         };
         let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
+        let request_timeout_ms =
+            u64::try_from(self.transport.request_timeout().as_millis()).unwrap_or(u64::MAX);
         let mut ctx = TaskContext::new(
             TaskContextInit {
                 session_id: &self.session_id,
@@ -264,6 +266,8 @@ impl SessionBrain {
                 device: self.device.as_ref(),
                 sse_tx: &sse_tx,
                 default_edge: self.transport.config().image_max_long_edge,
+                context_config: self.transport.context_config(),
+                request_timeout_ms,
                 exact_secrets,
             },
             &mut cancel_rx,
@@ -494,15 +498,7 @@ impl SessionBrain {
         let turn_req = ModelTurnRequest {
             static_prefix_json: String::from_utf8_lossy(session.prefix().canonical_bytes())
                 .into_owned(),
-            messages: session
-                .entries()
-                .iter()
-                .map(|e| ModelMessage {
-                    role: e.role.clone(),
-                    content: e.content.clone(),
-                    image: ctx.turn_images.get(&e.seq).cloned(),
-                })
-                .collect(),
+            messages: build_turn_messages(session, ctx),
             resized_width: ctx.last_frame_size.0,
             resized_height: ctx.last_frame_size.1,
         };

@@ -4,7 +4,7 @@ use crate::prefix_cache::AppendOnlySession;
 use crate::session_brain::TaskRequest;
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::{ModelImage, redact_secrets};
+use omni_cua_model::{ContextConfig, ModelImage, ModelMessage, redact_secrets};
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, SseEvent,
 };
@@ -80,6 +80,12 @@ impl TurnPerfAcc {
                 "completion_tokens": self.completion_tokens,
                 "reasoning_tokens": self.reasoning_tokens,
                 "images_in_context": ctx.turn_images.len(),
+                "context_window": ctx.context_config.context_window,
+                "max_context_images": ctx.context_config.max_context_images,
+                "context_window_exceeded": self
+                    .prompt_tokens
+                    .zip(ctx.context_config.context_window)
+                    .map(|(used, cap)| used > u64::from(cap)),
                 "latest_image_bytes": ctx.latest_image_bytes,
                 "done": self.done,
             }),
@@ -104,6 +110,8 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) active_display_id: Option<String>,
     pub(crate) latest_image_bytes: usize,
     pub(crate) turn_images: HashMap<u64, ModelImage>,
+    pub(crate) context_config: ContextConfig,
+    pub(crate) request_timeout_ms: u64,
     pub(crate) exact_secrets: Vec<String>,
     pub(crate) terminated: bool,
 }
@@ -115,6 +123,8 @@ pub(crate) struct TaskContextInit<'a> {
     pub(crate) device: &'a dyn DeviceNode,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
     pub(crate) default_edge: u32,
+    pub(crate) context_config: ContextConfig,
+    pub(crate) request_timeout_ms: u64,
     pub(crate) exact_secrets: Vec<String>,
 }
 
@@ -145,6 +155,8 @@ impl<'a> TaskContext<'a> {
             active_display_id: None,
             latest_image_bytes: 0,
             turn_images: HashMap::new(),
+            context_config: init.context_config,
+            request_timeout_ms: init.request_timeout_ms,
             exact_secrets: init.exact_secrets,
             terminated: false,
         }
@@ -164,6 +176,9 @@ impl<'a> TaskContext<'a> {
                 "display_logical": scan.profile.display.logical_size,
                 "display_physical": scan.profile.display.physical_size,
                 "scale_factor": scan.profile.display.scale_factor,
+                "request_timeout_ms": self.request_timeout_ms,
+                "context_window": self.context_config.context_window,
+                "max_context_images": self.context_config.max_context_images,
             }),
         );
     }
@@ -685,6 +700,34 @@ pub(crate) fn map_device_error(err: &DeviceNodeError) -> (AtomErrorCode, String)
         }
         DeviceNodeError::ScanFailed(msg) => (AtomErrorCode::InternalError, msg.clone()),
     }
+}
+
+pub(crate) fn build_turn_messages(
+    session: &AppendOnlySession,
+    ctx: &mut TaskContext<'_>,
+) -> Vec<ModelMessage> {
+    if let Some(max_images) = ctx.context_config.max_context_images {
+        let image_seqs: Vec<u64> = session
+            .entries()
+            .iter()
+            .filter_map(|e| ctx.turn_images.contains_key(&e.seq).then_some(e.seq))
+            .collect();
+        if max_images == 0 {
+            ctx.turn_images.clear();
+        } else if image_seqs.len() > max_images {
+            let min_kept_seq = image_seqs[image_seqs.len() - max_images];
+            ctx.turn_images.retain(|seq, _| *seq >= min_kept_seq);
+        }
+    }
+    session
+        .entries()
+        .iter()
+        .map(|e| ModelMessage {
+            role: e.role.clone(),
+            content: e.content.clone(),
+            image: ctx.turn_images.get(&e.seq).cloned(),
+        })
+        .collect()
 }
 
 pub(crate) fn resolve_exact_secrets(api_key_env: Option<&str>) -> Vec<String> {

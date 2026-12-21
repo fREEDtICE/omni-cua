@@ -9,12 +9,52 @@ pub mod redact;
 use async_trait::async_trait;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::{AtomOp, CoordError, CoordSpace, ModelConfig, NormalizedCoord};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub use http_transport::{OpenAiCompatibleTransport, ThinkingMode};
 pub use redact::redact_secrets;
+
+/// Default per-request HTTP/SSE model timeout in seconds when omitted from config.
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
+/// Upper bound for per-request HTTP/SSE timeout (24 hours) to prevent timer arithmetic overflow.
+pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
+
+/// System-wide context budget configuration shared across all model providers
+/// (`DeepSeek` / `Qwen` / `OpenaiCompatible`, including local Ollama/vLLM/SGLang).
+///
+/// Both fields default to `None` so strict Append-Only L2 Prefix KV Cache behavior
+/// is preserved unless explicitly configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextConfig {
+    /// Optional model context window size in tokens (must be `> 0` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// Optional cap on how many recent frame screenshots remain attached in the prompt
+    /// (must be `> 0` when set; older frames keep their text metadata without image bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_images: Option<usize>,
+}
+
+impl ContextConfig {
+    /// Validates optional context fields, rejecting explicit zero limits.
+    pub fn validate(&self) -> Result<(), ModelTransportError> {
+        if self.context_window == Some(0) {
+            return Err(ModelTransportError::InvalidConfig(
+                "context_window must be greater than 0".to_string(),
+            ));
+        }
+        if self.max_context_images == Some(0) {
+            return Err(ModelTransportError::InvalidConfig(
+                "max_context_images must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Zero-copy encoded image attached to a multimodal `ModelMessage` (`docs/01` §7.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +114,16 @@ pub enum ModelEvent {
 #[async_trait]
 pub trait ModelTransport: Send + Sync {
     fn config(&self) -> &ModelConfig;
+
+    /// Returns the per-request HTTP/SSE timeout configured for this transport.
+    fn request_timeout(&self) -> Duration {
+        Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS)
+    }
+
+    /// Returns the system-wide context configuration attached to this transport.
+    fn context_config(&self) -> ContextConfig {
+        ContextConfig::default()
+    }
 
     /// Streams one model turn into normalized events.
     async fn next_turn(&self) -> Result<Vec<ModelEvent>, ModelTransportError>;
