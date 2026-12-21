@@ -1,256 +1,19 @@
-use axum::extract::Path;
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{delete, get, post};
+use axum::response::sse::{Event, Sse};
+use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::{ChildKillGuard, require_binary};
-
-#[derive(Clone)]
-struct MockRemoteDevice {
-    frame_tx: Arc<watch::Sender<u64>>,
-    next_seq: Arc<AtomicU64>,
-    executed_ops: Arc<Mutex<Vec<String>>>,
-}
-
-impl MockRemoteDevice {
-    fn new() -> Self {
-        let (tx, _rx) = watch::channel(1_u64);
-        Self {
-            frame_tx: Arc::new(tx),
-            next_seq: Arc::new(AtomicU64::new(1)),
-            executed_ops: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    fn publish_next_frame(&self) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.frame_tx.send(seq);
-        seq
-    }
-}
-
-fn build_external_device_router(dev: MockRemoteDevice) -> Router {
-    let dev_atoms = dev.clone();
-    let dev_frames = dev.clone();
-    Router::new()
-        .route(
-            "/node/v1/sessions",
-            post(|| async {
-                (
-                    StatusCode::CREATED,
-                    Json(json!({ "node_session_id": "node_bb_0001" })),
-                )
-            }),
-        )
-        .route(
-            "/node/v1/sessions/{id}",
-            delete(|Path(id): Path<String>| async move {
-                Json(json!({ "deleted": true, "node_session_id": id }))
-            }),
-        )
-        .route(
-            "/node/v1/sessions/{id}/scan",
-            post(|| async {
-                Json(json!({
-                    "profile": {
-                        "os": "macos",
-                        "display": {
-                            "id": "display_0",
-                            "is_primary": true,
-                            "origin": [0, 0],
-                            "logical_size": [640, 400],
-                            "physical_size": [640, 400],
-                            "scale_factor": 1.0,
-                            "rotation": 0
-                        },
-                        "installed_apps": []
-                    }
-                }))
-            }),
-        )
-        .route(
-            "/node/v1/sessions/{id}/displays",
-            get(|| async {
-                Json(json!({
-                    "displays": [{
-                        "id": "display_0",
-                        "is_primary": true,
-                        "origin": [0, 0],
-                        "logical_size": [640, 400],
-                        "physical_size": [640, 400],
-                        "scale_factor": 1.0,
-                        "rotation": 0
-                    }]
-                }))
-            }),
-        )
-        .route(
-            "/node/v1/sessions/{id}/stop",
-            post(|| async { Json(json!({ "stopped": true })) }),
-        )
-        .route(
-            "/node/v1/sessions/{id}/atoms",
-            post(move |Json(body): Json<Value>| {
-                let dev = dev_atoms.clone();
-                async move {
-                    let atoms = body["atoms"].as_array().cloned().unwrap_or_default();
-                    let mut receipts = Vec::with_capacity(atoms.len());
-                    let mut ops = dev.executed_ops.lock().unwrap();
-                    for (idx, atom) in atoms.iter().enumerate() {
-                        let op = atom["op"].as_str().unwrap_or("unknown").to_string();
-                        ops.push(op.clone());
-                        receipts.push(json!({
-                            "index": idx,
-                            "op": op,
-                            "ok": true,
-                            "elapsed_ms": 1
-                        }));
-                    }
-                    Json(json!({ "receipts": receipts }))
-                }
-            }),
-        )
-        .route(
-            "/node/v1/sessions/{id}/frames",
-            post(move || {
-                let dev = dev_frames.clone();
-                async move {
-                    let mut rx = dev.frame_tx.subscribe();
-                    let (tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(8);
-                    tokio::spawn(async move {
-                        let mut last_sent = 0_u64;
-                        loop {
-                            let seq = *rx.borrow_and_update();
-                            if seq > last_sent {
-                                last_sent = seq;
-                                let env = json!({
-                                    "packet": {
-                                        "frame_seq": seq,
-                                        "ts_ms": seq * 100,
-                                        "is_keyframe": seq == 1,
-                                        "width": 640,
-                                        "height": 400,
-                                        "changed_ratio": 0.5,
-                                        "dirty_rects": [{ "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 }]
-                                    },
-                                    "image_mime": "image/jpeg",
-                                    "image_base64": "/9j/2w=="
-                                });
-                                if tx
-                                    .send(Ok(Event::default().event("frame").data(env.to_string())))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            if rx.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default())
-                }
-            }),
-        )
-}
-
-async fn spawn_http_router(router: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    (format!("http://{addr}"), handle)
-}
-
-fn spawn_omni_cua_serve(perf_trace: Option<&std::path::Path>) -> (String, ChildKillGuard) {
-    let bin = require_binary("omni-cua");
-    let mut cmd = Command::new(&bin);
-    cmd.args(["serve", "--bind", "127.0.0.1:0"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(path) = perf_trace {
-        cmd.env("OMNI_CUA_TRACE_FILE", path);
-    }
-    let mut child = cmd.spawn().expect("spawn omni-cua serve");
-    let stdout = child.stdout.take().expect("capture stdout");
-    let guard = ChildKillGuard(child);
-    let mut banner = String::new();
-    BufReader::new(stdout)
-        .read_line(&mut banner)
-        .expect("read omni-cua banner");
-    let url = banner
-        .trim()
-        .strip_prefix("omni-cua listening on ")
-        .unwrap_or_else(|| panic!("unexpected omni-cua banner: {banner}"))
-        .to_string();
-    (url, guard)
-}
-
-fn openai_sse_events(content: &str, prompt_tokens: u64) -> Vec<Event> {
-    vec![
-        Event::default()
-            .data(json!({ "choices": [{ "delta": { "content": content } }] }).to_string()),
-        Event::default().data(
-            json!({
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "prompt_cache_hit_tokens": prompt_tokens / 2,
-                    "completion_tokens": 20
-                }
-            })
-            .to_string(),
-        ),
-        Event::default().data("[DONE]"),
-    ]
-}
-
-fn message_texts(body: &Value) -> Vec<String> {
-    body["messages"]
-        .as_array()
-        .map(|msgs| {
-            msgs.iter()
-                .filter_map(|m| match &m["content"] {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Array(parts) => parts
-                        .iter()
-                        .find_map(|p| p["text"].as_str().map(str::to_string)),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn image_count(body: &Value) -> usize {
-    body["messages"]
-        .as_array()
-        .map(|msgs| {
-            msgs.iter()
-                .filter(|m| {
-                    m["content"].as_array().is_some_and(|parts| {
-                        parts
-                            .iter()
-                            .any(|p| p["type"].as_str() == Some("image_url"))
-                    })
-                })
-                .count()
-        })
-        .unwrap_or(0)
-}
+use crate::e2e_harness::{
+    MockRemoteDevice, build_external_device_router, image_count, message_texts, openai_sse_events,
+    spawn_http_router, spawn_omni_cua_serve,
+};
 
 /// User-facing black-box E2E #1 (real `omni-cua serve` binary):
 /// Interactive long-session flow — idle status -> live `running` status (redacted, zero-image) ->
@@ -445,7 +208,7 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
 
 /// User-facing black-box E2E #2 (real `omni-cua serve` binary):
 /// Local bounded-context model (Ollama-style) automatically compacts via L1+L2 deterministic
-/// epoch ledger and records `context_compacted` in `OMNI_CUA_PERF_TRACE`, while a misconfigured
+/// epoch ledger and records `context_compacted` in `OMNI_CUA_TRACE_FILE`, while a misconfigured
 /// tiny `context_window` fails cleanly before issuing any upstream model call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blackbox_e2e_bounded_context_compaction_and_hard_guard() {

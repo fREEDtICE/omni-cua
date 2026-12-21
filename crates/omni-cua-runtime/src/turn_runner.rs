@@ -2,12 +2,13 @@
 //! steer/subgoal/queue turn finalization helpers extracted from `SessionBrain`.
 
 use crate::device_node::FrameReceiver;
+use crate::frame_wait::{snapshot_latest_frame_seq, wait_cancelled};
 use crate::session_memory::{WorkingMemory, WorkingMemoryGuard};
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, DoneRelayOutcome, resolve_done_or_relay, wait_urgent_steer};
 use crate::task_context::{
     TaskContext, TurnPerfAcc, append_scan_feedback, emit_dry_run_receipts, handle_batch_result,
-    is_read_only_atom, prepare_turn_request, snapshot_latest_frame_seq, wait_cancelled,
+    is_read_only_atom, prepare_turn_request,
 };
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ModelEvent, ModelTransport};

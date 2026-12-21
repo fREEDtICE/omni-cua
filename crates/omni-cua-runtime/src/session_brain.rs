@@ -2,6 +2,7 @@ use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::display_switch::{
     FrameLoopOutcome, PostTurnPolicy, await_initial_changed_frame, observe_post_turn_delta,
 };
+use crate::frame_wait::{wait_cancelled, wait_single_cancel};
 use crate::perf_trace::PerfTracer;
 use crate::redact_secrets;
 pub use crate::session_memory::TaskRequest;
@@ -15,7 +16,6 @@ use crate::steer::{
 };
 use crate::task_context::{
     TaskContext, TaskContextInit, handle_empty_model_turn, map_device_error, resolve_exact_secrets,
-    wait_cancelled, wait_single_cancel,
 };
 use crate::turn_runner::{TurnExecFlags, TurnOutcome, TurnRuntime, run_single_turn};
 use omni_cua_action::ActionExecError;
@@ -122,10 +122,18 @@ impl SessionBrain {
     /// Returns a lightweight, zero-image read-only status snapshot suitable for external
     /// control-plane routers and operational monitoring.
     pub fn status(&self) -> SessionStatus {
-        match self.memory.lock() {
+        let mut status = match self.memory.lock() {
             Ok(mem) => mem.status(),
             Err(poisoned) => poisoned.into_inner().status(),
+        };
+        if status.phase == SessionPhase::Running {
+            // Single source of truth: read live queue length directly from SteerHub (non-nested).
+            status.pending_queue_len = match self.steer_hub.lock() {
+                Ok(hub) => hub.pending_len(),
+                Err(poisoned) => poisoned.into_inner().pending_len(),
+            };
         }
+        status
     }
 
     /// Submits a deterministic mid-task steering command (`SteerAmend`, `PreemptReset`,
@@ -137,15 +145,8 @@ impl SessionBrain {
             Err(poisoned) => poisoned.into_inner().submit(req)?,
         };
         let phase = match self.memory.lock() {
-            Ok(mut mem) => {
-                mem.set_pending_queue_len(pending_queue_len);
-                mem.status().phase
-            }
-            Err(poisoned) => {
-                let mut mem = poisoned.into_inner();
-                mem.set_pending_queue_len(pending_queue_len);
-                mem.status().phase
-            }
+            Ok(mem) => mem.status().phase,
+            Err(poisoned) => poisoned.into_inner().status().phase,
         };
         match phase {
             SessionPhase::Running => Ok(SteerResponse {
