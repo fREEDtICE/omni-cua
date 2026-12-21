@@ -533,12 +533,6 @@ impl SessionMemory {
         self.status.clone()
     }
 
-    pub(crate) fn set_pending_queue_len(&mut self, len: usize) {
-        if self.status.phase == SessionPhase::Running {
-            self.status.pending_queue_len = len;
-        }
-    }
-
     pub(crate) fn mark_closed(&mut self) {
         self.status.phase = SessionPhase::Closed;
         self.status.active_goal = None;
@@ -594,12 +588,6 @@ impl WorkingMemoryGuard {
         {
             let trimmed = truncate_chars(redacted_goal.trim(), MAX_LEDGER_ITEM_CHARS);
             guard.status.active_goal = (!trimmed.is_empty()).then_some(trimmed);
-        }
-    }
-
-    pub(crate) fn set_pending_queue_len(&self, len: usize) {
-        if let Ok(mut guard) = self.slot.lock() {
-            guard.set_pending_queue_len(len);
         }
     }
 

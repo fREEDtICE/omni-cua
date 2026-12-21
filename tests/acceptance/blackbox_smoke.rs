@@ -4,6 +4,7 @@
 //! `omni_cua_action`, `omni_cua_model`, `omni_cua_runtime`, `omni_cua_node_server`)
 //! or out-of-tree `#[path = ...]` / `include!(`. Always spawns real compiled workspace binaries.
 
+mod e2e_harness;
 mod session_e2e;
 mod steer_e2e;
 

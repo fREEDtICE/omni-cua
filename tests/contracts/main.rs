@@ -348,9 +348,9 @@ fn defense4_ci_and_verify_script_cover_all_harness_test_targets() {
 }
 
 #[test]
-fn e2e_test_plan_ids_e2e_01_through_e2e_17_exist() {
+fn e2e_test_plan_ids_e2e_01_through_e2e_22_exist() {
     let plan = std::fs::read_to_string(repo_root().join("docs/02-e2e-test-plan.md")).unwrap();
-    for i in 1..=17 {
+    for i in 1..=22 {
         let id = format!("E2E-{i:02}");
         assert!(
             plan.contains(&id),

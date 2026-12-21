@@ -11,6 +11,7 @@
 pub mod config;
 pub mod device_node;
 mod display_switch;
+mod frame_wait;
 pub mod http_server;
 pub mod mcp_server;
 pub mod perf_trace;

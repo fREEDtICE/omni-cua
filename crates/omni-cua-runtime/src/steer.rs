@@ -326,10 +326,6 @@ pub(crate) async fn apply_urgent_steers(
     let mut need_current_frame = false;
 
     if let Some(preempt_idx) = last_preempt_idx {
-        let current_pending = match hub.lock() {
-            Ok(guard) => guard.pending_len(),
-            Err(poisoned) => poisoned.into_inner().pending_len(),
-        };
         let reset_cmd = &cmds[preempt_idx];
         mem.working_mut().reset_for_preempt();
         let safe_goal = ctx.redact(&reset_cmd.instruction);
@@ -338,7 +334,6 @@ pub(crate) async fn apply_urgent_steers(
         mem.working_mut()
             .push_ledger_note(format!("preempt_goal: {safe_goal}"));
         mem.set_active_goal(&safe_goal);
-        mem.set_pending_queue_len(current_pending);
         ctx.trace(
             "steer_applied",
             json!({
@@ -501,7 +496,6 @@ pub(crate) async fn resolve_done_or_relay(
             mem.working_mut()
                 .push_ledger_note(format!("queued_goal: {safe_next}"));
             mem.set_active_goal(&safe_next);
-            mem.set_pending_queue_len(remaining);
             stagnation.reset();
             ctx.trace(
                 "steer_applied",

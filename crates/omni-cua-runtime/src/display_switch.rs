@@ -4,14 +4,14 @@
 //! in-place switching to secondary monitors without breaking L2 Prefix KV Cache immutability.
 
 use crate::device_node::{DeviceNodeError, FrameReceiver};
+use crate::frame_wait::{
+    FrameWaitOutcome, SettleWindows, frame_has_visual_change, snapshot_latest_frame_seq,
+    wait_cancelled, wait_for_l1_changed_frame, wait_for_post_action_frame,
+};
 use crate::session_memory::WorkingMemory;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
-use crate::task_context::{
-    FrameWaitOutcome, SettleWindows, TaskContext, emit_frame_delta, map_device_error,
-    snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame,
-    wait_for_post_action_frame,
-};
+use crate::task_context::{TaskContext, emit_frame_delta, map_device_error};
 use omni_cua_protocol::AtomErrorCode;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -157,12 +157,11 @@ pub(crate) async fn observe_post_turn_delta(
             ctx.trace_settle(settle_ms, "frame_ready", Some(frame.changed_ratio));
             ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
             let diff_threshold = ctx.req.stream_config.diff_threshold;
-            let effective_ratio =
-                if crate::task_context::frame_has_visual_change(&frame, diff_threshold) {
-                    frame.changed_ratio.max(diff_threshold + f32::EPSILON)
-                } else {
-                    frame.changed_ratio
-                };
+            let effective_ratio = if frame_has_visual_change(&frame, diff_threshold) {
+                frame.changed_ratio.max(diff_threshold + f32::EPSILON)
+            } else {
+                frame.changed_ratio
+            };
             if let Some(stagnated) =
                 stagnation.observe_step(effective_ratio, ctx.total_steps, ctx.elapsed_ms())
             {
