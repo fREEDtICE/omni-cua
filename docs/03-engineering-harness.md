@@ -80,7 +80,7 @@ authority: architecture
 
 ---
 
-## 3. 反膨胀红线、2 轮重设计熔断与减法收敛 Wave（打破“只加不减”博弈）
+## 3. 反膨胀红线、2 轮重设计熔断与 GC Wave（打破“只加不减”博弈）
 
 仅靠单向“防漏型”门禁会制造激励不对称（做加法零风险、做减法高风险，导致五端驱动新旧双轨并存、测试千行粘贴、规则文档补丁堆砌与多轮补丁叠补丁）。本仓通过三条对称机制施加反向收敛压力：
 
@@ -97,9 +97,11 @@ authority: architecture
 - 每次 PR 的 Scope Fact Sheet 与 Step 4 汇报须显式标明审查轮次（`R1` / `R2` / `Redesign-R1`）；
 - **触发阈值**：同一 PR 在架构、并发、状态机、事务或 OS FFI 边界问题上**连续 `BLOCK` 达到第 2 轮（`R1 BLOCK` → 修补 → `R2 BLOCK`）**，尤其是 R2 暴露的问题由 R1 补丁新引入时，视为初版抽象边界选错，**强制触发 `STOP_AND_REDESIGN`**；
 - **强制动作**：禁止继续打第 3 轮增量补丁；主 Agent 须先输出简洁《重设计备忘录》（定位边界错因 + 给出更少状态/更窄临界区/单一原子入口的简化方案，目标净 diff 小于 R2 补丁栈）再推倒重写；若简化方案需演进 K0–K2 则暂停升级人工裁决（`REDESIGN_ESCALATED`）；
-- **非阻塞 `NOTE` 克制**：修复 `BLOCK` 时严禁把大体积非阻塞 `NOTE` 顺手塞进当前 PR 放大变更面（除非 `<10` 行且零新边界，否则记入 `docs/BACKLOG.md` 或留待减法 Wave）。
+- **非阻塞 `NOTE` 克制**：修复 `BLOCK` 时严禁把大体积非阻塞 `NOTE` 顺手塞进当前 PR 放大变更面（除非 `<10` 行且零新边界，否则记入 `docs/BACKLOG.md` 或留待 GC Wave）。
 
-### 3.3 周期性「减法 / 收敛 Wave（`deletion-wave`）」制度
-- **固定节奏**：每完成 **3–4 个功能 Wave**（或完成某个平台端 / 里程碑收口前），专设 1 个 **减法/收敛 Wave（Deletion PR）**，使用分支前缀 `refactor/prune-*` / `chore/prune-*` 与维护者 PR 标签 `deletion-wave`（本地 `DELETION_WAVE=1`）；
-- **授权范围**：明确授权删除零调用旧层与死分支、抽取合并重复测试夹具、在提供 Red-Team **《覆盖率等价证明单》** 前提下退役已被高层真黑盒 E2E 完整覆盖的重复低层测试（CI 在 `deletion-wave` 标签下同步绑定 `DELETION_WAVE=1` 与受控 `ALLOW_PROTECTED_TEST_EDIT=1`）、拆分大文件与提纯 K3 文档（K0–K2 文档仍遵知识分层门禁）；
-- **硬验收目标**：① 全部不变量、契约与对应 `E2E-XX` 覆盖率零回退；② `python3 scripts/check-anti-bloat.py --base origin/main --deletion-wave` 校验排除 `Cargo.lock` 后严格满足 **`deletions > additions`**。
+### 3.3 周期性「垃圾回收与收敛 Wave（`gc-wave` / Garbage Collection Wave）」制度
+- **固定节奏**：每完成 **3–4 个功能 Wave**（或完成某个平台端 / 里程碑收口前），专设 1 个 **GC Wave PR**，使用分支前缀 `refactor/gc-*` / `chore/gc-*` 与维护者 PR 标签 `gc-wave`（本地 `GC_WAVE=1`）；
+- **授权范围（Sweep + Compact，零新业务功能）**：
+  1. **Sweep（清冗余）**：删除零调用旧层与死分支、合并重复测试夹具、在提供 Red-Team **《覆盖率等价证明单》** 前提下退役已被高层真黑盒 E2E 完整覆盖的重复低层测试（CI 在 `gc-wave` 标签下同步绑定 `GC_WAVE=1` 与受控 `ALLOW_PROTECTED_TEST_EDIT=1`）、提纯 K3 文档与压降 `anti-bloat-baseline.json`；
+  2. **Compact（小规模内部架构收敛）**：在**零新增外部业务功能、零改动 K0–K2 契约**的前提下，允许瘦身/拆分逼近阈值的大文件、抽取跨模块公共抽象、收紧内部模块边界，单次 GC 聚焦 2–3 个明确熵增点；
+- **硬验收目标**：① 零新增外部业务功能、全部不变量/契约与对应 `E2E-XX` 覆盖率零回退；② `python3 scripts/check-anti-bloat.py --base origin/main --gc-wave` 校验排除 `Cargo.lock` 后严格满足**净不膨胀（`deletions >= additions`）**。
