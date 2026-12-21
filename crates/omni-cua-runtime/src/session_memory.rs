@@ -6,16 +6,46 @@ use crate::prefix_cache::{AppendOnlySession, PrefixError, SessionEntry, default_
 use omni_cua_model::{
     CompactionMode, ContextConfig, DEFAULT_COMPACTION_TARGET_RATIO, ModelImage, ModelMessage,
 };
-use omni_cua_protocol::{CoordSpace, DeployMode, DeviceProfile};
+use omni_cua_protocol::{CoordSpace, DeployMode, DeviceProfile, StreamConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1024;
 const MAX_RECENT_LEDGER_ITEMS: usize = 6;
 const MAX_LEDGER_ITEM_CHARS: usize = 160;
 const KEEP_RECENT_TAIL_ENTRIES: usize = 2;
+
+fn default_max_steps() -> u32 {
+    32
+}
+
+fn default_timeout_ms() -> u64 {
+    120_000
+}
+
+fn default_max_stagnant_steps() -> u32 {
+    3
+}
+
+/// Task execution request submitted to `SessionBrain` / `POST /v1/sessions/{id}/tasks`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRequest {
+    pub goal: String,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: u32,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_max_stagnant_steps")]
+    pub max_stagnant_steps: u32,
+    #[serde(default)]
+    pub stream_config: StreamConfig,
+    #[serde(default)]
+    pub context_mode: ContextMode,
+}
 
 /// Controls whether a `run_task` call inherits persisted session history (`continue`, default)
 /// or clears prior conversation entries while preserving the immutable `SealedPrefix` (`fresh`).
@@ -52,6 +82,7 @@ pub struct SessionStatus {
     pub estimated_prompt_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reported_prompt_tokens: Option<u64>,
+    pub pending_queue_len: usize,
     pub recent_ledger: Vec<String>,
 }
 
@@ -129,6 +160,17 @@ impl WorkingMemory {
             Some(session) => Ok(session),
             None => Err(PrefixError::EmptySystemPrompt),
         }
+    }
+
+    /// Wipes prior conversation entries, images, usage anchor, and ledger while keeping
+    /// the immutable `SealedPrefix` intact (`SteerMode::PreemptReset`).
+    pub(crate) fn reset_for_preempt(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.clear_entries();
+        }
+        self.turn_images.clear();
+        self.usage_anchor = None;
+        self.recent_ledger.clear();
     }
 
     pub(crate) fn append_turn(
@@ -388,13 +430,18 @@ impl WorkingMemory {
             return 0;
         }
 
-        // Pin: active goal (latest `goal:` entry), all entries still holding images,
-        // and the most recent tail entries so immediate turn feedback stays verbatim.
+        // Pin: active goal (latest `goal:` entry), any active `user_steer:` / `user_subgoal:`
+        // entries appended after it, all entries holding images, and the most recent tail entries.
         let active_goal_idx = entries.iter().rposition(|e| e.content.starts_with("goal:"));
         let tail_start = entries.len().saturating_sub(KEEP_RECENT_TAIL_ENTRIES);
         let mut pinned_indices: HashSet<usize> = (tail_start..entries.len()).collect();
         if let Some(idx) = active_goal_idx {
             pinned_indices.insert(idx);
+            for (i, e) in entries.iter().enumerate().skip(idx + 1) {
+                if e.content.starts_with("user_steer:") || e.content.starts_with("user_subgoal:") {
+                    pinned_indices.insert(i);
+                }
+            }
         }
         for (idx, e) in entries.iter().enumerate() {
             if self.turn_images.contains_key(&e.seq) {
@@ -476,6 +523,7 @@ impl SessionMemory {
                 images_in_memory: 0,
                 estimated_prompt_tokens: 0,
                 last_reported_prompt_tokens: None,
+                pending_queue_len: 0,
                 recent_ledger: Vec::new(),
             },
         }
@@ -485,9 +533,16 @@ impl SessionMemory {
         self.status.clone()
     }
 
+    pub(crate) fn set_pending_queue_len(&mut self, len: usize) {
+        if self.status.phase == SessionPhase::Running {
+            self.status.pending_queue_len = len;
+        }
+    }
+
     pub(crate) fn mark_closed(&mut self) {
         self.status.phase = SessionPhase::Closed;
         self.status.active_goal = None;
+        self.status.pending_queue_len = 0;
     }
 
     fn sync_from_working(&mut self, working: &WorkingMemory) {
@@ -505,18 +560,19 @@ impl SessionMemory {
 
 /// Cancellation-safe RAII checkout guard ensuring [`WorkingMemory`] is always returned to
 /// `SessionBrain` and `phase` reverts from `Running` to `Idle` even if the task future drops.
-pub(crate) struct WorkingMemoryGuard<'a> {
-    slot: &'a Mutex<SessionMemory>,
+pub(crate) struct WorkingMemoryGuard {
+    slot: Arc<Mutex<SessionMemory>>,
     working: Option<WorkingMemory>,
 }
 
-impl<'a> WorkingMemoryGuard<'a> {
-    pub(crate) fn checkout(slot: &'a Mutex<SessionMemory>, goal: &str) -> Self {
+impl WorkingMemoryGuard {
+    pub(crate) fn checkout(slot: Arc<Mutex<SessionMemory>>, goal: &str) -> Self {
         let working = if let Ok(mut guard) = slot.lock() {
             if guard.status.phase != SessionPhase::Closed {
                 guard.status.phase = SessionPhase::Running;
                 let trimmed = truncate_chars(goal.trim(), MAX_LEDGER_ITEM_CHARS);
                 guard.status.active_goal = (!trimmed.is_empty()).then_some(trimmed);
+                guard.status.pending_queue_len = 0;
             }
             guard.working.take().unwrap_or_default()
         } else {
@@ -532,6 +588,21 @@ impl<'a> WorkingMemoryGuard<'a> {
         self.working.get_or_insert_with(WorkingMemory::default)
     }
 
+    pub(crate) fn set_active_goal(&self, redacted_goal: &str) {
+        if let Ok(mut guard) = self.slot.lock()
+            && guard.status.phase != SessionPhase::Closed
+        {
+            let trimmed = truncate_chars(redacted_goal.trim(), MAX_LEDGER_ITEM_CHARS);
+            guard.status.active_goal = (!trimmed.is_empty()).then_some(trimmed);
+        }
+    }
+
+    pub(crate) fn set_pending_queue_len(&self, len: usize) {
+        if let Ok(mut guard) = self.slot.lock() {
+            guard.set_pending_queue_len(len);
+        }
+    }
+
     pub(crate) fn sync_status(&self) {
         if let Some(working) = self.working.as_ref()
             && let Ok(mut guard) = self.slot.lock()
@@ -541,7 +612,7 @@ impl<'a> WorkingMemoryGuard<'a> {
     }
 }
 
-impl Drop for WorkingMemoryGuard<'_> {
+impl Drop for WorkingMemoryGuard {
     fn drop(&mut self) {
         let Some(working) = self.working.take() else {
             return;
@@ -552,6 +623,7 @@ impl Drop for WorkingMemoryGuard<'_> {
                 guard.status.phase = SessionPhase::Idle;
             }
             guard.status.active_goal = None;
+            guard.status.pending_queue_len = 0;
             guard.working = Some(working);
         }
     }
@@ -590,7 +662,11 @@ fn build_deterministic_ledger(entries: &[SessionEntry], max_chars: usize) -> Str
         if c.starts_with("compacted_session_ledger(") {
             let carried = c.split_once("): ").map_or(c, |(_, body)| body);
             milestones.push(truncate_chars(carried, 240));
-        } else if c.starts_with("task_outcome(") || c.starts_with("goal:") {
+        } else if c.starts_with("task_outcome(")
+            || c.starts_with("goal:")
+            || c.starts_with("user_steer:")
+            || c.starts_with("user_subgoal:")
+        {
             milestones.push(truncate_chars(c, 180));
         } else if c.starts_with("action_receipts ")
             || c.starts_with("action_error ")

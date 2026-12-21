@@ -5,6 +5,7 @@
 //! or out-of-tree `#[path = ...]` / `include!(`. Always spawns real compiled workspace binaries.
 
 mod session_e2e;
+mod steer_e2e;
 
 use serde_json::Value;
 use std::io::Write;

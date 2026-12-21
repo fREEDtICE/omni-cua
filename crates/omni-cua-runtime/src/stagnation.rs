@@ -24,6 +24,11 @@ impl StagnationGuard {
         self.consecutive_stagnant
     }
 
+    /// Resets the consecutive stagnation counter (e.g. when a new user steer/subgoal arrives).
+    pub fn reset(&mut self) {
+        self.consecutive_stagnant = 0;
+    }
+
     /// Observes the post-action screen `changed_ratio`. Returns `Some(SseEvent::TaskStagnated)`
     /// once `consecutive_stagnant >= max_stagnant_steps`.
     pub fn observe_step(

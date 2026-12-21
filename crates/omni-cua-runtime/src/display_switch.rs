@@ -6,6 +6,7 @@
 use crate::device_node::{DeviceNodeError, FrameReceiver};
 use crate::session_memory::WorkingMemory;
 use crate::stagnation::StagnationGuard;
+use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
 use crate::task_context::{
     FrameWaitOutcome, SettleWindows, TaskContext, emit_frame_delta, map_device_error,
     snapshot_latest_frame_seq, wait_cancelled, wait_for_l1_changed_frame,
@@ -23,30 +24,50 @@ const AUTO_FOLLOW_RETRY_DELAY: Duration = Duration::from_millis(350);
 const AUTO_FOLLOW_KEYFRAME_SETTLE: Duration = Duration::from_millis(1200);
 const AUTO_FOLLOW_SMALL_DELTA_RATIO: f32 = 0.05;
 
+pub(crate) enum FrameLoopOutcome {
+    Continue,
+    UrgentSteer,
+    Terminated,
+}
+
 /// Waits for the first non-stationary L1 frame at the start of a task and emits it into
-/// `WorkingMemory` + SSE stream.
+/// `WorkingMemory` + SSE stream, interrupting immediately on urgent steers.
 pub(crate) async fn await_initial_changed_frame(
     frame_rx: &mut FrameReceiver,
     memory: &mut WorkingMemory,
+    steer: &mut ActiveSteerGuard,
     ctx: &mut TaskContext<'_>,
-) -> bool {
-    match wait_for_l1_changed_frame(
-        frame_rx,
-        &mut ctx.last_frame_seq,
-        ctx.req.stream_config.diff_threshold,
-        ctx.cancel_rx,
-        ctx.sdk_cancel_rx,
-        ctx.deadline,
-    )
-    .await
-    {
+) -> FrameLoopOutcome {
+    let (urgent_rx, steer_hub) = steer.split_mut();
+    let mut probe_seq = ctx.last_frame_seq;
+    let outcome = tokio::select! {
+        biased;
+        res = wait_for_l1_changed_frame(
+            frame_rx,
+            &mut probe_seq,
+            ctx.req.stream_config.diff_threshold,
+            ctx.cancel_rx,
+            ctx.sdk_cancel_rx,
+            ctx.deadline,
+        ) => Some(res),
+        _ = wait_urgent_steer(urgent_rx, steer_hub) => None,
+    };
+    let Some(outcome) = outcome else {
+        return FrameLoopOutcome::UrgentSteer;
+    };
+    ctx.last_frame_seq = probe_seq;
+    match outcome {
         FrameWaitOutcome::Ready(frame) => {
             ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
-            emit_frame_delta(ctx, memory, &frame).await
+            if emit_frame_delta(ctx, memory, &frame).await {
+                FrameLoopOutcome::Continue
+            } else {
+                FrameLoopOutcome::Terminated
+            }
         }
         FrameWaitOutcome::Cancelled => {
             ctx.cancel_and_emit().await;
-            false
+            FrameLoopOutcome::Terminated
         }
         FrameWaitOutcome::TimedOut => {
             ctx.fail_and_emit(
@@ -54,7 +75,7 @@ pub(crate) async fn await_initial_changed_frame(
                 "timed out waiting for non-stationary frame",
             )
             .await;
-            false
+            FrameLoopOutcome::Terminated
         }
         FrameWaitOutcome::Disconnected => {
             ctx.fail_and_emit(
@@ -62,9 +83,15 @@ pub(crate) async fn await_initial_changed_frame(
                 "device video frame stream closed",
             )
             .await;
-            false
+            FrameLoopOutcome::Terminated
         }
     }
+}
+
+pub(crate) struct PostTurnPolicy<'a> {
+    pub(crate) has_os_open: bool,
+    pub(crate) opened_app_id: Option<Option<&'a str>>,
+    pub(crate) auto_follow_display: bool,
 }
 
 /// Waits for post-action UI settling after mutating ops, automatically hot-switching displays
@@ -73,12 +100,11 @@ pub(crate) async fn observe_post_turn_delta(
     frame_rx: &mut FrameReceiver,
     memory: &mut WorkingMemory,
     stagnation: &mut StagnationGuard,
+    steer: &mut ActiveSteerGuard,
     ctx: &mut TaskContext<'_>,
-    has_os_open: bool,
-    opened_app_id: Option<Option<&str>>,
-    auto_follow_display: bool,
-) -> bool {
-    let (settle_ms_cfg, coalesce_ms_cfg) = if has_os_open {
+    policy: PostTurnPolicy<'_>,
+) -> FrameLoopOutcome {
+    let (settle_ms_cfg, coalesce_ms_cfg) = if policy.has_os_open {
         (
             OS_OPEN_POST_ACTION_SETTLE_MS,
             OS_OPEN_POST_ACTION_COALESCE_MS,
@@ -90,32 +116,41 @@ pub(crate) async fn observe_post_turn_delta(
         )
     };
     let settle_start = Instant::now();
-    let maybe_frame = wait_for_post_action_frame(
-        frame_rx,
-        &mut ctx.last_frame_seq,
-        ctx.req.stream_config.diff_threshold,
-        SettleWindows {
-            settle: Duration::from_millis(settle_ms_cfg),
-            coalesce: Duration::from_millis(coalesce_ms_cfg),
-        },
-        ctx.cancel_rx,
-        ctx.sdk_cancel_rx,
-        ctx.deadline,
-    )
-    .await;
+    let (urgent_rx, steer_hub) = steer.split_mut();
+    let mut probe_seq = ctx.last_frame_seq;
+    let maybe_frame = tokio::select! {
+        biased;
+        res = wait_for_post_action_frame(
+            frame_rx,
+            &mut probe_seq,
+            ctx.req.stream_config.diff_threshold,
+            SettleWindows {
+                settle: Duration::from_millis(settle_ms_cfg),
+                coalesce: Duration::from_millis(coalesce_ms_cfg),
+            },
+            ctx.cancel_rx,
+            ctx.sdk_cancel_rx,
+            ctx.deadline,
+        ) => Some(res),
+        _ = wait_urgent_steer(urgent_rx, steer_hub) => None,
+    };
+    let Some(maybe_frame) = maybe_frame else {
+        return FrameLoopOutcome::UrgentSteer;
+    };
+    ctx.last_frame_seq = probe_seq;
     let settle_ms = u64::try_from(settle_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     match maybe_frame {
         FrameWaitOutcome::Ready(frame) => {
-            if auto_follow_display
-                && let Some(app_hint) = opened_app_id
+            if policy.auto_follow_display
+                && let Some(app_hint) = policy.opened_app_id
                 && frame.changed_ratio < AUTO_FOLLOW_SMALL_DELTA_RATIO
             {
                 match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, true)
                     .await
                 {
-                    AutoFollowOutcome::SwitchedContinue => return true,
-                    AutoFollowOutcome::Terminated => return false,
+                    AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
+                    AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
                     AutoFollowOutcome::NoSwitch => {}
                 }
             }
@@ -132,14 +167,18 @@ pub(crate) async fn observe_post_turn_delta(
                 stagnation.observe_step(effective_ratio, ctx.total_steps, ctx.elapsed_ms())
             {
                 ctx.finish_terminal(stagnated).await;
-                return false;
+                return FrameLoopOutcome::Terminated;
             }
-            emit_frame_delta(ctx, memory, &frame).await
+            if emit_frame_delta(ctx, memory, &frame).await {
+                FrameLoopOutcome::Continue
+            } else {
+                FrameLoopOutcome::Terminated
+            }
         }
         FrameWaitOutcome::Cancelled => {
             ctx.trace_settle(settle_ms, "cancelled", None);
             ctx.cancel_and_emit().await;
-            false
+            FrameLoopOutcome::Terminated
         }
         FrameWaitOutcome::Disconnected => {
             ctx.trace_settle(settle_ms, "disconnected", None);
@@ -148,15 +187,17 @@ pub(crate) async fn observe_post_turn_delta(
                 "device video frame stream closed",
             )
             .await;
-            false
+            FrameLoopOutcome::Terminated
         }
         FrameWaitOutcome::TimedOut => {
-            if auto_follow_display && let Some(app_hint) = opened_app_id {
+            if policy.auto_follow_display
+                && let Some(app_hint) = policy.opened_app_id
+            {
                 match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, false)
                     .await
                 {
-                    AutoFollowOutcome::SwitchedContinue => return true,
-                    AutoFollowOutcome::Terminated => return false,
+                    AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
+                    AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
                     AutoFollowOutcome::NoSwitch => {}
                 }
             }
@@ -164,10 +205,10 @@ pub(crate) async fn observe_post_turn_delta(
             if let Some(stagnated) = stagnation.observe_step(0.0, ctx.total_steps, ctx.elapsed_ms())
             {
                 ctx.finish_terminal(stagnated).await;
-                return false;
+                return FrameLoopOutcome::Terminated;
             }
             memory.append_turn("user", "post_action_observation: no_visual_change");
-            true
+            FrameLoopOutcome::Continue
         }
     }
 }

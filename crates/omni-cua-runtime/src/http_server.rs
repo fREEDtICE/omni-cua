@@ -2,6 +2,7 @@ use crate::config::WireModelConfig;
 use crate::device_node::{DeviceNode, DeviceNodeError};
 use crate::remote_node::{RemoteDeviceNode, validate_remote_node_url};
 use crate::session_brain::{SessionBrain, TaskRequest};
+use crate::steer::{SteerError, SteerRequest};
 use async_trait::async_trait;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -265,6 +266,7 @@ pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
         .route("/v1/sessions", post(create_session_handler))
         .route("/v1/sessions/{id}", delete(delete_session_handler))
         .route("/v1/sessions/{id}/tasks", post(run_task_handler))
+        .route("/v1/sessions/{id}/steer", post(steer_session_handler))
         .route("/v1/sessions/{id}/stop", post(stop_session_handler))
         .route("/v1/sessions/{id}/status", get(status_session_handler))
         .route("/v1/sessions/{id}/scan", get(scan_session_handler))
@@ -405,20 +407,14 @@ async fn run_task_handler(
             format!("session '{id}' not found"),
         );
     };
-    let Some(task_slot) = session.try_acquire_task_slot() else {
+    let (sse_tx, sse_rx) = mpsc::channel::<SseEvent>(64);
+    let Some((cancel_tx, _task_handle)) = session.try_spawn_task(req, sse_tx) else {
         return error_response(
             StatusCode::CONFLICT,
             AtomErrorCode::InternalError,
             format!("session '{id}' already has an active task"),
         );
     };
-
-    let (sse_tx, sse_rx) = mpsc::channel::<SseEvent>(64);
-    let (cancel_tx, cancel_rx) = session.create_cancel_channel();
-    tokio::spawn(async move {
-        let _guard = task_slot;
-        session.run_task(req, sse_tx, cancel_rx).await;
-    });
 
     let stream = CancelOnDropStream {
         inner: ReceiverStream::new(sse_rx),
@@ -428,6 +424,33 @@ async fn run_task_handler(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+async fn steer_session_handler(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<SteerRequest>,
+) -> Response {
+    let Some(session) = lookup_session(&state, &id).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' not found"),
+        );
+    };
+    match session.steer(req) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err @ SteerError::EmptyInstruction) => error_response(
+            StatusCode::BAD_REQUEST,
+            AtomErrorCode::InternalError,
+            err.to_string(),
+        ),
+        Err(err @ (SteerError::NoActiveTask | SteerError::SessionClosed)) => error_response(
+            StatusCode::CONFLICT,
+            AtomErrorCode::InternalError,
+            err.to_string(),
+        ),
+    }
 }
 
 async fn stop_session_handler(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
