@@ -8,7 +8,7 @@ Reuses `scripts/rust_lexer.py` + `scripts/rust_syntax.py` (single source of trut
      `crates/*/tests/`, AND inline `#[cfg(test)]` blocks inside `crates/*/src/`.
   3. True black-box isolation in `tests/acceptance/` (zero internal crate imports / `#[path]` / `include!`).
   4. Fail-closed protected assertion deletion guard (overridable only via `allow-protected-test-edit`
-     or `deletion-wave` maintainer labels with Red-Team Coverage Equivalence Proof Card).
+     or `gc-wave` maintainer labels with Red-Team Coverage Equivalence Proof Card).
   5. Tracked, staged, AND untracked non-ignored secret/key scanning + CI workflow hygiene.
 """
 
@@ -195,7 +195,7 @@ def scan_deleted_assertions(base_ref: str | None) -> list[str]:
     if re.search(r"^-.*(?:assert!|assert_eq!|assert_ne!|prop_assert)", diff_text, re.MULTILINE):
         return [
             "Protected assertion deleted in tests/ without ALLOW_PROTECTED_TEST_EDIT=1 "
-            "(maintainer label 'allow-protected-test-edit' or 'deletion-wave' with Red-Team Coverage Equivalence Proof Card)."
+            "(maintainer label 'allow-protected-test-edit' or 'gc-wave' with Red-Team Coverage Equivalence Proof Card)."
         ]
     return []
 

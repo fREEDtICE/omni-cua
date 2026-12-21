@@ -3,7 +3,7 @@ name: omni-cua-pr-gate
 description: >-
   Run omni-cua high-risk surface baseline checks, tiered mechanical anti-regression & anti-bloat
   verification, zero-shared-context Red-Team review (with 2-round stop-and-redesign fuse &
-  Deletion Wave protocol) tailored to cross-platform CUA invariants, sibling sweep, and
+  GC Wave protocol) tailored to cross-platform CUA invariants, sibling sweep, and
   transparent coverage-boundary reporting before pushing any PR.
 ---
 
@@ -24,9 +24,9 @@ description: >-
 ## Step 1: 拆单体积、知识层与 Wave 类型自检
 
 运行 `git diff --stat origin/main...HEAD` 确认：
-1. **单 Wave 纯度**：仅含 1 个功能 Wave / 1 个底座重构 / 1 个独立 Bugfix / 1 个 **减法收敛 Wave（Deletion PR）**，严禁把排障与业务职责混单。
+1. **单 Wave 纯度**：仅含 1 个功能 Wave / 1 个底座重构 / 1 个独立 Bugfix / 1 个 **垃圾回收与收敛 Wave（GC Wave）**，严禁把排障与业务职责混单。
 2. **K0–K2 只读边界**：纯 K3 PR 严禁反向改动 `docs/00`–`03`、`AGENTS.md`、`crates/omni-cua-protocol/` 或 `contracts/`。
-3. **Deletion Wave 授权边界（PR 标 `deletion-wave` / 本地 `DELETION_WAVE=1`）**：授权删零调用旧层、合并重复测试夹具、拆分大文件、压降 `anti-bloat-baseline.json` 与提纯 K3 文档，硬目标为**同等覆盖率下 `deletions > additions`**；若合并/退役受保护测试，Step 3 必须附《覆盖率等价证明单》。
+3. **GC Wave 授权边界（PR 标 `gc-wave` / 本地 `GC_WAVE=1`）**：授权 **Sweep（清冗余）+ Compact（零新功能的小规模内部架构收敛）**——删除死分支/旧层、合并重复夹具、瘦身大文件、收紧内部边界、压降 `anti-bloat-baseline.json` 与提纯 K3 文档；硬目标为**同等覆盖率下净不膨胀（`deletions >= additions`）且零新增外部业务功能**；若合并/退役受保护测试，Step 3 必须附《覆盖率等价证明单》。
 
 ## Step 2: 全量机械门禁（零 Warning 归零）
 
@@ -36,7 +36,7 @@ description: >-
 bash scripts/verify-all.sh
 ```
 
-Commit 后、Push 前，再对 `origin/main` 复核差量门禁（Deletion Wave 追加 `--deletion-wave`）：
+Commit 后、Push 前，再对 `origin/main` 复核差量门禁（GC Wave 追加 `--gc-wave`）：
 
 ```bash
 bash scripts/check-anti-cheat.sh origin/main
@@ -49,7 +49,7 @@ bash scripts/check-knowledge-layers.sh origin/main
 启动零共享编码上下文只读子代理（Role: `Red-Team PR Reviewer`），**不传编码推理过程**，仅提供：
 1. `AGENTS.md` 及触及的 `docs/01`–`03` 章节；
 2. `git diff origin/main` 与 `git status --short`（含 untracked）；
-3. **Scope Fact Sheet（零推理污染）**：① Wave 编号/类型（常规 Wave 或 `Deletion Wave`）与目标 `E2E-XX`；② 知识层级属性；③ Step 2 已过门禁；④ **当前审查轮次（`R1` / `R2` / `Redesign-R1`）**。
+3. **Scope Fact Sheet（零推理污染）**：① Wave 编号/类型（常规 Wave 或 `GC Wave`）与目标 `E2E-XX`；② 知识层级属性；③ Step 2 已过门禁；④ **当前审查轮次（`R1` / `R2` / `Redesign-R1`）**。
 
 **调用链穿透**：对新增/修改的公共入口、Trait 实现、FFI 或异步任务向上/向下至少多读 1 跳（caller & callee）；定性 `BLOCK` 前须确认外层边界（Newtype/类型/调用方）未拦截。
 
@@ -59,9 +59,9 @@ bash scripts/check-knowledge-layers.sh origin/main
 2. **OS FFI / 坐标 / 急停安全**：禁缺/虚假 `// SAFETY:`、DPI/负坐标/旋转缺陷、跨 `.await` 取消卡键或资源泄漏、或回退 `adb shell input`。
 3. **L1/L2 与流式终态不变量**：禁破坏 Append-Only 前缀哈希、静止期漏发请求、停滞误报 `task_completed` 或 SSE 静默结束。
 4. **凭据与默认路径诚实度**：禁 API Key 进日志/SSE/错误文本，或未连设备/未配模型返回假成功。
-5. **反假绿与真实端到端语义**：禁软跳过、弱化断言、绕入口造假对象，或仅测状态码忽略真实动作/画面/事件语义；**Deletion Wave** 调整/退役受保护测试缺《覆盖率等价证明单》即 `BLOCK`。
+5. **反假绿与真实端到端语义**：禁软跳过、弱化断言、绕入口造假对象，或仅测状态码忽略真实动作/画面/事件语义；**GC Wave** 调整/退役受保护测试缺《覆盖率等价证明单》即 `BLOCK`。
 6. **拆单纪律**：禁超单 Wave 范围顺手改动。
-7. **反膨胀与单轨实现（`docs/03` §3）**：严禁以“虚构向后兼容”在私有 monorepo 留存零调用旧 `pub` 路径或同 PR 新旧双轨并存；严禁往超长测试/生产函数粘贴数百行重复逻辑而不抽夹具；核对 `anti-bloat-baseline.json` 应降未降或规则文档堆砌补丁；Deletion Wave 须同时满足**覆盖率等价 + `deletions > additions`**。
+7. **反膨胀与单轨实现（`docs/03` §3）**：严禁以“虚构向后兼容”在私有 monorepo 留存零调用旧 `pub` 路径或同 PR 新旧双轨并存；严禁往超长测试/生产函数粘贴数百行重复逻辑而不抽夹具；核对 `anti-bloat-baseline.json` 应降未降或规则文档堆砌补丁；GC Wave 须同时满足**零新业务功能 + 覆盖率等价 + 净不膨胀（`deletions >= additions`）**。
 
 ### 裁决协议、反误报铁律与「2 轮重设计熔断」
 单轮结论仅限 **`PASS`** 或 **`BLOCK`**（无带病放行）：
@@ -72,7 +72,7 @@ bash scripts/check-knowledge-layers.sh origin/main
    审查对象：Wave / 类型 / 轮次（R1|R2|Redesign-R1）与受审 SHA
    红线核查：实读 file:line（含 caller/callee）→ 红线 0–7 结论（含反膨胀/双轨核查）
    执行记录 [编号]：来源（实跑 / 提交方 / CI）；命令或 CI job；套件与条数（未跑写「未跑」）
-   E2E 覆盖卡 / 等价证明卡：目标 E2E-XX → 实证边界（Deletion Wave 逐项列「删减/合并项 → 等价覆盖锚点」）
+   E2E 覆盖卡 / 等价证明卡：目标 E2E-XX → 实证边界（GC Wave 逐项列「删减/收敛项 → 等价覆盖锚点」）
    输入→输出数据流：入口输入 → 转换/编排 → 执行/模型边界 → 最终事件/设备状态（附 file:line 与实跑/源码标注）
    未覆盖边界：缺失平台/真机/模型路径及接管方
    ```
@@ -80,11 +80,11 @@ bash scripts/check-knowledge-layers.sh origin/main
 5. **2 轮 Red-Team「停下来重设计」熔断（`STOP_AND_REDESIGN`）**：
    - 同一 PR 连续 **`BLOCK` 至第 2 轮（`R2 BLOCK`）**且涉及架构/并发/状态机/FFI 边界（尤其 R2 缺陷由 R1 补丁新引入）时，Reviewer 须标 **`BLOCK (STOP_AND_REDESIGN_REQUIRED)`**；
    - **禁止直接进入 R3 补丁叠加**：主 Agent 须先写《重设计备忘录》（初版边界错因 + 更简抽象/单一原子入口方案，目标净 diff 小于 R2 补丁栈）再推倒简化重写（重审标 `Redesign-R1`），若简化需演进 K0–K2 则暂停升级人工（`REDESIGN_ESCALATED`）；
-   - **非阻塞 `NOTE` 克制**：修复 `BLOCK` 时严禁顺手塞入大体积非阻塞 `NOTE` 放大变更面（除非 `<10` 行且零新边界，否则记 `docs/BACKLOG.md` 或留待 Deletion Wave）。
+   - **非阻塞 `NOTE` 克制**：修复 `BLOCK` 时严禁顺手塞入大体积非阻塞 `NOTE` 放大变更面（除非 `<10` 行且零新边界，否则记 `docs/BACKLOG.md` 或留待 GC Wave）。
 
 ### 同类横扫 & 周期性收敛
 - **同类横扫**：修完 `BLOCK` 后用 `rg` 横扫全仓兄弟平台/驱动/枚举分支（macOS/Win/Linux/Android/iOS、DeepSeek/Qwen/BYOM、Local/Remote），重跑 `verify-all.sh` 后送复审。
-- **周期性减法 Wave**：每完成 **3–4 个功能 Wave**（或阶段收口前）执行只读主链路穿透审计并安排 1 个 **Deletion Wave PR** 集中清债。
+- **周期性 GC Wave（Garbage Collection）**：每完成 **3–4 个功能 Wave**（或阶段收口前）执行只读主链路穿透审计并安排 1 个 **GC Wave PR** 集中清冗余与小规模结构收敛。
 
 ## Step 4: 透明边界汇报模板
 
