@@ -40,7 +40,7 @@ authority: architecture
 
 ### 第 2 层：契约黄金锁、黑盒验收与升级版反作弊门禁
 1. **公开契约 Golden Snapshot 锁（`tests/contracts/` + `contracts/`）**：
-   - `AtomOp`（严格 13 原语）、`DeviceEndpoint`、`SseEvent` 的 JSON 序列化契约、`rust-toolchain.toml` ↔ CI 版本一致、`Cargo.toml`/`clippy.toml` 严苛 Lint 完整性、以及 `E2E-01`~`E2E-20` 用例索引全部纳入契约锁。
+   - `AtomOp`（严格 13 原语）、`DeviceEndpoint`、`SseEvent` 的 JSON 序列化契约、`rust-toolchain.toml` ↔ CI 版本一致、`Cargo.toml`/`clippy.toml` 严苛 Lint 完整性、以及 `E2E-01`~`E2E-22` 用例索引全部纳入契约锁。
 2. **真黑盒进程验收隔离（`tests/acceptance/` + `check-anti-cheat.sh`）**：
    - `tests/acceptance/**/*.rs` 物理禁止引用内部引擎 crate（`omni_cua_capture` / `omni_cua_action` / `omni_cua_model` / `omni_cua_runtime` / `omni_cua_node_server`）或 `#[path = ...]` / `include!(`，必须拉起真实编译产物（`omni-cua` / `omni-cua-node-server`）做黑盒验证。
 3. **CI 测试目标单源锁**：
