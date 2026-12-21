@@ -453,7 +453,7 @@ class AntiBloatGateTests(unittest.TestCase):
             self.assertEqual(code_empty, 1)
             self.assertTrue(any("Invalid or unfetched base ref" in e for e in errs_empty), errs_empty)
 
-    def test_deletion_wave_requires_net_deletions_excluding_cargo_lock(self) -> None:
+    def test_gc_wave_requires_non_growth_excluding_cargo_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             init_git_repo(tmp)
@@ -463,18 +463,29 @@ class AntiBloatGateTests(unittest.TestCase):
             bp = empty_baseline(tmp)
             base_sha = git_commit_all(tmp, "base")
 
-            # Deleting only Cargo.lock while adding source lines must STILL fail deletion-wave
+            # Deleting only Cargo.lock with zero non-lock diff must fail gc-wave (empty cleanup)
             write_file(tmp, "Cargo.lock", "lock\n")
-            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {\n" + ("    let _ = 1;\n" * 35) + "}\n")
-            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha, deletion_wave=True)
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha, gc_wave=True)
             self.assertEqual(code, 1)
-            self.assertTrue(any("DELETION-WAVE VIOLATION" in e for e in errs), errs)
+            self.assertTrue(any("GC-WAVE VIOLATION" in e for e in errs), errs)
 
-            # Real source net deletion must pass
-            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {}\n")
-            code, errs, summary = ab.evaluate(tmp, bp, base_ref=base_sha, deletion_wave=True)
+            # Deleting only Cargo.lock while adding source lines must STILL fail gc-wave
+            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {\n" + ("    let _ = 1;\n" * 35) + "}\n")
+            code, errs, _ = ab.evaluate(tmp, bp, base_ref=base_sha, gc_wave=True)
+            self.assertEqual(code, 1)
+            self.assertTrue(any("GC-WAVE VIOLATION" in e for e in errs), errs)
+
+            # Net-zero refactoring (deletions == additions) must pass gc-wave (Scheme A non-growth)
+            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {\n" + ("    let _ = 2;\n" * 30) + "}\n")
+            code, errs, summary = ab.evaluate(tmp, bp, base_ref=base_sha, gc_wave=True)
             self.assertEqual(code, 0, errs)
-            self.assertIn("deletion-wave", summary)
+            self.assertIn("gc-wave", summary)
+
+            # Real source net deletion must also pass gc-wave
+            write_file(tmp, "crates/omni-cua-action/src/a.rs", "pub fn live() {}\n")
+            code, errs, summary = ab.evaluate(tmp, bp, base_ref=base_sha, gc_wave=True)
+            self.assertEqual(code, 0, errs)
+            self.assertIn("gc-wave", summary)
 
     def test_macro_attr_splicing_dynamic_cfg_attr_and_zero_fp_regressions(self) -> None:
         for bad_prod in (
@@ -591,8 +602,8 @@ class AntiBloatGateTests(unittest.TestCase):
         self.assertTrue(any("scripts/check-anti-bloat.py" in l for l in vf_lines))
         self.assertTrue(any("scripts/check-anti-bloat.py --self-test" in l for l in c_lines))
         self.assertTrue(any("scripts/check-anti-bloat.py" in l and "--base" in l for l in c_lines))
-        self.assertTrue(any("DELETION_WAVE:" in l and "deletion-wave" in l for l in c_lines))
-        self.assertTrue(any("ALLOW_PROTECTED_TEST_EDIT:" in l and "deletion-wave" in l for l in c_lines))
+        self.assertTrue(any("GC_WAVE:" in l and "gc-wave" in l for l in c_lines))
+        self.assertTrue(any("ALLOW_PROTECTED_TEST_EDIT:" in l and "gc-wave" in l for l in c_lines))
         self.assertTrue(any("-F clippy::unwrap_used" in l for l in va_lines))
         self.assertTrue(any("-F clippy::unwrap_used" in l for l in c_lines))
         self.assertTrue(any("--ignored --list" in l for l in va_lines))

@@ -9,8 +9,8 @@ structural anti-bloat redlines with a tamper-proof `merge-base` bidirectional ra
   4. Workspace-wide zero-caller `pub fn` detection in internal crates (stripping `pub use`,
      self-recursion, and `#[cfg(...test...)]` while keeping `#[cfg(not(test))]` scanned).
   5. Same-PR dual-track old/new implementation guard (--base <ref>).
-  6. Deletion-Wave net-deletion gate (--base <ref> --deletion-wave / DELETION_WAVE=1) enforcing
-     deletions > additions excluding `Cargo.lock`.
+  6. GC-Wave (Garbage Collection Wave) non-growth gate (--base <ref> --gc-wave / GC_WAVE=1) enforcing
+     deletions >= additions (net <= 0) excluding `Cargo.lock`.
 """
 
 from __future__ import annotations
@@ -296,8 +296,8 @@ def check_dual_track_diff(root: Path, merge_base: str, scan: dict) -> list[str]:
     return errors
 
 
-def check_deletion_wave(root: Path, merge_base: str) -> tuple[list[str], int, int]:
-    """Verify deletions > additions across non-lock tracked + untracked files for Deletion Wave PRs."""
+def check_gc_wave(root: Path, merge_base: str) -> tuple[list[str], int, int]:
+    """Verify deletions >= additions (net <= 0) across non-lock tracked + untracked files for GC Wave PRs."""
     numstat = subprocess.check_output(
         ["git", "-c", "core.quotepath=false", "diff", "--no-renames", "--numstat", merge_base],
         cwd=root,
@@ -323,16 +323,18 @@ def check_deletion_wave(root: Path, merge_base: str) -> tuple[list[str], int, in
             additions += len((root / rel).read_text(encoding="utf-8", errors="replace").splitlines())
 
     errs = []
-    if deletions <= additions:
+    if additions == 0 and deletions == 0:
+        errs.append("GC-WAVE VIOLATION: empty non-lock diff (+0 / -0); a GC Wave must perform real cleanup/compaction.")
+    elif deletions < additions:
         errs.append(
-            f"DELETION-WAVE VIOLATION: expected deletions > additions (excluding lock files), "
+            f"GC-WAVE VIOLATION: expected deletions >= additions (net <= 0, excluding lock files), "
             f"got +{additions} / -{deletions} (net {additions - deletions:+d})."
         )
     return errs, additions, deletions
 
 
 def evaluate(
-    root: Path, baseline_path: Path, base_ref: str | None = None, deletion_wave: bool = False
+    root: Path, baseline_path: Path, base_ref: str | None = None, gc_wave: bool = False
 ) -> tuple[int, list[str], str]:
     """Run all anti-bloat gates against `root` and `baseline_path`."""
     merge_base: str | None = None
@@ -384,28 +386,28 @@ def evaluate(
     for sym in sorted(exp_dead - cur_dead):
         errors.append(f"STALE ZERO-CALLER BASELINE: {sym} is resolved/deleted (remove from {baseline_path.name})")
 
-    del_summary = ""
+    gc_summary = ""
     if merge_base:
         errors.extend(check_dual_track_diff(root, merge_base, scan))
-        if deletion_wave:
-            dw_errs, a, d = check_deletion_wave(root, merge_base)
-            errors.extend(dw_errs)
-            del_summary = f"; deletion-wave +{a}/-{d} (net {a - d:+d})"
+        if gc_wave:
+            gw_errs, a, d = check_gc_wave(root, merge_base)
+            errors.extend(gw_errs)
+            gc_summary = f"; gc-wave +{a}/-{d} (net {a - d:+d})"
 
     summary = (
         f"[ANTI-BLOAT PASS] AGENTS/SKILL char caps OK; "
         f"{len(scan['oversized_files'])} oversized files; "
         f"{len(scan['oversized_test_fns'])} oversized test fns; "
         f"{len(scan['oversized_prod_fns'])} oversized prod fns; "
-        f"{len(scan['zero_caller_pub_fns'])} zero-caller pub fns{del_summary}."
+        f"{len(scan['zero_caller_pub_fns'])} zero-caller pub fns{gc_summary}."
     )
     return (1 if errors else 0), errors, summary
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="omni-cua Unified Mechanical Anti-Bloat Gate")
-    parser.add_argument("--base", default=None, help="Git base ref for dual-track, ratchet & deletion-wave checks")
-    parser.add_argument("--deletion-wave", action="store_true", help="Enforce deletions > additions vs --base")
+    parser.add_argument("--base", default=None, help="Git base ref for dual-track, ratchet & gc-wave checks")
+    parser.add_argument("--gc-wave", action="store_true", help="Enforce deletions >= additions (net <= 0) vs --base")
     parser.add_argument("--write-baseline", action="store_true", help="Regenerate scripts/anti-bloat-baseline.json")
     parser.add_argument("--self-test", action="store_true", help="Run tests/contracts/anti_bloat_test.py")
     args = parser.parse_args(argv)
@@ -440,12 +442,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wrote {baseline_path}")
         return 0
 
-    deletion_wave = args.deletion_wave or os.environ.get("DELETION_WAVE") == "1"
-    if deletion_wave and not args.base:
-        print("[ANTI-BLOAT FAIL] --deletion-wave / DELETION_WAVE=1 requires --base <ref>.", file=sys.stderr)
+    gc_wave = args.gc_wave or os.environ.get("GC_WAVE") == "1"
+    if gc_wave and not args.base:
+        print("[ANTI-BLOAT FAIL] --gc-wave / GC_WAVE=1 requires --base <ref>.", file=sys.stderr)
         return 1
 
-    code, errors, summary = evaluate(root, baseline_path, base_ref=args.base, deletion_wave=deletion_wave)
+    code, errors, summary = evaluate(root, baseline_path, base_ref=args.base, gc_wave=gc_wave)
     if code != 0:
         for e in errors:
             print(f"[ANTI-BLOAT FAIL] {e}", file=sys.stderr)

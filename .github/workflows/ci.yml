@@ -92,16 +92,16 @@ jobs:
           bash scripts/check-anti-cheat.sh --self-test
           bash scripts/check-anti-cheat.sh
 
-      - name: Anti-cheat PR diff scan (with auditable protected-test / deletion-wave label)
+      - name: Anti-cheat PR diff scan (with auditable protected-test / gc-wave label)
         if: github.event_name == 'pull_request'
         env:
-          ALLOW_PROTECTED_TEST_EDIT: ${{ (contains(github.event.pull_request.labels.*.name, 'allow-protected-test-edit') || contains(github.event.pull_request.labels.*.name, 'deletion-wave')) && '1' || '0' }}
+          ALLOW_PROTECTED_TEST_EDIT: ${{ (contains(github.event.pull_request.labels.*.name, 'allow-protected-test-edit') || contains(github.event.pull_request.labels.*.name, 'gc-wave')) && '1' || '0' }}
         run: bash scripts/check-anti-cheat.sh "origin/${{ github.base_ref }}"
 
-      - name: Anti-bloat PR diff gate (dual-track, merge-base ratchet & deletion-wave)
+      - name: Anti-bloat PR diff gate (dual-track, merge-base ratchet & gc-wave)
         if: github.event_name == 'pull_request'
         env:
-          DELETION_WAVE: ${{ contains(github.event.pull_request.labels.*.name, 'deletion-wave') && '1' || '0' }}
+          GC_WAVE: ${{ contains(github.event.pull_request.labels.*.name, 'gc-wave') && '1' || '0' }}
         run: python3 scripts/check-anti-bloat.py --base "origin/${{ github.base_ref }}"
 
       - name: Knowledge layer frontmatter check (push & PR)
