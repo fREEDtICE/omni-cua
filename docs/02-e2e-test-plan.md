@@ -20,7 +20,7 @@ authority: contract
 
 ---
 
-## 2. 端到端测试用例明细（E2E-01 ~ E2E-20）
+## 2. 端到端测试用例明细（E2E-01 ~ E2E-22）
 
 ### 用例组 A：五端核心闭环（系统扫描 + 原生意图直达 + 视频流交互）
 
@@ -220,7 +220,7 @@ authority: contract
 
 ---
 
-### 用例组 G：交互式长会话记忆与受限上下文压缩（Wave 7A 增补）
+### 用例组 G：交互式长会话记忆、受限上下文压缩与途中干预（Wave 7A / 7B 增补）
 
 #### E2E-19 · 交互式长会话跨任务续接（`continue`）、显式重置（`fresh`）与实时只读状态摘要验证
 * **目标平台**：全平台通用（同进程与远端 `DeviceNode` 等价）
@@ -249,6 +249,30 @@ authority: contract
   * `GET /v1/sessions/{id}/status` 报告 `compaction_count >= 1`，`OMNI_CUA_TRACE_FILE` 记录 `context_compacted` span；
   * 极小窗口场景在发出任何上游模型请求前（上游收到 **0 次**请求）立即经 SSE 返回显式 `task_failed`（明确提示 `context_window` 过小），零死循环、零静默截断。
 
+#### E2E-21 · 途中急停改向（`steer_amend`）与紧急抢占重置（`preempt_reset`）零卡键与前缀不变性验证
+* **目标平台**：全平台通用（同进程与远端 `DeviceNode` 等价；覆盖 HTTP `POST /v1/sessions/{id}/steer` 与 MCP `run_task(steer_mode)`）
+* **前置条件**：通过 `POST /v1/sessions` 创建常驻会话并开启 `OMNI_CUA_TRACE_FILE` 观测落盘，接入真实或本地兼容视觉模型端点。
+* **用户操作流程**：
+  1. 发起任务 1，在模型流式输出或持键/拖拽原子批次执行中途调用 `POST /v1/sessions/{id}/steer`（`mode = "steer_amend"`，指令含敏感令牌样本）；
+  2. 确认新轮次启动后并发查询 `GET /v1/sessions/{id}/status`，随后在途调用 `POST /v1/sessions/{id}/steer`（`mode = "preempt_reset"`），在静止桌面（无新帧到达）场景下直接切换至全新任务目标；
+  3. 同步验证前置待办队列在 `preempt_reset` 提交瞬间归零，而 `preempt_reset` 之后新提交的后续指令被保留执行。
+* **验收标准（Pass Criteria）**：
+  * `steer_amend` 与 `preempt_reset` 均在 **`<50ms`** 内触发 `emergency_stop()` 释放全部按住键位/指针（**0 卡键**），立即中止旧模型流并重置停滞计数器；
+  * 全部轮次发送给模型的静态系统前缀（`SealedPrefix`）**逐字节 100% 一致**；`steer_amend` 保留历史并追加 `user_steer`（打断原子批次时同步追加 `action_interrupted`，且 coalesce 窗口内新捕获帧不丢失）；`preempt_reset` 抹除旧对话与旧截图并立即复用当前静止帧启动新目标；
+  * `GET /v1/sessions/{id}/status` 对 `steer` 指令中的敏感令牌双重脱敏，`OMNI_CUA_TRACE_FILE` 记录 `steer_applied`（含 `steer_amend` / `preempt_reset`）且零明文凭据；任务最终以 `task_completed` 显式终态结束。
+
+#### E2E-22 · 非打断并行子目标（`add_subgoal`）与顺延排队接力（`enqueue`）零中断及取消清理验证
+* **目标平台**：全平台通用（同进程与远端 `DeviceNode` 等价）
+* **前置条件**：通过 `POST /v1/sessions` 创建常驻会话，接入真实或本地兼容视觉模型端点。
+* **用户操作流程**：
+  1. 发起任务 A，在其原子批次活跃执行期间依次调用 `POST /v1/sessions/{id}/steer` 提交 `mode = "add_subgoal"` 与 `mode = "enqueue"`（任务 B），并发查询 `GET /v1/sessions/{id}/status`；
+  2. 待任务 A 完成首轮动作并输出 `done` 后，观察子目标接续与受限窗口下的 L2 压实行为，以及任务 B 的自动顺序接力；
+  3. 另起任务 C 并 `enqueue` 任务 D，随后调用 `POST /v1/sessions/{id}/stop` 中止任务 C，以及在任务终态收敛期调用 `steer`。
+* **验收标准（Pass Criteria）**：
+  * `add_subgoal` 与 `enqueue` 期间**0 次**触发中断性 `emergency_stop()`，活跃模型流与原子批次完整执行不中断；`/status` 实时反映 `pending_queue_len == 1`；
+  * 首轮 `done` 后先追加 `subtask_completed` 与 `user_subgoal` 执行并行子目标（且 `user_subgoal` 在 L2 确定性压实中保持钉选不被折叠丢失），全部完成后以 `continue` 记忆自动接力任务 B，最终以 `task_completed` 结束且 `completed_tasks == 2`、`pending_queue_len == 0`；
+  * `/stop` 取消后立即返回 `task_cancelled` 且清空待办队列（任务 D 不泄漏至后续任务）；任务进入终态收敛期后任何新 `steer` 请求确定性返回 `409 Conflict`，零“返回 `200 OK` 后静默丢弃”。
+
 ---
 
 ## 3. 一期通用量化验收基准汇总
@@ -265,3 +289,5 @@ authority: contract
 | 连续指针路径画圆精度与收尾 | 单笔连续 ≥16 点、闭合缺口 `≤ 15%` 直径、`aspect_ratio ∈ [0.75, 1.35]`、`radius_cv ≤ 0.15`、0 卡键 | E2E-18 |
 | 交互式长会话续接/重置与状态摘要 | `SealedPrefix` 跨任务逐字节一致；`status` 零图片载荷且凭据双重脱敏；`DELETE` 后 `404` | E2E-19 |
 | 受限上下文 L1/L2 块状压缩与硬熔断 | 水位内 0 滑窗失效；超水位自动压实并记录 `context_compacted`；过小窗口 0 次上游请求即报 `task_failed` | E2E-20 |
+| 途中急停改向与抢占重置 | `<50ms` 急停 0 卡键；`SealedPrefix` 逐字节一致；静止帧复用与 coalesce 新帧不丢失；凭据双重脱敏 | E2E-21 |
+| 非打断子目标与顺延排队接力 | 活跃批次 0 次中断急停；L2 压实钉选 `user_subgoal`；顺序接力 `completed_tasks` 准确；终态/`/stop` 零静默丢弃 | E2E-22 |
