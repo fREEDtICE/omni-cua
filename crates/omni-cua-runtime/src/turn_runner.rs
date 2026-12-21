@@ -1,0 +1,411 @@
+//! Single-turn model streaming, execute-while-streaming atom batch execution, and
+//! steer/subgoal/queue turn finalization helpers extracted from `SessionBrain`.
+
+use crate::device_node::FrameReceiver;
+use crate::session_memory::{WorkingMemory, WorkingMemoryGuard};
+use crate::stagnation::StagnationGuard;
+use crate::steer::{ActiveSteerGuard, DoneRelayOutcome, resolve_done_or_relay, wait_urgent_steer};
+use crate::task_context::{
+    TaskContext, TurnPerfAcc, append_scan_feedback, emit_dry_run_receipts, handle_batch_result,
+    is_read_only_atom, prepare_turn_request, snapshot_latest_frame_seq, wait_cancelled,
+};
+use omni_cua_failpoints::omni_fail_point_return;
+use omni_cua_model::{ModelEvent, ModelTransport};
+use omni_cua_protocol::{AtomErrorCode, AtomOp, OpenTarget, SseEvent};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+pub(crate) type StreamHandle =
+    tokio::task::JoinHandle<Result<(), omni_cua_model::ModelTransportError>>;
+
+#[derive(Default)]
+pub(crate) struct TurnExecFlags {
+    pub(crate) actions_executed: bool,
+    pub(crate) has_os_open: bool,
+    pub(crate) opened_app_id: Option<Option<String>>,
+    pub(crate) has_mutating_op: bool,
+}
+
+pub(crate) enum TurnOutcome {
+    Continue(TurnExecFlags),
+    RelayContinue,
+    UrgentSteer {
+        interrupted_atoms: bool,
+        stage: &'static str,
+    },
+    Terminated,
+}
+
+enum ModelRecvOutcome {
+    Event(ModelEvent),
+    StreamClosed,
+    UrgentSteer,
+    Terminated,
+}
+
+enum BatchExecOutcome {
+    Succeeded,
+    RecoverableFailure,
+    UrgentSteer,
+    Terminated,
+}
+
+/// Bundles mutable per-loop references for clean single-turn execution without argument sprawl.
+pub(crate) struct TurnRuntime<'a, 'b> {
+    pub(crate) frame_rx: &'a mut FrameReceiver,
+    pub(crate) mem: &'a mut WorkingMemoryGuard,
+    pub(crate) steer: &'a mut ActiveSteerGuard,
+    pub(crate) stagnation: &'a mut StagnationGuard,
+    pub(crate) ctx: &'a mut TaskContext<'b>,
+}
+
+pub(crate) async fn run_single_turn(
+    transport: &Arc<dyn ModelTransport>,
+    rt: &mut TurnRuntime<'_, '_>,
+    max_steps: u32,
+) -> TurnOutcome {
+    let Some((turn_req, sent_snapshot)) = prepare_turn_request(rt.mem, rt.ctx).await else {
+        return TurnOutcome::Terminated;
+    };
+
+    rt.ctx.turn_count = rt.ctx.turn_count.saturating_add(1);
+    let mut turn_perf = TurnPerfAcc::start(rt.ctx.turn_count);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
+    let transport_bg = Arc::clone(transport);
+    let mut stream_handle =
+        tokio::spawn(async move { transport_bg.stream_turn(&turn_req, ev_tx).await });
+
+    let mut flags = TurnExecFlags::default();
+    let mut done_summary: Option<Option<String>> = None;
+
+    loop {
+        let ev = match recv_model_event(&mut ev_rx, rt.steer, rt.ctx, &mut stream_handle).await {
+            ModelRecvOutcome::Event(ev) => ev,
+            ModelRecvOutcome::StreamClosed => break,
+            ModelRecvOutcome::UrgentSteer => {
+                turn_perf.flush(rt.ctx);
+                return TurnOutcome::UrgentSteer {
+                    interrupted_atoms: false,
+                    stage: "model_stream",
+                };
+            }
+            ModelRecvOutcome::Terminated => {
+                turn_perf.flush(rt.ctx);
+                return TurnOutcome::Terminated;
+            }
+        };
+        match ev {
+            ModelEvent::ActionBatch { atoms, raw_macro } => {
+                turn_perf.note_action_batch();
+                if let Some(outcome) = handle_action_batch_event(
+                    atoms,
+                    raw_macro,
+                    max_steps,
+                    &mut flags,
+                    rt,
+                    &mut stream_handle,
+                )
+                .await
+                {
+                    turn_perf.flush(rt.ctx);
+                    return outcome;
+                }
+            }
+            ModelEvent::Usage {
+                prompt_tokens,
+                prompt_cache_hit_tokens,
+                completion_tokens,
+                reasoning_tokens,
+                ttft_ms,
+            } => {
+                rt.mem
+                    .working_mut()
+                    .note_upstream_usage(prompt_tokens, sent_snapshot);
+                rt.mem.sync_status();
+                turn_perf.note_usage(
+                    prompt_tokens,
+                    prompt_cache_hit_tokens,
+                    completion_tokens,
+                    reasoning_tokens,
+                    ttft_ms,
+                );
+                if !rt
+                    .ctx
+                    .emit(SseEvent::UsageUpdate {
+                        prompt_tokens,
+                        prompt_cache_hit_tokens,
+                        completion_tokens,
+                        ttft_ms,
+                    })
+                    .await
+                {
+                    stream_handle.abort();
+                    turn_perf.flush(rt.ctx);
+                    return TurnOutcome::Terminated;
+                }
+            }
+            ModelEvent::Done { summary } => {
+                turn_perf.done = true;
+                done_summary = Some(summary);
+            }
+        }
+    }
+
+    turn_perf.flush(rt.ctx);
+    if rt.ctx.terminated {
+        return TurnOutcome::Terminated;
+    }
+    finalize_turn(stream_handle, done_summary, flags, rt).await
+}
+
+async fn handle_action_batch_event(
+    atoms: Vec<AtomOp>,
+    raw_macro: Option<String>,
+    max_steps: u32,
+    flags: &mut TurnExecFlags,
+    rt: &mut TurnRuntime<'_, '_>,
+    stream_handle: &mut StreamHandle,
+) -> Option<TurnOutcome> {
+    if rt.ctx.total_steps >= max_steps {
+        stream_handle.abort();
+        rt.ctx
+            .fail_and_emit(
+                AtomErrorCode::InternalError,
+                format!("reached max_steps ({max_steps}) without completion"),
+            )
+            .await;
+        return Some(TurnOutcome::Terminated);
+    }
+    if !flags.actions_executed {
+        snapshot_latest_frame_seq(rt.frame_rx, &mut rt.ctx.last_frame_seq);
+    }
+    flags.actions_executed = true;
+    let batch_open_hint = atoms.iter().rev().find_map(|op| match op {
+        AtomOp::OsOpen {
+            target: OpenTarget::AppId(id),
+        } => Some(Some(id.clone())),
+        AtomOp::OsOpen {
+            target: OpenTarget::Url(_),
+        } => Some(None),
+        _ => None,
+    });
+    if batch_open_hint.is_some() {
+        flags.has_os_open = true;
+    }
+    if atoms.iter().any(|op| !is_read_only_atom(op)) {
+        flags.has_mutating_op = true;
+    }
+    rt.ctx.total_steps = rt.ctx.total_steps.saturating_add(1);
+    if !rt
+        .ctx
+        .emit(SseEvent::ActionPlanned {
+            step: rt.ctx.total_steps,
+            atoms: atoms.clone(),
+            raw_macro: raw_macro.clone(),
+        })
+        .await
+    {
+        stream_handle.abort();
+        return Some(TurnOutcome::Terminated);
+    }
+    match execute_planned_batch(
+        atoms,
+        raw_macro,
+        rt.mem.working_mut(),
+        rt.steer,
+        rt.ctx,
+        stream_handle,
+    )
+    .await
+    {
+        BatchExecOutcome::Succeeded => {
+            if let Some(hint) = batch_open_hint {
+                flags.opened_app_id = Some(hint);
+            }
+            rt.mem.sync_status();
+            None
+        }
+        BatchExecOutcome::RecoverableFailure => {
+            rt.mem.sync_status();
+            None
+        }
+        BatchExecOutcome::UrgentSteer => Some(TurnOutcome::UrgentSteer {
+            interrupted_atoms: true,
+            stage: "atom_exec",
+        }),
+        BatchExecOutcome::Terminated => Some(TurnOutcome::Terminated),
+    }
+}
+
+async fn recv_model_event(
+    ev_rx: &mut mpsc::Receiver<ModelEvent>,
+    steer: &mut ActiveSteerGuard,
+    ctx: &mut TaskContext<'_>,
+    stream_handle: &mut StreamHandle,
+) -> ModelRecvOutcome {
+    let (urgent_rx, steer_hub) = steer.split_mut();
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
+            stream_handle.abort();
+            ctx.cancel_and_emit().await;
+            ModelRecvOutcome::Terminated
+        }
+        _ = tokio::time::sleep_until(ctx.deadline) => {
+            stream_handle.abort();
+            ctx.fail_and_emit(
+                AtomErrorCode::InternalError,
+                "task exceeded timeout_ms during model stream",
+            )
+            .await;
+            ModelRecvOutcome::Terminated
+        }
+        _ = wait_urgent_steer(urgent_rx, steer_hub) => {
+            stream_handle.abort();
+            ModelRecvOutcome::UrgentSteer
+        }
+        maybe_ev = ev_rx.recv() => match maybe_ev {
+            Some(ev) => ModelRecvOutcome::Event(ev),
+            None => ModelRecvOutcome::StreamClosed,
+        },
+    }
+}
+
+async fn finalize_turn(
+    stream_handle: StreamHandle,
+    done_summary: Option<Option<String>>,
+    flags: TurnExecFlags,
+    rt: &mut TurnRuntime<'_, '_>,
+) -> TurnOutcome {
+    match stream_handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            rt.ctx
+                .fail_and_emit(AtomErrorCode::InternalError, err.to_string())
+                .await;
+            return TurnOutcome::Terminated;
+        }
+        Err(join_err) => {
+            rt.ctx
+                .fail_and_emit(
+                    AtomErrorCode::InternalError,
+                    format!("model stream task failed: {join_err}"),
+                )
+                .await;
+            return TurnOutcome::Terminated;
+        }
+    }
+
+    if let Some(summary) = done_summary {
+        match resolve_done_or_relay(
+            rt.steer.hub(),
+            summary.as_deref(),
+            rt.frame_rx,
+            rt.mem,
+            rt.stagnation,
+            rt.ctx,
+        )
+        .await
+        {
+            DoneRelayOutcome::UrgentSteer => {
+                return TurnOutcome::UrgentSteer {
+                    interrupted_atoms: false,
+                    stage: "turn_done",
+                };
+            }
+            DoneRelayOutcome::ContinueLoop => return TurnOutcome::RelayContinue,
+            DoneRelayOutcome::Terminated => return TurnOutcome::Terminated,
+            DoneRelayOutcome::EmitCompleted => {
+                rt.ctx
+                    .finish_terminal(SseEvent::TaskCompleted {
+                        reason: "model reported completion".to_string(),
+                        summary,
+                        total_steps: rt.ctx.total_steps,
+                        total_elapsed_ms: rt.ctx.elapsed_ms(),
+                    })
+                    .await;
+                return TurnOutcome::Terminated;
+            }
+        }
+    }
+    TurnOutcome::Continue(flags)
+}
+
+async fn execute_planned_batch(
+    atoms: Vec<AtomOp>,
+    raw_macro: Option<String>,
+    memory: &mut WorkingMemory,
+    steer: &mut ActiveSteerGuard,
+    ctx: &mut TaskContext<'_>,
+    stream_handle: &mut StreamHandle,
+) -> BatchExecOutcome {
+    if ctx.req.dry_run {
+        if !emit_dry_run_receipts(&atoms, memory, ctx).await {
+            stream_handle.abort();
+            return BatchExecOutcome::Terminated;
+        }
+        return BatchExecOutcome::Succeeded;
+    }
+
+    let exec_start = Instant::now();
+    let (urgent_rx, steer_hub) = steer.split_mut();
+    let exec_result = tokio::select! {
+        biased;
+        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
+            stream_handle.abort();
+            ctx.cancel_and_emit().await;
+            return BatchExecOutcome::Terminated;
+        }
+        _ = tokio::time::sleep_until(ctx.deadline) => {
+            stream_handle.abort();
+            ctx.fail_and_emit(
+                AtomErrorCode::InternalError,
+                "task exceeded timeout_ms during atom execution",
+            )
+            .await;
+            return BatchExecOutcome::Terminated;
+        }
+        _ = wait_urgent_steer(urgent_rx, steer_hub) => {
+            stream_handle.abort();
+            return BatchExecOutcome::UrgentSteer;
+        }
+        res = ctx.device.execute_atoms(atoms.clone()) => res,
+    };
+
+    if let Some(reason) = omni_fail_point_return!(
+        "runtime::session::after_action_before_receipt",
+        "simulated failure after action before receipt"
+    ) {
+        stream_handle.abort();
+        ctx.fail_and_emit(AtomErrorCode::InternalError, reason)
+            .await;
+        return BatchExecOutcome::Terminated;
+    }
+
+    let exec_ok = exec_result.is_ok();
+    let exec_elapsed = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    ctx.trace_action_batch(&atoms, exec_elapsed, exec_ok);
+    if !handle_batch_result(
+        exec_result,
+        &atoms,
+        raw_macro.as_deref(),
+        exec_elapsed,
+        memory,
+        ctx,
+    )
+    .await
+    {
+        stream_handle.abort();
+        return BatchExecOutcome::Terminated;
+    }
+    if exec_ok && !append_scan_feedback(&atoms, memory, ctx).await {
+        stream_handle.abort();
+        return BatchExecOutcome::Terminated;
+    }
+    if exec_ok {
+        BatchExecOutcome::Succeeded
+    } else {
+        BatchExecOutcome::RecoverableFailure
+    }
+}

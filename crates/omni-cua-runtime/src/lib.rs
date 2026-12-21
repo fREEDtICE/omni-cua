@@ -20,7 +20,9 @@ pub mod session_brain;
 pub mod session_memory;
 pub mod sse_guard;
 pub mod stagnation;
+pub mod steer;
 mod task_context;
+mod turn_runner;
 
 pub use config::parse_model_config_toml;
 pub use device_node::{
@@ -44,3 +46,4 @@ pub use session_brain::{SessionBrain, TaskRequest};
 pub use session_memory::{ContextMode, SessionPhase, SessionStatus};
 pub use sse_guard::{SseStreamTerminus, run_task_stream_with_terminus};
 pub use stagnation::StagnationGuard;
+pub use steer::{SteerError, SteerMode, SteerRequest, SteerResponse};

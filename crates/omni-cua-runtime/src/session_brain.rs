@@ -1,57 +1,31 @@
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
-use crate::display_switch::{await_initial_changed_frame, observe_post_turn_delta};
+use crate::display_switch::{
+    FrameLoopOutcome, PostTurnPolicy, await_initial_changed_frame, observe_post_turn_delta,
+};
 use crate::perf_trace::PerfTracer;
+use crate::redact_secrets;
+pub use crate::session_memory::TaskRequest;
 use crate::session_memory::{
-    ContextMode, SessionMemory, SessionStatus, WorkingMemory, WorkingMemoryGuard,
+    SessionMemory, SessionPhase, SessionStatus, WorkingMemory, WorkingMemoryGuard,
 };
 use crate::stagnation::StagnationGuard;
+use crate::steer::{
+    ActiveSteerGuard, SteerError, SteerHub, SteerRequest, SteerResponse, UrgentInterrupt,
+    apply_deferred_subgoals, apply_urgent_steers, has_pending_urgent,
+};
 use crate::task_context::{
-    TaskContext, TaskContextInit, TurnPerfAcc, append_scan_feedback, emit_dry_run_receipts,
-    handle_batch_result, handle_empty_model_turn, is_read_only_atom, map_device_error,
-    prepare_turn_request, resolve_exact_secrets, snapshot_latest_frame_seq, wait_cancelled,
-    wait_single_cancel,
+    TaskContext, TaskContextInit, handle_empty_model_turn, map_device_error, resolve_exact_secrets,
+    wait_cancelled, wait_single_cancel,
 };
+use crate::turn_runner::{TurnExecFlags, TurnOutcome, TurnRuntime, run_single_turn};
 use omni_cua_action::ActionExecError;
-use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::{ModelEvent, ModelTransport};
+use omni_cua_model::ModelTransport;
 use omni_cua_protocol::{
-    AtomErrorCode, AtomOp, AtomReceipt, DeployMode, DisplayInfo, OpenTarget, ScanRequest,
-    ScanResult, SseEvent, StreamConfig,
+    AtomErrorCode, AtomOp, AtomReceipt, DeployMode, DisplayInfo, ScanRequest, ScanResult, SseEvent,
 };
-use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{OwnedMutexGuard, mpsc, watch};
-
-fn default_max_steps() -> u32 {
-    32
-}
-
-fn default_timeout_ms() -> u64 {
-    120_000
-}
-
-fn default_max_stagnant_steps() -> u32 {
-    3
-}
-
-/// Task execution request submitted to `SessionBrain` / `POST /v1/sessions/{id}/tasks`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TaskRequest {
-    pub goal: String,
-    #[serde(default = "default_max_steps")]
-    pub max_steps: u32,
-    #[serde(default = "default_timeout_ms")]
-    pub timeout_ms: u64,
-    #[serde(default)]
-    pub dry_run: bool,
-    #[serde(default = "default_max_stagnant_steps")]
-    pub max_stagnant_steps: u32,
-    #[serde(default)]
-    pub stream_config: StreamConfig,
-    #[serde(default)]
-    pub context_mode: ContextMode,
-}
 
 /// Single-trunk `SessionBrain` binding a `DeviceNode` and `ModelTransport` (`docs/01` §2.1).
 pub struct SessionBrain {
@@ -62,7 +36,8 @@ pub struct SessionBrain {
     task_lock: Arc<tokio::sync::Mutex<()>>,
     active_cancels: Mutex<Vec<watch::Sender<bool>>>,
     closed_tx: watch::Sender<bool>,
-    memory: Mutex<SessionMemory>,
+    memory: Arc<Mutex<SessionMemory>>,
+    steer_hub: Arc<Mutex<SteerHub>>,
     tracer: PerfTracer,
     auto_follow_display: bool,
 }
@@ -89,21 +64,6 @@ impl Drop for ActiveCancelGuard<'_> {
     }
 }
 
-#[derive(Default)]
-struct TurnExecFlags {
-    actions_executed: bool,
-    has_os_open: bool,
-    opened_app_id: Option<Option<String>>,
-    has_mutating_op: bool,
-}
-
-enum TurnOutcome {
-    Continue(TurnExecFlags),
-    Terminated,
-}
-
-type StreamHandle = tokio::task::JoinHandle<Result<(), omni_cua_model::ModelTransportError>>;
-
 impl SessionBrain {
     pub fn new(
         session_id: impl Into<String>,
@@ -112,7 +72,10 @@ impl SessionBrain {
         transport: Arc<dyn ModelTransport>,
     ) -> Self {
         let session_id = session_id.into();
-        let memory = Mutex::new(SessionMemory::new(session_id.clone(), deploy_mode));
+        let memory = Arc::new(Mutex::new(SessionMemory::new(
+            session_id.clone(),
+            deploy_mode,
+        )));
         Self {
             session_id,
             deploy_mode,
@@ -122,6 +85,7 @@ impl SessionBrain {
             active_cancels: Mutex::new(Vec::new()),
             closed_tx: watch::channel(false).0,
             memory,
+            steer_hub: Arc::new(Mutex::new(SteerHub::new())),
             tracer: PerfTracer::from_env(),
             auto_follow_display: true,
         }
@@ -164,9 +128,53 @@ impl SessionBrain {
         }
     }
 
+    /// Submits a deterministic mid-task steering command (`SteerAmend`, `PreemptReset`,
+    /// `AddSubgoal`, or `Enqueue`) to the currently running task.
+    pub fn steer(&self, req: SteerRequest) -> Result<SteerResponse, SteerError> {
+        let mode = req.mode;
+        let pending_queue_len = match self.steer_hub.lock() {
+            Ok(mut hub) => hub.submit(req)?,
+            Err(poisoned) => poisoned.into_inner().submit(req)?,
+        };
+        let phase = match self.memory.lock() {
+            Ok(mut mem) => {
+                mem.set_pending_queue_len(pending_queue_len);
+                mem.status().phase
+            }
+            Err(poisoned) => {
+                let mut mem = poisoned.into_inner();
+                mem.set_pending_queue_len(pending_queue_len);
+                mem.status().phase
+            }
+        };
+        match phase {
+            SessionPhase::Running => Ok(SteerResponse {
+                accepted: true,
+                session_id: self.session_id.clone(),
+                mode,
+                phase,
+                pending_queue_len,
+            }),
+            SessionPhase::Idle => Err(SteerError::NoActiveTask),
+            SessionPhase::Closed => Err(SteerError::SessionClosed),
+        }
+    }
+
     /// Acquires exclusive task slot; returns `None` if a task is already running on this session.
     pub fn try_acquire_task_slot(&self) -> Option<OwnedMutexGuard<()>> {
         Arc::clone(&self.task_lock).try_lock_owned().ok()
+    }
+
+    pub async fn scan(&self, req: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
+        if *self.closed_tx.borrow() {
+            return Err(Self::session_closed_err());
+        }
+        let mut closed_rx = self.closed_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
+            res = self.device.scan(req) => res,
+        }
     }
 
     pub async fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError> {
@@ -190,18 +198,6 @@ impl SessionBrain {
             biased;
             _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
             res = self.device.select_display(display_id) => res,
-        }
-    }
-
-    pub async fn scan(&self, req: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
-        if *self.closed_tx.borrow() {
-            return Err(Self::session_closed_err());
-        }
-        let mut closed_rx = self.closed_tx.subscribe();
-        tokio::select! {
-            biased;
-            _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
-            res = self.device.scan(req) => res,
         }
     }
 
@@ -237,6 +233,9 @@ impl SessionBrain {
     /// Permanently closes the session, cancels active tasks, releases held OS keys/pointers,
     /// and tears down attached capture streams off the async worker thread (idempotent).
     pub async fn shutdown(&self) {
+        if let Ok(mut hub) = self.steer_hub.lock() {
+            hub.mark_closed();
+        }
         if let Ok(mut mem) = self.memory.lock() {
             mem.mark_closed();
         }
@@ -263,19 +262,75 @@ impl SessionBrain {
         watch::channel(*self.closed_tx.borrow())
     }
 
+    /// Atomically acquires the task slot, transitions status to `Running`, and activates the
+    /// steer mailbox BEFORE spawning the task future — eliminating any spawn-scheduling race
+    /// for immediate `POST /steer` or pipelined MCP `run_task(steer_mode)` calls.
+    pub(crate) fn try_spawn_task(
+        self: &Arc<Self>,
+        req: TaskRequest,
+        sse_tx: mpsc::Sender<SseEvent>,
+    ) -> Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
+        let task_slot = self.try_acquire_task_slot()?;
+        let (cancel_tx, cancel_rx) = self.create_cancel_channel();
+        let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
+        let refs: Vec<&str> = exact_secrets.iter().map(String::as_str).collect();
+        let safe_goal = redact_secrets(&req.goal, &refs);
+        let mem_guard = WorkingMemoryGuard::checkout(Arc::clone(&self.memory), &safe_goal);
+        let steer_guard = ActiveSteerGuard::activate(Arc::clone(&self.steer_hub));
+        let session = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let _slot = task_slot;
+            session
+                .run_task_with_guards(
+                    req,
+                    sse_tx,
+                    cancel_rx,
+                    exact_secrets,
+                    mem_guard,
+                    steer_guard,
+                )
+                .await;
+        });
+        Some((cancel_tx, handle))
+    }
+
     /// Executes the single-trunk CUA loop, streaming `SseEvent`s into `sse_tx` with an explicit
     /// terminal-event guarantee and zero-stuck-keys cleanup on every exit path.
     pub async fn run_task(
         &self,
         req: TaskRequest,
         sse_tx: mpsc::Sender<SseEvent>,
+        cancel_rx: watch::Receiver<bool>,
+    ) {
+        let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
+        let refs: Vec<&str> = exact_secrets.iter().map(String::as_str).collect();
+        let safe_goal = redact_secrets(&req.goal, &refs);
+        let mem_guard = WorkingMemoryGuard::checkout(Arc::clone(&self.memory), &safe_goal);
+        let steer_guard = ActiveSteerGuard::activate(Arc::clone(&self.steer_hub));
+        self.run_task_with_guards(
+            req,
+            sse_tx,
+            cancel_rx,
+            exact_secrets,
+            mem_guard,
+            steer_guard,
+        )
+        .await;
+    }
+
+    async fn run_task_with_guards(
+        &self,
+        req: TaskRequest,
+        sse_tx: mpsc::Sender<SseEvent>,
         mut cancel_rx: watch::Receiver<bool>,
+        exact_secrets: Vec<String>,
+        mut mem_guard: WorkingMemoryGuard,
+        mut steer_guard: ActiveSteerGuard,
     ) {
         let (_sdk_tx, mut sdk_rx) = self.create_cancel_channel();
         let _cancel_guard = ActiveCancelGuard {
             slot: &self.active_cancels,
         };
-        let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
         let request_timeout_ms =
             u64::try_from(self.transport.request_timeout().as_millis()).unwrap_or(u64::MAX);
         let mut ctx = TaskContext::new(
@@ -284,6 +339,7 @@ impl SessionBrain {
                 tracer: &self.tracer,
                 req: &req,
                 device: self.device.as_ref(),
+                steer_hub: self.steer_hub.as_ref(),
                 sse_tx: &sse_tx,
                 default_edge: self.transport.config().image_max_long_edge,
                 context_config: self.transport.context_config(),
@@ -294,20 +350,28 @@ impl SessionBrain {
             &mut sdk_rx,
         );
 
-        let safe_goal = ctx.redact(&req.goal);
-        let mut mem_guard = WorkingMemoryGuard::checkout(&self.memory, &safe_goal);
-        self.run_task_loop(&mut ctx, &mut mem_guard).await;
+        self.run_task_loop(&mut ctx, &mut mem_guard, &mut steer_guard)
+            .await;
+        drop(steer_guard);
+        // Belt-and-suspenders: guarantee ActiveState is clean even on early SSE client disconnect
+        // (finish_terminal already ran emergency_stop when `ctx.terminated` is true).
+        if !ctx.terminated {
+            let _ = self.device.emergency_stop().await;
+        }
         if let Some((outcome, detail)) = ctx.terminal_record.take() {
             mem_guard
                 .working_mut()
                 .record_task_outcome(outcome, &detail);
         }
         drop(mem_guard);
-        // Belt-and-suspenders: guarantee ActiveState is clean even on early SSE client disconnect.
-        let _ = self.device.emergency_stop().await;
     }
 
-    async fn run_task_loop(&self, ctx: &mut TaskContext<'_>, mem: &mut WorkingMemoryGuard<'_>) {
+    async fn run_task_loop(
+        &self,
+        ctx: &mut TaskContext<'_>,
+        mem: &mut WorkingMemoryGuard,
+        steer: &mut ActiveSteerGuard,
+    ) {
         let Some(mut frame_rx) = self.initialize_task(ctx, mem.working_mut()).await else {
             return;
         };
@@ -332,50 +396,112 @@ impl SessionBrain {
                     .await;
                 return;
             }
-
-            if need_initial_frame {
-                if !await_initial_changed_frame(&mut frame_rx, mem.working_mut(), ctx).await {
+            if has_pending_urgent(steer.hub()) {
+                let interrupt = UrgentInterrupt {
+                    interrupted_atoms: false,
+                    stage: "loop_top",
+                };
+                if !handle_urgent_interrupt(
+                    steer.hub(),
+                    &mut frame_rx,
+                    mem,
+                    &mut stagnation,
+                    ctx,
+                    interrupt,
+                )
+                .await
+                {
                     return;
                 }
-                need_initial_frame = false;
-                mem.sync_status();
+                need_initial_frame = need_initial_frame && mem.working_mut().turn_images.is_empty();
+                consecutive_empty_turns = 0;
+                continue;
             }
+            let _ = apply_deferred_subgoals(steer.hub(), mem, &mut stagnation, ctx);
 
-            match self
-                .run_single_turn(&mut frame_rx, mem, ctx, max_steps)
-                .await
-            {
-                TurnOutcome::Terminated => return,
-                TurnOutcome::Continue(flags) => {
-                    if !flags.actions_executed {
-                        if handle_empty_model_turn(
-                            &mut consecutive_empty_turns,
-                            &mut total_empty_turns,
-                            mem.working_mut(),
+            if need_initial_frame {
+                match await_initial_changed_frame(&mut frame_rx, mem.working_mut(), steer, ctx)
+                    .await
+                {
+                    FrameLoopOutcome::Continue => {
+                        need_initial_frame = false;
+                        mem.sync_status();
+                    }
+                    FrameLoopOutcome::UrgentSteer => {
+                        let interrupt = UrgentInterrupt {
+                            interrupted_atoms: false,
+                            stage: "initial_frame",
+                        };
+                        if !handle_urgent_interrupt(
+                            steer.hub(),
+                            &mut frame_rx,
+                            mem,
+                            &mut stagnation,
                             ctx,
+                            interrupt,
                         )
                         .await
                         {
-                            continue;
+                            return;
                         }
+                        need_initial_frame = mem.working_mut().turn_images.is_empty();
+                        continue;
+                    }
+                    FrameLoopOutcome::Terminated => return,
+                }
+            }
+
+            let mut rt = TurnRuntime {
+                frame_rx: &mut frame_rx,
+                mem,
+                steer,
+                stagnation: &mut stagnation,
+                ctx,
+            };
+            match run_single_turn(&self.transport, &mut rt, max_steps).await {
+                TurnOutcome::Terminated => return,
+                TurnOutcome::RelayContinue => consecutive_empty_turns = 0,
+                TurnOutcome::UrgentSteer {
+                    interrupted_atoms,
+                    stage,
+                } => {
+                    let interrupt = UrgentInterrupt {
+                        interrupted_atoms,
+                        stage,
+                    };
+                    if !handle_urgent_interrupt(
+                        steer.hub(),
+                        &mut frame_rx,
+                        mem,
+                        &mut stagnation,
+                        ctx,
+                        interrupt,
+                    )
+                    .await
+                    {
                         return;
                     }
                     consecutive_empty_turns = 0;
-                    if flags.has_mutating_op
-                        && !observe_post_turn_delta(
-                            &mut frame_rx,
-                            mem.working_mut(),
-                            &mut stagnation,
-                            ctx,
-                            flags.has_os_open,
-                            flags.opened_app_id.as_ref().map(|opt| opt.as_deref()),
-                            self.auto_follow_display && !ctx.req.dry_run,
+                }
+                TurnOutcome::Continue(flags) => {
+                    let mut rt = TurnRuntime {
+                        frame_rx: &mut frame_rx,
+                        mem,
+                        steer,
+                        stagnation: &mut stagnation,
+                        ctx,
+                    };
+                    if !self
+                        .handle_turn_continue(
+                            flags,
+                            &mut consecutive_empty_turns,
+                            &mut total_empty_turns,
+                            &mut rt,
                         )
                         .await
                     {
                         return;
                     }
-                    mem.sync_status();
                 }
             }
         }
@@ -387,6 +513,64 @@ impl SessionBrain {
             )
             .await;
         }
+    }
+
+    async fn handle_turn_continue(
+        &self,
+        flags: TurnExecFlags,
+        consecutive_empty_turns: &mut u8,
+        total_empty_turns: &mut u8,
+        rt: &mut TurnRuntime<'_, '_>,
+    ) -> bool {
+        if !flags.actions_executed {
+            return handle_empty_model_turn(
+                consecutive_empty_turns,
+                total_empty_turns,
+                rt.mem.working_mut(),
+                rt.ctx,
+            )
+            .await;
+        }
+        *consecutive_empty_turns = 0;
+        if flags.has_mutating_op {
+            match observe_post_turn_delta(
+                rt.frame_rx,
+                rt.mem.working_mut(),
+                rt.stagnation,
+                rt.steer,
+                rt.ctx,
+                PostTurnPolicy {
+                    has_os_open: flags.has_os_open,
+                    opened_app_id: flags.opened_app_id.as_ref().map(|o| o.as_deref()),
+                    auto_follow_display: self.auto_follow_display && !rt.ctx.req.dry_run,
+                },
+            )
+            .await
+            {
+                FrameLoopOutcome::Continue => {}
+                FrameLoopOutcome::UrgentSteer => {
+                    let interrupt = UrgentInterrupt {
+                        interrupted_atoms: false,
+                        stage: "post_action_settle",
+                    };
+                    if !handle_urgent_interrupt(
+                        rt.steer.hub(),
+                        rt.frame_rx,
+                        rt.mem,
+                        rt.stagnation,
+                        rt.ctx,
+                        interrupt,
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                }
+                FrameLoopOutcome::Terminated => return false,
+            }
+        }
+        rt.mem.sync_status();
+        true
     }
 
     async fn initialize_task(
@@ -474,288 +658,19 @@ impl SessionBrain {
         }
         Some(frame_rx)
     }
-
-    async fn run_single_turn(
-        &self,
-        frame_rx: &mut FrameReceiver,
-        mem: &mut WorkingMemoryGuard<'_>,
-        ctx: &mut TaskContext<'_>,
-        max_steps: u32,
-    ) -> TurnOutcome {
-        let Some((turn_req, sent_snapshot)) = prepare_turn_request(mem, ctx).await else {
-            return TurnOutcome::Terminated;
-        };
-
-        ctx.turn_count = ctx.turn_count.saturating_add(1);
-        let mut turn_perf = TurnPerfAcc::start(ctx.turn_count);
-        let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
-        let transport = Arc::clone(&self.transport);
-        let mut stream_handle =
-            tokio::spawn(async move { transport.stream_turn(&turn_req, ev_tx).await });
-
-        let mut flags = TurnExecFlags::default();
-        let mut done_summary: Option<Option<String>> = None;
-
-        while let Some(ev) = self
-            .recv_model_event(&mut ev_rx, ctx, &mut stream_handle)
-            .await
-        {
-            match ev {
-                ModelEvent::ActionBatch { atoms, raw_macro } => {
-                    turn_perf.note_action_batch();
-                    if ctx.total_steps >= max_steps {
-                        stream_handle.abort();
-                        turn_perf.flush(ctx);
-                        ctx.fail_and_emit(
-                            AtomErrorCode::InternalError,
-                            format!("reached max_steps ({max_steps}) without completion"),
-                        )
-                        .await;
-                        return TurnOutcome::Terminated;
-                    }
-                    if !flags.actions_executed {
-                        // Ignore stale frames published while the model was inferring.
-                        snapshot_latest_frame_seq(frame_rx, &mut ctx.last_frame_seq);
-                    }
-                    flags.actions_executed = true;
-                    let batch_open_hint = atoms.iter().rev().find_map(|op| match op {
-                        AtomOp::OsOpen {
-                            target: OpenTarget::AppId(id),
-                        } => Some(Some(id.clone())),
-                        AtomOp::OsOpen {
-                            target: OpenTarget::Url(_),
-                        } => Some(None),
-                        _ => None,
-                    });
-                    if batch_open_hint.is_some() {
-                        flags.has_os_open = true;
-                    }
-                    if atoms.iter().any(|op| !is_read_only_atom(op)) {
-                        flags.has_mutating_op = true;
-                    }
-                    ctx.total_steps = ctx.total_steps.saturating_add(1);
-                    if !ctx
-                        .emit(SseEvent::ActionPlanned {
-                            step: ctx.total_steps,
-                            atoms: atoms.clone(),
-                            raw_macro: raw_macro.clone(),
-                        })
-                        .await
-                    {
-                        stream_handle.abort();
-                        turn_perf.flush(ctx);
-                        return TurnOutcome::Terminated;
-                    }
-                    match self
-                        .execute_planned_batch(
-                            atoms,
-                            raw_macro,
-                            mem.working_mut(),
-                            ctx,
-                            &mut stream_handle,
-                        )
-                        .await
-                    {
-                        BatchExecOutcome::Succeeded => {
-                            if let Some(hint) = batch_open_hint {
-                                flags.opened_app_id = Some(hint);
-                            }
-                            mem.sync_status();
-                        }
-                        BatchExecOutcome::RecoverableFailure => {
-                            mem.sync_status();
-                        }
-                        BatchExecOutcome::Terminated => {
-                            turn_perf.flush(ctx);
-                            return TurnOutcome::Terminated;
-                        }
-                    }
-                }
-                ModelEvent::Usage {
-                    prompt_tokens,
-                    prompt_cache_hit_tokens,
-                    completion_tokens,
-                    reasoning_tokens,
-                    ttft_ms,
-                } => {
-                    mem.working_mut()
-                        .note_upstream_usage(prompt_tokens, sent_snapshot);
-                    mem.sync_status();
-                    turn_perf.note_usage(
-                        prompt_tokens,
-                        prompt_cache_hit_tokens,
-                        completion_tokens,
-                        reasoning_tokens,
-                        ttft_ms,
-                    );
-                    if !ctx
-                        .emit(SseEvent::UsageUpdate {
-                            prompt_tokens,
-                            prompt_cache_hit_tokens,
-                            completion_tokens,
-                            ttft_ms,
-                        })
-                        .await
-                    {
-                        stream_handle.abort();
-                        turn_perf.flush(ctx);
-                        return TurnOutcome::Terminated;
-                    }
-                }
-                ModelEvent::Done { summary } => {
-                    turn_perf.done = true;
-                    done_summary = Some(summary);
-                }
-            }
-        }
-
-        turn_perf.flush(ctx);
-        if ctx.terminated {
-            return TurnOutcome::Terminated;
-        }
-        self.finalize_turn(stream_handle, done_summary, flags, ctx)
-            .await
-    }
-
-    async fn recv_model_event(
-        &self,
-        ev_rx: &mut mpsc::Receiver<ModelEvent>,
-        ctx: &mut TaskContext<'_>,
-        stream_handle: &mut StreamHandle,
-    ) -> Option<ModelEvent> {
-        tokio::select! {
-            biased;
-            _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-                stream_handle.abort();
-                ctx.cancel_and_emit().await;
-                None
-            }
-            _ = tokio::time::sleep_until(ctx.deadline) => {
-                stream_handle.abort();
-                ctx.fail_and_emit(
-                    AtomErrorCode::InternalError,
-                    "task exceeded timeout_ms during model stream",
-                )
-                .await;
-                None
-            }
-            maybe_ev = ev_rx.recv() => maybe_ev,
-        }
-    }
-
-    async fn finalize_turn(
-        &self,
-        stream_handle: StreamHandle,
-        done_summary: Option<Option<String>>,
-        flags: TurnExecFlags,
-        ctx: &mut TaskContext<'_>,
-    ) -> TurnOutcome {
-        match stream_handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
-                    .await;
-                return TurnOutcome::Terminated;
-            }
-            Err(join_err) => {
-                ctx.fail_and_emit(
-                    AtomErrorCode::InternalError,
-                    format!("model stream task failed: {join_err}"),
-                )
-                .await;
-                return TurnOutcome::Terminated;
-            }
-        }
-
-        if let Some(summary) = done_summary {
-            ctx.finish_terminal(SseEvent::TaskCompleted {
-                reason: "model reported completion".to_string(),
-                summary,
-                total_steps: ctx.total_steps,
-                total_elapsed_ms: ctx.elapsed_ms(),
-            })
-            .await;
-            return TurnOutcome::Terminated;
-        }
-        TurnOutcome::Continue(flags)
-    }
-
-    async fn execute_planned_batch(
-        &self,
-        atoms: Vec<AtomOp>,
-        raw_macro: Option<String>,
-        memory: &mut WorkingMemory,
-        ctx: &mut TaskContext<'_>,
-        stream_handle: &mut StreamHandle,
-    ) -> BatchExecOutcome {
-        if ctx.req.dry_run {
-            if !emit_dry_run_receipts(&atoms, memory, ctx).await {
-                stream_handle.abort();
-                return BatchExecOutcome::Terminated;
-            }
-            return BatchExecOutcome::Succeeded;
-        }
-
-        let exec_start = Instant::now();
-        let exec_result = tokio::select! {
-            biased;
-            _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-                stream_handle.abort();
-                ctx.cancel_and_emit().await;
-                return BatchExecOutcome::Terminated;
-            }
-            _ = tokio::time::sleep_until(ctx.deadline) => {
-                stream_handle.abort();
-                ctx.fail_and_emit(
-                    AtomErrorCode::InternalError,
-                    "task exceeded timeout_ms during atom execution",
-                )
-                .await;
-                return BatchExecOutcome::Terminated;
-            }
-            res = self.device.execute_atoms(atoms.clone()) => res,
-        };
-
-        if let Some(reason) = omni_fail_point_return!(
-            "runtime::session::after_action_before_receipt",
-            "simulated failure after action before receipt"
-        ) {
-            stream_handle.abort();
-            ctx.fail_and_emit(AtomErrorCode::InternalError, reason)
-                .await;
-            return BatchExecOutcome::Terminated;
-        }
-
-        let exec_ok = exec_result.is_ok();
-        let exec_elapsed = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        ctx.trace_action_batch(&atoms, exec_elapsed, exec_ok);
-        if !handle_batch_result(
-            exec_result,
-            &atoms,
-            raw_macro.as_deref(),
-            exec_elapsed,
-            memory,
-            ctx,
-        )
-        .await
-        {
-            stream_handle.abort();
-            return BatchExecOutcome::Terminated;
-        }
-        if exec_ok && !append_scan_feedback(&atoms, memory, ctx).await {
-            stream_handle.abort();
-            return BatchExecOutcome::Terminated;
-        }
-        if exec_ok {
-            BatchExecOutcome::Succeeded
-        } else {
-            BatchExecOutcome::RecoverableFailure
-        }
-    }
 }
 
-enum BatchExecOutcome {
-    Succeeded,
-    RecoverableFailure,
-    Terminated,
+async fn handle_urgent_interrupt(
+    hub: &Mutex<SteerHub>,
+    frame_rx: &mut FrameReceiver,
+    mem: &mut WorkingMemoryGuard,
+    stagnation: &mut StagnationGuard,
+    ctx: &mut TaskContext<'_>,
+    interrupt: UrgentInterrupt,
+) -> bool {
+    if ctx.is_cancelled() {
+        ctx.cancel_and_emit().await;
+        return false;
+    }
+    apply_urgent_steers(hub, frame_rx, mem, stagnation, ctx, interrupt).await
 }

@@ -2,6 +2,7 @@ use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::perf_trace::PerfTracer;
 use crate::session_brain::TaskRequest;
 use crate::session_memory::{CompactionReport, SentTurnSnapshot, WorkingMemory};
+use crate::steer::{SteerHub, deactivate_steer_hub};
 use omni_cua_action::ActionExecError;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ContextConfig, ModelImage, ModelTurnRequest, redact_secrets};
@@ -9,6 +10,7 @@ use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, SseEvent,
 };
 use serde_json::json;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -97,6 +99,7 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) tracer: &'a PerfTracer,
     pub(crate) req: &'a TaskRequest,
     pub(crate) device: &'a dyn DeviceNode,
+    pub(crate) steer_hub: &'a Mutex<SteerHub>,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
     pub(crate) cancel_rx: &'a mut watch::Receiver<bool>,
     pub(crate) sdk_cancel_rx: &'a mut watch::Receiver<bool>,
@@ -121,6 +124,7 @@ pub(crate) struct TaskContextInit<'a> {
     pub(crate) tracer: &'a PerfTracer,
     pub(crate) req: &'a TaskRequest,
     pub(crate) device: &'a dyn DeviceNode,
+    pub(crate) steer_hub: &'a Mutex<SteerHub>,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
     pub(crate) default_edge: u32,
     pub(crate) context_config: ContextConfig,
@@ -143,6 +147,7 @@ impl<'a> TaskContext<'a> {
             tracer: init.tracer,
             req: init.req,
             device: init.device,
+            steer_hub: init.steer_hub,
             sse_tx: init.sse_tx,
             cancel_rx,
             sdk_cancel_rx,
@@ -257,6 +262,7 @@ impl<'a> TaskContext<'a> {
             return false;
         }
         if event.is_terminal() {
+            deactivate_steer_hub(self.steer_hub);
             let _ = self.device.emergency_stop().await;
             self.terminated = true;
         }
@@ -267,6 +273,7 @@ impl<'a> TaskContext<'a> {
         if self.terminated {
             return;
         }
+        deactivate_steer_hub(self.steer_hub);
         let outcome = event.terminal_outcome();
         let record = match &event {
             SseEvent::TaskCompleted {
@@ -744,7 +751,7 @@ pub(crate) fn map_device_error(err: &DeviceNodeError) -> (AtomErrorCode, String)
 }
 
 pub(crate) async fn prepare_turn_request(
-    mem: &mut crate::session_memory::WorkingMemoryGuard<'_>,
+    mem: &mut crate::session_memory::WorkingMemoryGuard,
     ctx: &mut TaskContext<'_>,
 ) -> Option<(ModelTurnRequest, SentTurnSnapshot)> {
     let (messages, compaction) = match mem.working_mut().prepare_turn_messages(ctx.context_config) {

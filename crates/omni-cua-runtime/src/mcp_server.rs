@@ -9,6 +9,7 @@ use crate::device_node::{DeviceNode, DeviceNodeError};
 use crate::http_server::{DeviceFactory, DeviceFactoryError, validate_atoms_batch};
 use crate::remote_node::{RemoteDeviceNode, validate_remote_node_url};
 use crate::session_brain::{SessionBrain, TaskRequest};
+use crate::steer::{SteerMode, SteerRequest};
 use omni_cua_action::ActionExecError;
 use omni_cua_model::redact_secrets;
 use omni_cua_protocol::{
@@ -91,6 +92,8 @@ struct McpExecuteAtomsArgs {
 #[derive(Debug, Deserialize)]
 struct McpRunTaskArgs {
     session_id: String,
+    #[serde(default)]
+    steer_mode: Option<SteerMode>,
     #[serde(flatten)]
     request: TaskRequest,
 }
@@ -487,21 +490,24 @@ async fn tool_run_task(state: &McpState, args: McpRunTaskArgs) -> Value {
     let Some(session) = lookup_session(state, &args.session_id).await else {
         return session_not_found(&args.session_id);
     };
-    let Some(task_slot) = session.try_acquire_task_slot() else {
+    let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(64);
+    let goal_for_steer = args.request.goal.clone();
+    let Some((cancel_tx, task_handle)) = session.try_spawn_task(args.request, sse_tx) else {
+        if let Some(mode) = args.steer_mode {
+            return match session.steer(SteerRequest {
+                instruction: goal_for_steer,
+                mode,
+            }) {
+                Ok(resp) => tool_ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+                Err(err) => tool_err(AtomErrorCode::InternalError, &err.to_string()),
+            };
+        }
         return tool_err(
             AtomErrorCode::InternalError,
             &format!("session '{}' already has an active task", args.session_id),
         );
     };
-
-    let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(64);
-    let (cancel_tx, cancel_rx) = session.create_cancel_channel();
     let _cancel_guard = CancelOnDrop(cancel_tx);
-    let session_bg = Arc::clone(&session);
-    let task_handle = tokio::spawn(async move {
-        let _guard = task_slot;
-        session_bg.run_task(args.request, sse_tx, cancel_rx).await;
-    });
 
     let mut events = Vec::new();
     while let Some(ev) = sse_rx.recv().await {
@@ -678,7 +684,11 @@ fn mcp_tool_definitions() -> Value {
                     "timeout_ms": { "type": "integer" },
                     "dry_run": { "type": "boolean" },
                     "max_stagnant_steps": { "type": "integer" },
-                    "context_mode": { "type": "string", "enum": ["continue", "fresh"] }
+                    "context_mode": { "type": "string", "enum": ["continue", "fresh"] },
+                    "steer_mode": {
+                        "type": "string",
+                        "enum": ["steer_amend", "preempt_reset", "add_subgoal", "enqueue"]
+                    }
                 }
             }
         },
