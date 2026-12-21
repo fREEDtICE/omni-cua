@@ -266,6 +266,7 @@ pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
         .route("/v1/sessions/{id}", delete(delete_session_handler))
         .route("/v1/sessions/{id}/tasks", post(run_task_handler))
         .route("/v1/sessions/{id}/stop", post(stop_session_handler))
+        .route("/v1/sessions/{id}/status", get(status_session_handler))
         .route("/v1/sessions/{id}/scan", get(scan_session_handler))
         .route("/v1/sessions/{id}/displays", get(list_displays_handler))
         .route("/v1/sessions/{id}/display", post(select_display_handler))
@@ -449,6 +450,17 @@ async fn stop_session_handler(State(state): State<ApiState>, Path(id): Path<Stri
             .into_response(),
         Err(err) => device_error_response(&err),
     }
+}
+
+async fn status_session_handler(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+    let Some(session) = lookup_session(&state, &id).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' not found"),
+        );
+    };
+    (StatusCode::OK, Json(session.status())).into_response()
 }
 
 async fn scan_session_handler(State(state): State<ApiState>, Path(id): Path<String>) -> Response {

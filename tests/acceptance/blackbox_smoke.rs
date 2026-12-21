@@ -4,6 +4,8 @@
 //! `omni_cua_action`, `omni_cua_model`, `omni_cua_runtime`, `omni_cua_node_server`)
 //! or out-of-tree `#[path = ...]` / `include!(`. Always spawns real compiled workspace binaries.
 
+mod session_e2e;
+
 use serde_json::Value;
 use std::io::Write;
 use std::path::PathBuf;
@@ -301,7 +303,7 @@ fn blackbox_omni_cua_validates_deepseek_qwen_byom_toml_configs() {
         ),
         (
             "ollama_custom_bounds.toml",
-            "[model]\nprovider = \"openai_compatible\"\nmodel = \"qwen2.5vl:7b\"\nbase_url = \"http://127.0.0.1:11434/v1\"\ncoord_space = \"pixel_resized\"\nimage_max_long_edge = 1280\nstream = true\nrequest_timeout_secs = 180\ncontext_window = 32768\nmax_context_images = 4\n",
+            "[model]\nprovider = \"openai_compatible\"\nmodel = \"qwen2.5vl:7b\"\nbase_url = \"http://127.0.0.1:11434/v1\"\ncoord_space = \"pixel_resized\"\nimage_max_long_edge = 1280\nstream = true\nrequest_timeout_secs = 180\ncontext_window = 32768\nmax_context_images = 4\ncompaction_mode = \"deterministic\"\ncompaction_trigger_ratio = 0.75\nkeep_recent_images = 2\n",
             "openai_compatible",
         ),
     ];
@@ -327,6 +329,12 @@ fn blackbox_omni_cua_validates_deepseek_qwen_byom_toml_configs() {
         ("bad_timeout.toml", "request_timeout_secs = 0"),
         ("bad_context_window.toml", "context_window = 0"),
         ("bad_context_images.toml", "max_context_images = 0"),
+        ("bad_trigger_ratio.toml", "compaction_trigger_ratio = 1.5"),
+        ("bad_keep_images.toml", "keep_recent_images = 0"),
+        (
+            "bad_keep_gt_max.toml",
+            "max_context_images = 2\nkeep_recent_images = 3",
+        ),
     ] {
         let path = tmp_dir.join(file);
         std::fs::write(

@@ -83,6 +83,7 @@ async fn real_remote_node_server_crash_mid_task_fails_fast_with_device_disconnec
                     dry_run: false,
                     max_stagnant_steps: 3,
                     stream_config: StreamConfig::default(),
+                    context_mode: Default::default(),
                 },
                 sse_tx,
                 cancel_rx,

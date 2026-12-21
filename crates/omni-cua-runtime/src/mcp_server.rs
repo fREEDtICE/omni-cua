@@ -446,10 +446,15 @@ async fn tool_scan_device(state: &McpState, args: McpScanArgs) -> Value {
     match session.scan(req).await {
         Ok(result) => {
             let mut val = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
-            if let (Some(obj), Some(ds)) = (val.as_object_mut(), displays)
-                && let Ok(ds_val) = serde_json::to_value(ds)
-            {
-                obj.insert("displays".to_string(), ds_val);
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(ds) = displays
+                    && let Ok(ds_val) = serde_json::to_value(ds)
+                {
+                    obj.insert("displays".to_string(), ds_val);
+                }
+                if let Ok(status_val) = serde_json::to_value(session.status()) {
+                    obj.insert("session_status".to_string(), status_val);
+                }
             }
             tool_ok(val)
         }
@@ -672,7 +677,8 @@ fn mcp_tool_definitions() -> Value {
                     "max_steps": { "type": "integer" },
                     "timeout_ms": { "type": "integer" },
                     "dry_run": { "type": "boolean" },
-                    "max_stagnant_steps": { "type": "integer" }
+                    "max_stagnant_steps": { "type": "integer" },
+                    "context_mode": { "type": "string", "enum": ["continue", "fresh"] }
                 }
             }
         },

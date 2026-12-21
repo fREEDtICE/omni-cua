@@ -286,6 +286,7 @@ async fn multimodal_session_brain_forwards_base64_png_and_preserves_l2_prefix_ac
         dry_run: false,
         max_stagnant_steps: 3,
         stream_config: StreamConfig::default(),
+        context_mode: Default::default(),
     };
     brain.run_task(req, sse_tx, cancel_rx).await;
     feeder.await.unwrap();

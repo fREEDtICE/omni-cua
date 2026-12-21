@@ -533,6 +533,7 @@ async fn direct_sdk_session_brain_stop_cancels_run_task_without_http_wrapper() {
             dry_run: false,
             max_stagnant_steps: 3,
             stream_config: Default::default(),
+            context_mode: Default::default(),
         };
         brain_bg.run_task(req, sse_tx, caller_rx).await;
     });

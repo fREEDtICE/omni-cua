@@ -4,8 +4,9 @@ use axum::{Json, Router};
 use omni_cua_capture::{CapturedFrame, EncodedFrameImage};
 use omni_cua_harness_tests::{FixedDeviceFactory, NoopDriver, StaticScanner, spawn_router};
 use omni_cua_model::{
-    ContextConfig, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS, ModelEvent,
-    ModelMessage, ModelTransport, ModelTransportError, ModelTurnRequest, OpenAiCompatibleTransport,
+    CompactionMode, ContextConfig, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS,
+    ModelEvent, ModelMessage, ModelTransport, ModelTransportError, ModelTurnRequest,
+    OpenAiCompatibleTransport,
 };
 use omni_cua_protocol::{
     CoordSpace, DeployMode, FramePacket, ModelConfig, ModelProvider, RectNorm, SseEvent,
@@ -118,6 +119,7 @@ fn timeout_and_context_defaults_and_validation_work_across_all_providers() {
             .with_context_config(ContextConfig {
                 context_window: Some(32_768),
                 max_context_images: Some(4),
+                ..ContextConfig::default()
             })
             .unwrap();
         assert_eq!(custom_t.request_timeout(), Duration::from_secs(180));
@@ -126,6 +128,7 @@ fn timeout_and_context_defaults_and_validation_work_across_all_providers() {
             ContextConfig {
                 context_window: Some(32_768),
                 max_context_images: Some(4),
+                ..ContextConfig::default()
             }
         );
 
@@ -147,6 +150,7 @@ fn timeout_and_context_defaults_and_validation_work_across_all_providers() {
                 .with_context_config(ContextConfig {
                     context_window: Some(0),
                     max_context_images: None,
+                    ..ContextConfig::default()
                 }),
             Err(ModelTransportError::InvalidConfig(_))
         ));
@@ -156,6 +160,7 @@ fn timeout_and_context_defaults_and_validation_work_across_all_providers() {
                 .with_context_config(ContextConfig {
                     context_window: None,
                     max_context_images: Some(0),
+                    ..ContextConfig::default()
                 }),
             Err(ModelTransportError::InvalidConfig(_))
         ));
@@ -260,6 +265,7 @@ async fn custom_request_timeout_enforces_short_abort_and_allows_slow_completion(
                 dry_run: false,
                 max_stagnant_steps: 3,
                 stream_config: StreamConfig::default(),
+                context_mode: Default::default(),
             },
             sse_tx,
             cancel_rx,
@@ -390,6 +396,7 @@ async fn run_three_frame_session(
                 dry_run: false,
                 max_stagnant_steps: 3,
                 stream_config: StreamConfig::default(),
+                context_mode: Default::default(),
             },
             sse_tx,
             cancel_rx,
@@ -428,6 +435,8 @@ async fn context_config_preserves_default_images_and_prunes_oldest_when_capped()
         ContextConfig {
             context_window: Some(1_000),
             max_context_images: Some(2),
+            compaction_mode: CompactionMode::Off,
+            ..ContextConfig::default()
         },
         Some(&trace_path),
     )

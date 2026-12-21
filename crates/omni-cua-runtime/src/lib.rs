@@ -17,6 +17,7 @@ pub mod perf_trace;
 pub mod prefix_cache;
 pub mod remote_node;
 pub mod session_brain;
+pub mod session_memory;
 pub mod sse_guard;
 pub mod stagnation;
 mod task_context;
@@ -40,5 +41,6 @@ pub use remote_node::{
     validate_remote_node_url,
 };
 pub use session_brain::{SessionBrain, TaskRequest};
+pub use session_memory::{ContextMode, SessionPhase, SessionStatus};
 pub use sse_guard::{SseStreamTerminus, run_task_stream_with_terminus};
 pub use stagnation::StagnationGuard;
