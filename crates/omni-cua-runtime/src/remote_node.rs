@@ -25,7 +25,10 @@ use std::time::Duration;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 const ATOMS_TIMEOUT: Duration = Duration::from_secs(120);
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+// Bounded strictly below the E2E-15 2s remote-disconnect fail-fast SLA (Windows loopback TCP SYN
+// retries to a closed port take ~2.05s, and blackholed hosts never RST), while leaving >15x margin
+// over the <50ms E2E-13 emergency-stop target on healthy links.
+const STOP_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_SSE_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Request body for `POST /node/v1/sessions` on `omni-cua-node-server`.
