@@ -10,6 +10,7 @@ mod live_macos;
 mod safety_e2e;
 mod session_e2e;
 mod steer_e2e;
+mod user_evidence;
 
 use serde_json::Value;
 use std::io::Write;

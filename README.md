@@ -69,24 +69,33 @@
 
 ### 用户端测试
 
-先构建两个可执行文件。默认黑盒套件通过公开接口运行，设备故障和模型输出由本机测试服务控制。
+三个入口各自构建并运行真实二进制。加 `--list` 可以只列出本层测试。结果按层写入 `runs/<UTC 时间>-<层名>.json`，分母是本次选中的测试条数。未跑完的条目标为 `incomplete`，空套件或失败返回非零退出码。三层不合并计算通过率，也不代表代码行覆盖率。
+
+| 层次 | 命令 | 验证范围 |
+| --- | --- | --- |
+| 工程回归 | `python3 scripts/test-e2e.py regression` | 默认黑盒套件，含模拟设备、模型响应与离线验收反例 |
+| 真机动作 | `python3 scripts/test-e2e.py device` | macOS 真实键鼠、录屏、急停和断连，动作由工程代码或流式测试服务提供 |
+| 真实用户路径 | `python3 scripts/test-e2e.py user --provider ollama --model qwen3-vl:8b` | macOS 真机和真实模型，逐项对照界面与 HTTP/SSE 回执 |
+
+真机测试需要装有 Swift、已解锁且空闲的 Mac，以及录屏和辅助功能权限。请使用专用测试桌面。真实用户路径由 Runtime 直接连接指定模型，发送产品实际采集的画面和设备信息，执行模型生成的动作。没有测试代理、额外遮罩、动作白名单或提示词改写。选择 DeepSeek 会向云端发送这些信息，密钥只从 `DEEPSEEK_API_KEY` 环境变量读取。
+
+```bash
+python3 scripts/test-e2e.py user --list
+python3 scripts/test-e2e.py user --provider ollama --model qwen3-vl:8b --case 18
+python3 scripts/test-e2e.py user --provider deepseek --model deepseek-flash --case 01
+```
+
+省略 `--case` 会串行运行下列四项。脚本只在 `user` 层启用 `user-e2e`，该特性依赖 `live-device` 和 `live-model`。CI 编译检查真机路径，日常回归不启动桌面或真实模型。
+
+- **01 浏览器**。要求 Retina 2x，已安装的浏览器仅限 Safari 或 Arc，默认浏览器须在扫描清单内。通过浏览器的 Apple Events 脚本接口只读核对地址与滚动位置。权限不足、无可滚动距离或无法确认到底均不会通过。脚本不修改浏览器设置。
+- **11 计算器**。初始显示不能已有 46。模型自行探测应用，最后由 macOS 辅助功能读取前台计算器的表达式与结果。
+- **16 网页滑块**。计划未固定逐字指令，两个模式使用同一条任务「在当前网页的名称输入框里填入“测试”，再将进度滑块从20%平滑拖到80%。确认文字和滑块值后结束。」同机两进程只覆盖回环链路。核对 WebKit 收到的文字、同批次内的单次拖动、连续进度和两端 SSE 事件顺序。此页面将单步跳变超过 15 个百分点视为不连续。
+- **18 画圆**。准备空白画板，按真实收到的单笔点列核对样本数、闭合、比例、半径波动和绕行情况。另要求圆度（4π × 面积 ÷ 周长²）至少为 0.95，避免把沿方形边缘采样的轨迹算作圆。只在其他应用中绘图时，本画板没有可验收的轨迹。
+
+01、11、18 的目标直接从[验收计划](docs/02-e2e-test-plan.md)读取。另保留两条受控 Ollama 专项诊断，使用 `OMNI_CUA_OLLAMA_MODEL` 和受限的结构化输出，单独运行，不计入真实用户路径。
 
 ```bash
 cargo build -p omni-cua-runtime -p omni-cua-node-server
-cargo test -p omni-cua-harness-tests --test acceptance_blackbox
-```
-
-macOS 动作验收使用受控模型输出和真实键鼠事件，无需安装模型。测试会打开前台画布并录制主屏。请在空闲、已解锁、装有 Swift 且有辅助功能和录屏权限的 Mac 上串行运行，期间保持画布聚焦。
-
-```bash
-cargo test -p omni-cua-harness-tests --features live-device --test acceptance_blackbox live_macos -- --test-threads=1 --nocapture
-```
-
-可用 `curl --noproxy '*' --fail http://127.0.0.1:11434/v1/models` 检查本机 Ollama 的兼容接口和模型列表。该命令不触发推理。
-
-单独评估视觉模型时，将 `OMNI_CUA_OLLAMA_MODEL` 设为已安装、支持图像和结构化输出的本机模型名，再执行下列测试。它会把测试画面交给本机 Ollama，核对多轮识别结果和限定词输入。模型识别错误会使该测试失败。
-
-```bash
 cargo test -p omni-cua-harness-tests --features live-device,live-model --test acceptance_blackbox live_macos::vision -- --test-threads=1 --nocapture
 ```
 

@@ -11,6 +11,7 @@ rust-version.workspace = true
 default = []
 live-device = []
 live-model = []
+user-e2e = ["live-device", "live-model"]
 failpoints = [
     "omni-cua-failpoints/failpoints",
     "omni-cua-action/failpoints",

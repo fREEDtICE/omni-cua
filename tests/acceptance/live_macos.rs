@@ -18,11 +18,16 @@ struct Canvas {
 
 impl Canvas {
     fn start() -> Self {
+        Self::with_mode("actions")
+    }
+
+    fn with_mode(mode: &str) -> Self {
         let mut app = Command::new("/usr/bin/swift")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../tests/acceptance/ActionCanvas.swift"
             ))
+            .arg(mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -306,6 +311,8 @@ async fn live_e2e_08_13_16_17_18_local_and_remote_native_input() {
     }
 }
 
+#[cfg(feature = "user-e2e")]
+mod real_user;
 mod stream;
 #[cfg(feature = "live-model")]
 mod vision;
