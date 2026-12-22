@@ -544,12 +544,26 @@ async fn e2e_21_amend_revokes_implicit_readback_without_dropping_the_goal() {
 
 #[tokio::test]
 async fn e2e_14_changed_final_text_batch_keeps_a_read_only_decision() {
-    for reverted in [false, true] {
-        let (mut session, dev, mut task) = launch(|n| frame(if n == 2 { 2 } else { 1 }), 3).await;
+    for (reverted, max_steps, same_turn) in [
+        (false, 3, true),
+        (true, 3, true),
+        (true, 4, false),
+        (false, 4, false),
+    ] {
+        let (mut session, dev, mut task) =
+            launch(|n| frame(if n == 2 { 2 } else { 1 }), max_steps).await;
         let text = json!({"op":"text_input","text":"try"}).to_string();
         send(&mut session, text.clone()).await;
         send(&mut session, text.clone()).await;
-        send(&mut session, format!("{text}\n{FINISH}")).await;
+        send(
+            &mut session,
+            if same_turn {
+                format!("{text}\n{FINISH}")
+            } else {
+                text
+            },
+        )
+        .await;
         publish_after_execution(&dev).await;
         let (req, reply) = tokio::select! {
             result = &mut task => panic!("lost the final observation: {:?}", result.unwrap().lines().last()),
@@ -572,4 +586,53 @@ async fn e2e_14_changed_final_text_batch_keeps_a_read_only_decision() {
             ["text_input"; 3]
         );
     }
+}
+
+#[tokio::test]
+async fn e2e_21_interrupted_writes_need_receipts_even_without_a_visual_condition() {
+    for action in [
+        r#"{"op":"text_input","text":"hello"}"#,
+        OPEN,
+        r#"{"op":"clipboard_set","text":"hello"}"#,
+        r#"{"op":"key_down","key":"shift"}"#,
+    ] {
+        let dev = MockRemoteDevice::with_block_atoms(true);
+        let mut session =
+            Session::attach(build_external_device_router(dev.clone()), Fault::default()).await;
+        let task = session.task("perform the requested operation", 4000);
+        send(&mut session, action.to_owned()).await;
+        tokio::time::timeout(Duration::from_secs(2), dev.atom_started.notified())
+            .await
+            .unwrap();
+        assert!(
+            session
+                .steer("steer_amend", "confirm the original operation")
+                .await
+                .is_success()
+        );
+        let (req, reply) = session.turn().await;
+        assert_message(&req, "action_interrupted");
+        assert!(dev.executed_ops.lock().unwrap().is_empty());
+        reply.send(r#"{"op":"scan_device"}"#.to_owned()).unwrap();
+        send(&mut session, FINISH.to_owned()).await;
+        assert_failure(task, "unconfirmed").await;
+        assert_eq!(session.status().await["completed_tasks"], 0);
+        assert_eq!(dev.executed_ops.lock().unwrap().as_slice(), ["scan_device"]);
+        dev.atom_release.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn e2e_15_stream_closed_after_observation_cannot_complete_or_relay() {
+    let (mut session, dev, task) = launch(frame, 4).await;
+    send(&mut session, CLICK.to_owned()).await;
+    publish_after_execution(&dev).await;
+    let (req, reply) = session.turn().await;
+    assert_eq!(image_count(&req), 2);
+    dev.end_stream.notify_one();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    reply.send(FINISH.to_owned()).unwrap();
+    let events = assert_terminal(&task.await.unwrap(), "task_failed");
+    assert_eq!(events.last().unwrap()["error_code"], "DEVICE_DISCONNECTED");
+    assert_eq!(session.status().await["completed_tasks"], 0);
 }

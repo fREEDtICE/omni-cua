@@ -289,11 +289,12 @@ async fn finalize_turn(
         }
     }
 
+    let must_settle = !rt.ctx.req.dry_run
+        && rt.stagnation.consecutive_stagnant().saturating_add(1)
+            >= rt.ctx.req.max_stagnant_steps.max(1);
+    let observe = flags.has_mutating_op && rt.ctx.completion.needs_observation(must_settle);
     if let Some(summary) = done_summary {
-        let must_settle = !rt.ctx.req.dry_run
-            && rt.stagnation.consecutive_stagnant().saturating_add(1)
-                >= rt.ctx.req.max_stagnant_steps.max(1);
-        if flags.has_mutating_op && rt.ctx.completion.needs_observation(must_settle) {
+        if observe {
             rt.ctx.trace(
                 "completion_deferred",
                 serde_json::json!({"goal_revision":proposal.revision,"step":rt.ctx.total_steps}),
@@ -377,6 +378,7 @@ async fn execute_planned_batch(
         }
         _ = wait_urgent_steer(urgent_rx, steer_hub) => {
             stream_handle.abort();
+            ctx.completion.interrupted(&atoms);
             return BatchExecOutcome::UrgentSteer;
         }
         res = ctx.device.execute_atoms(atoms.clone()) => res,

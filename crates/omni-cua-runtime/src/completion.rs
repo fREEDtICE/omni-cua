@@ -26,6 +26,7 @@ pub(crate) struct Completion {
     revision: u64,
     pub(crate) latest: Option<(u64, Arc<[u8]>)>,
     write: Option<Write>,
+    unconfirmed: std::collections::BTreeSet<&'static str>,
     clipboard: Option<ClipboardTarget>,
     pub(crate) failed_open: bool,
 }
@@ -38,6 +39,7 @@ enum ClipboardTarget {
 impl Completion {
     pub(crate) fn replace_goal(&mut self, goal: &str) {
         self.write = None;
+        self.unconfirmed.clear();
         self.failed_open = false;
         self.clipboard = None;
         self.amend(goal);
@@ -83,7 +85,14 @@ impl Completion {
         changed
     }
 
+    pub(crate) fn interrupted(&mut self, atoms: &[AtomOp]) {
+        self.unconfirmed.extend(atoms.iter().filter_map(effect));
+    }
+
     pub(crate) fn acknowledge(&mut self, atoms: &[AtomOp], fence: Option<(u64, Arc<[u8]>)>) {
+        for kind in atoms.iter().filter_map(effect) {
+            self.unconfirmed.remove(kind);
+        }
         if let (Some(write), Some(frame)) = (&mut self.write, fence) {
             write.acknowledged_at = Some(frame);
             // A fallback gesture still needs a subsequent frame and decision.
@@ -114,14 +123,21 @@ impl Completion {
         (seq > base && img != at_ack && img != write.before.as_ref()?).then_some((*seq, img))
     }
 
-    pub(crate) fn snapshot(&self, messages: &[ModelMessage]) -> Proposal {
-        let image = self.post_image().and_then(|(seq, bytes)| {
+    pub(crate) fn snapshot(&mut self, messages: &[ModelMessage]) -> Proposal {
+        // A post-acknowledgement image used for any turn is pinned, including
+        // ordinary turns without a same-response completion or a spent budget.
+        let changed = self.post_image();
+        let pin = changed.is_some();
+        let image = changed.and_then(|(seq, bytes)| {
             messages
                 .iter()
                 .filter_map(|m| m.image.as_ref())
                 .any(|im| Arc::ptr_eq(bytes, &im.bytes))
                 .then_some(seq)
         });
+        if let Some(write) = &mut self.write {
+            write.needs_image |= pin;
+        }
         Proposal {
             revision: self.revision,
             image,
@@ -130,7 +146,7 @@ impl Completion {
 
     pub(crate) fn needs_observation(&mut self, settle: bool) -> bool {
         if let Some(write) = &mut self.write {
-            write.needs_image |= settle;
+            write.needs_image |= settle && write.before.is_some();
         }
         settle
             || self.failed_open
@@ -161,6 +177,9 @@ impl Completion {
         if self.revision != proposal.revision {
             return Err("completion belongs to an earlier goal");
         }
+        if !self.unconfirmed.is_empty() {
+            return Err("interrupted write is unconfirmed");
+        }
         if self.failed_open {
             return Err("APP_NOT_FOUND: no successful alternative action");
         }
@@ -183,6 +202,20 @@ impl Completion {
         Ok(())
     }
 }
+// A steer can interrupt an entire batch before its first receipt. A read,
+// timer or compensating release cannot establish a missing input effect.
+fn effect(op: &AtomOp) -> Option<&'static str> {
+    match op {
+        AtomOp::PointerDown { .. }
+        | AtomOp::PointerMove { .. }
+        | AtomOp::Wheel { .. }
+        | AtomOp::KeyDown { .. } => Some("input"),
+        AtomOp::PointerUp { .. } | AtomOp::KeyUp { .. } => Some("release"),
+        other if crate::task_context::is_read_only_atom(other) => None,
+        other => Some(other.op_name()),
+    }
+}
+
 fn paired_input(atoms: &[AtomOp]) -> bool {
     let mut buttons = std::collections::BTreeSet::new();
     let mut keys = std::collections::BTreeSet::new();

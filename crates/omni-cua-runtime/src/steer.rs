@@ -188,6 +188,7 @@ impl SteerHub {
         &mut self,
         cancelled: bool,
         expired: bool,
+        disconnected: bool,
         verdict: crate::completion::Verdict,
     ) -> DoneMailboxAction {
         if !self.active || self.closed || cancelled {
@@ -197,6 +198,10 @@ impl SteerHub {
         if expired {
             self.deactivate();
             return DoneMailboxAction::Rejected("task exceeded timeout_ms during completion");
+        }
+        if disconnected {
+            self.deactivate();
+            return DoneMailboxAction::Disconnected;
         }
         if !self.urgent_queue.is_empty() {
             return DoneMailboxAction::HasUrgent;
@@ -221,6 +226,7 @@ impl SteerHub {
 
 pub(crate) enum DoneMailboxAction {
     Cancelled,
+    Disconnected,
     Rejected(&'static str),
     HasUrgent,
     Subgoal(String),
@@ -483,6 +489,7 @@ pub(crate) async fn resolve_done_or_relay(
         guard.claim_done_transition(
             ctx.is_cancelled(),
             tokio::time::Instant::now() >= ctx.deadline,
+            frame_rx.has_changed().is_err(),
             decision,
         )
     };
@@ -490,6 +497,7 @@ pub(crate) async fn resolve_done_or_relay(
         "completion_check",
         json!({"goal_revision":proposal.revision,"frame_seq":proposal.image,"step":ctx.total_steps,"result":match &action{
             DoneMailboxAction::Cancelled=>"cancelled",
+            DoneMailboxAction::Disconnected=>"disconnected",
             DoneMailboxAction::Rejected(reason)=>reason,
             DoneMailboxAction::HasUrgent=>"interrupted",
             _=>"accepted",
@@ -498,6 +506,14 @@ pub(crate) async fn resolve_done_or_relay(
     match action {
         DoneMailboxAction::Cancelled => {
             ctx.cancel_and_emit().await;
+            DoneRelayOutcome::Terminated
+        }
+        DoneMailboxAction::Disconnected => {
+            ctx.fail_and_emit(
+                omni_cua_protocol::AtomErrorCode::DeviceDisconnected,
+                "device video frame stream closed",
+            )
+            .await;
             DoneRelayOutcome::Terminated
         }
         DoneMailboxAction::Rejected(reason) => {
@@ -597,7 +613,7 @@ mod tests {
             }
             assert_eq!(hub.pending_len(), 0);
             assert!(matches!(
-                hub.claim_done_transition(false, false, Ok(())),
+                hub.claim_done_transition(false, false, false, Ok(())),
                 DoneMailboxAction::Cancelled
             ));
         }
@@ -608,7 +624,7 @@ mod tests {
         let mut hub = SteerHub::new();
         hub.active = true;
         assert!(matches!(
-            hub.claim_done_transition(false, false, Ok(())),
+            hub.claim_done_transition(false, false, false, Ok(())),
             DoneMailboxAction::DeactivatedEmpty
         ));
         let enqueue = SteerRequest {
@@ -619,7 +635,7 @@ mod tests {
         hub.active = true;
         assert_eq!(hub.submit(enqueue), Ok(1));
         assert!(matches!(
-            hub.claim_done_transition(false, true, Ok(())),
+            hub.claim_done_transition(false, true, false, Ok(())),
             DoneMailboxAction::Rejected(_)
         ));
         assert_eq!(hub.pending_len(), 0);

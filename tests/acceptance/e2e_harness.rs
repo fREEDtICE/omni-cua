@@ -28,6 +28,7 @@ pub(crate) struct MockRemoteDevice {
     block_atoms: Arc<AtomicBool>,
     pub(crate) atom_started: Arc<Notify>,
     pub(crate) atom_release: Arc<Notify>,
+    pub(crate) end_stream: Arc<Notify>,
     pub(crate) received: Arc<Mutex<Vec<Value>>>,
     pub(crate) scans: Arc<Mutex<Vec<Value>>>,
     pub(crate) executed_ops: Arc<Mutex<Vec<String>>>,
@@ -50,6 +51,7 @@ impl MockRemoteDevice {
             block_atoms: Arc::new(AtomicBool::new(block_atoms)),
             atom_started: Arc::new(Notify::new()),
             atom_release: Arc::new(Notify::new()),
+            end_stream: Arc::new(Notify::new()),
             received: Arc::default(),
             scans: Arc::default(),
             executed_ops: Arc::new(Mutex::new(Vec::new())),
@@ -206,8 +208,9 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                                     break;
                                 }
                             }
-                            if rx.changed().await.is_err() {
-                                break;
+                            tokio::select! {
+                                _ = dev.end_stream.notified() => break,
+                                changed = rx.changed() => if changed.is_err() { break; },
                             }
                         }
                     });
