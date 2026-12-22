@@ -30,13 +30,17 @@ async fn assert_failure(task: tokio::task::JoinHandle<String>, expected: &str) {
 }
 
 fn frame(seq: u64) -> Option<String> {
+    grayscale(&vec![if seq == 1 { 0 } else { 255 }; 640 * 400])
+}
+
+fn grayscale(pixels: &[u8]) -> Option<String> {
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, 640, 400);
     encoder.set_color(png::ColorType::Grayscale);
     encoder
         .write_header()
         .unwrap()
-        .write_image_data(&vec![if seq == 1 { 0 } else { 255 }; 640 * 400])
+        .write_image_data(pixels)
         .unwrap();
     Some(STANDARD.encode(png))
 }
@@ -724,3 +728,52 @@ async fn e2e_14_missing_initial_image_cannot_disable_observation_validation() {
         assert_eq!(session.status().await["completed_tasks"], 0);
     }
 }
+
+#[tokio::test]
+async fn e2e_14_receipt_turn_pins_the_image_even_without_a_baseline() {
+    for (missing, revert, next) in [
+        (true, true, ""),
+        (false, true, ""),
+        (true, false, ""),
+        (false, false, ""),
+        (false, true, r#"{"op":"pointer_move","x":0.1,"y":0.2}"#),
+        (true, true, r#"{"op":"key_up","key":"shift"}"#),
+    ] {
+        let png: fn(u64) -> Option<String> = if missing {
+            |n| {
+                if n == 1 {
+                    None
+                } else {
+                    frame(if n == 2 { 2 } else { 1 })
+                }
+            }
+        } else {
+            |n| frame(if n == 2 { 2 } else { 1 })
+        };
+        let (mut session, dev, task) = launch(png, 4).await;
+        let ops = ["a", "b", "c"].map(|s| json!({"op":"text_input","text":s}));
+        send(&mut session, json!({"atoms":ops}).to_string()).await;
+        publish_after_execution(&dev).await;
+        let (request, reply) = session.turn().await;
+        assert_eq!(image_count(&request), if missing { 1 } else { 2 });
+        if revert {
+            assert_eq!(dev.publish_next_frame(), 3);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        reply.send(format!("{next}\n{FINISH}")).unwrap();
+        assert_terminal(
+            &task.await.unwrap(),
+            if revert {
+                "task_failed"
+            } else {
+                "task_completed"
+            },
+        );
+        assert_eq!(
+            session.status().await["completed_tasks"],
+            u32::from(!revert)
+        );
+    }
+}
+
+mod observation;

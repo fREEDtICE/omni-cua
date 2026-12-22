@@ -3,8 +3,8 @@
 use crate::frame_wait::wait_cancelled;
 use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
 use crate::task_context::TaskContext;
-use omni_cua_model::ModelMessage;
-use omni_cua_protocol::{AtomOp, AtomReceipt};
+use omni_cua_model::{ModelImage, ModelMessage};
+use omni_cua_protocol::{AtomOp, AtomReceipt, FramePacket};
 use std::sync::Arc;
 
 pub(crate) type Verdict = Result<(), &'static str>;
@@ -12,7 +12,9 @@ pub(crate) type Verdict = Result<(), &'static str>;
 pub(crate) struct Proposal {
     pub(crate) revision: u64,
     pub(crate) image: Option<u64>,
-    observed: u64,
+    observed: Option<u64>,
+    image_expected: bool,
+    changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -22,17 +24,26 @@ enum Evidence {
     Image,
 }
 
+#[derive(Clone)]
+struct Observation {
+    seq: u64,
+    display: Option<String>,
+    size: (u32, u32),
+    image: Option<ModelImage>,
+}
+
 struct Write {
     required: Evidence,
     display: Option<String>,
-    acknowledged_at: Option<(u64, Arc<[u8]>)>,
-    before: Option<Arc<[u8]>>,
+    start_seq: u64,
+    acknowledged_at: Option<(u64, ModelImage)>,
+    before: Option<Observation>,
 }
 
 #[derive(Default)]
 pub(crate) struct Completion {
     revision: u64,
-    pub(crate) latest: Option<(u64, Arc<[u8]>)>,
+    presented: Option<Observation>,
     write: Option<Write>,
     unconfirmed: std::collections::VecDeque<Vec<AtomOp>>,
     clipboard: Option<ClipboardTarget>,
@@ -45,6 +56,63 @@ enum ClipboardTarget {
 }
 
 impl Completion {
+    pub(crate) fn observe(
+        &mut self,
+        frame: &FramePacket,
+        display: &Option<String>,
+        image: Option<ModelImage>,
+    ) {
+        self.presented = Some(Observation {
+            seq: frame.frame_seq,
+            display: display.clone(),
+            size: (frame.width, frame.height),
+            image,
+        });
+    }
+
+    pub(crate) fn frame_size(&self, display: &Option<String>) -> Option<(u32, u32)> {
+        self.presented
+            .as_ref()
+            .filter(|f| f.display == *display)
+            .map(|f| f.size)
+    }
+
+    // Pixel coordinates are relative to the encoded image, never a guessed
+    // size. Validate its header without decompressing the frame.
+    pub(crate) fn request_size(
+        &self,
+        display: &Option<String>,
+        pixel_coordinates: bool,
+    ) -> Option<(u32, u32)> {
+        let (width, height) = self.frame_size(display)?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if let Some(image) = self.presented.as_ref()?.image.as_ref() {
+            match imagesize::blob_size(&image.bytes) {
+                Ok(size) if (size.width, size.height) != (width as usize, height as usize) => {
+                    return None;
+                }
+                Err(_) if pixel_coordinates => return None,
+                _ => {}
+            }
+        }
+        Some((width, height))
+    }
+
+    // A frame captured during inference can still be the current context.
+    // Only expose the exact pre-dispatch image retained at acknowledgement.
+    // Its sequence cannot pass post_image's strictly-after-ack condition.
+    pub(crate) fn unseen_baseline(&self, frame: &FramePacket) -> Option<ModelImage> {
+        let write = self.write.as_ref()?;
+        let (seq, image) = write.acknowledged_at.as_ref()?;
+        (write.required == Evidence::Receipt
+            && *seq == frame.frame_seq
+            && *seq == write.start_seq
+            && *seq > self.presented.as_ref()?.seq)
+            .then(|| image.clone())
+    }
+
     pub(crate) fn replace_goal(&mut self, goal: &str) {
         self.write = None;
         self.unconfirmed.clear();
@@ -60,7 +128,12 @@ impl Completion {
             .or_else(|| self.clipboard.as_ref().map(|_| ClipboardTarget::Revoked));
     }
 
-    pub(crate) fn begin_batch(&mut self, atoms: &[AtomOp], display: &Option<String>) -> bool {
+    pub(crate) fn begin_batch(
+        &mut self,
+        atoms: &[AtomOp],
+        display: &Option<String>,
+        start_seq: u64,
+    ) -> bool {
         if let Some(ClipboardTarget::Required { written, .. }) = &mut self.clipboard
             && atoms
                 .iter()
@@ -93,8 +166,9 @@ impl Completion {
                     Evidence::Receipt
                 },
                 display: display.clone(),
+                start_seq,
                 acknowledged_at: None,
-                before: self.latest.as_ref().map(|(_, img)| img.clone()),
+                before: self.presented.clone(),
             });
         }
         changed
@@ -109,7 +183,7 @@ impl Completion {
         }
     }
 
-    pub(crate) fn acknowledge(&mut self, atoms: &[AtomOp], fence: Option<(u64, Arc<[u8]>)>) {
+    pub(crate) fn acknowledge(&mut self, atoms: &[AtomOp], fence: Option<(u64, ModelImage)>) {
         if self
             .unconfirmed
             .front()
@@ -140,25 +214,29 @@ impl Completion {
     }
 
     // Perform the byte comparison outside both synchronization guards.
-    fn post_image(&self) -> Option<(u64, &Arc<[u8]>)> {
+    fn post_image(&self) -> Option<u64> {
         let write = self.write.as_ref()?;
-        let (seq, img) = self.latest.as_ref()?;
+        let frame = self.presented.as_ref()?;
+        let img = &frame.image.as_ref()?.bytes;
         let (base, at_ack) = write.acknowledged_at.as_ref()?;
-        (seq > base && img != at_ack && img != write.before.as_ref()?).then_some((*seq, img))
+        (frame.seq > *base
+            && img != &at_ack.bytes
+            && img != &write.before.as_ref()?.image.as_ref()?.bytes)
+            .then_some(frame.seq)
     }
 
-    pub(crate) fn snapshot(&self, messages: &[ModelMessage], observed: u64) -> Proposal {
-        let image = self.post_image().and_then(|(seq, bytes)| {
-            messages
-                .iter()
-                .filter_map(|m| m.image.as_ref())
-                .any(|im| Arc::ptr_eq(bytes, &im.bytes))
-                .then_some(seq)
+    pub(crate) fn snapshot(&self, messages: &[ModelMessage]) -> Proposal {
+        let last_image = messages.iter().rev().find_map(|m| m.image.as_ref());
+        let frame_image = self.presented.as_ref().and_then(|f| f.image.as_ref());
+        let image = self.presented.as_ref().and_then(|frame| {
+            Arc::ptr_eq(&frame_image?.bytes, &last_image?.bytes).then_some(frame.seq)
         });
         Proposal {
             revision: self.revision,
             image,
-            observed,
+            observed: self.presented.as_ref().map(|f| f.seq),
+            image_expected: frame_image.is_some() || last_image.is_some(),
+            changed: self.post_image().is_some(),
         }
     }
 
@@ -208,27 +286,42 @@ impl Completion {
         if self.failed_open {
             return Err("APP_NOT_FOUND: no successful alternative action");
         }
+        if self.write.is_none()
+            && matches!(
+                self.clipboard,
+                Some(ClipboardTarget::Required { written: true, .. })
+            )
+        {
+            return Ok(());
+        }
+        if self.frame_size(display).is_none() || proposal.observed != current {
+            return Err("stale post-action observation at completion");
+        }
+        if proposal.image_expected && proposal.image != current {
+            return Err("post-action image was not sent to the model");
+        }
         let Some(write) = &self.write else {
             return Ok(());
         };
-        // Pure receipt decisions may finish in the write turn. After a settle,
-        // even a metadata-only device must still be on the observation sent.
-        if write.required != Evidence::Receipt || proposal.image.is_some() {
-            if write.display != *display || Some(proposal.observed) != current {
-                return Err("stale post-action image at completion");
-            }
-            let visual = write.required == Evidence::Image
-                || write.before.is_some()
-                || self.latest.is_some();
-            if visual
-                && (proposal.image != current
-                    || !write
-                        .acknowledged_at
-                        .as_ref()
-                        .is_some_and(|(base, _)| proposal.observed > *base))
-            {
-                return Err("missing changed post-action image for the active display");
-            }
+        if write.required == Evidence::Receipt {
+            return Ok(());
+        }
+        let frame = self
+            .presented
+            .as_ref()
+            .ok_or("missing post-action observation")?;
+        let visual = write.required == Evidence::Image
+            || frame.image.is_some()
+            || write
+                .before
+                .as_ref()
+                .is_some_and(|before| before.image.is_some());
+        if write.display != *display
+            || Some(frame.seq) != proposal.observed
+            || frame.seq <= write.start_seq
+            || (visual && !proposal.changed)
+        {
+            return Err("missing changed post-action image for the active display");
         }
         Ok(())
     }
@@ -319,16 +412,20 @@ pub(crate) async fn acknowledged_frame(
     ctx: &mut TaskContext<'_>,
     steer: &mut ActiveSteerGuard,
     seq: u64,
-) -> Option<(u64, Arc<[u8]>)> {
+) -> Option<(u64, ModelImage)> {
     // Non-visual operations may still report intermediate frames for observation.
     // Only the later boundary is eligible to establish an effect.
     if ctx.completion.write.as_ref()?.required == Evidence::Image {
         ctx.last_frame_seq = seq;
     }
-    if let Some((known, bytes)) = &ctx.completion.latest
+    if let Some(Observation {
+        seq: known,
+        image: Some(image),
+        ..
+    }) = &ctx.completion.write.as_ref()?.before
         && seq == *known
     {
-        return Some((seq, bytes.clone()));
+        return Some((seq, image.clone()));
     }
     let (urgent, hub) = steer.split_mut();
     tokio::select! {
@@ -336,7 +433,7 @@ pub(crate) async fn acknowledged_frame(
         _ = wait_cancelled(ctx.cancel_rx,ctx.sdk_cancel_rx) => None,
         _ = tokio::time::sleep_until(ctx.deadline) => None,
         _ = wait_urgent_steer(urgent,hub) => None,
-        image = ctx.device.latest_frame_image(seq) => image.filter(|im| !im.bytes.is_empty()).map(|im| (seq, im.bytes)),
+        image = ctx.device.latest_frame_image(seq) => image.filter(|im| !im.bytes.is_empty()).map(|im| (seq, ModelImage { mime_type: im.mime_type.to_string(), bytes: im.bytes })),
     }
 }
 

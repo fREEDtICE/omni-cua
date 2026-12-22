@@ -436,6 +436,13 @@ impl WorkingMemory {
         let active_goal_idx = entries.iter().rposition(|e| e.content.starts_with("goal:"));
         let tail_start = entries.len().saturating_sub(KEEP_RECENT_TAIL_ENTRIES);
         let mut pinned_indices: HashSet<usize> = (tail_start..entries.len()).collect();
+        // An observation without image bytes is still newer than earlier screenshots.
+        // Keep its version through scans and other read-only turns.
+        if let Some(idx) = entries.iter().rposition(|e| {
+            e.content.starts_with("frame_delta:") || e.content.starts_with("pre_action_frame:")
+        }) {
+            pinned_indices.insert(idx);
+        }
         if let Some(idx) = active_goal_idx {
             pinned_indices.insert(idx);
             for (i, e) in entries.iter().enumerate().skip(idx + 1) {

@@ -378,7 +378,6 @@ impl SessionBrain {
                 device: self.device.as_ref(),
                 steer_hub: self.steer_hub.as_ref(),
                 sse_tx: &sse_tx,
-                default_edge: self.transport.config().image_max_long_edge,
                 context_config: self.transport.context_config(),
                 request_timeout_ms,
                 exact_secrets,

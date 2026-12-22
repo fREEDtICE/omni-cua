@@ -33,6 +33,9 @@ pub(crate) struct MockRemoteDevice {
     pub(crate) scans: Arc<Mutex<Vec<Value>>>,
     pub(crate) executed_ops: Arc<Mutex<Vec<String>>>,
     pub(crate) png_frame: Option<fn(u64) -> Option<String>>,
+    pub(crate) frame_ratio: fn(u64) -> f32,
+    pub(crate) frame_size: fn(u64) -> (u32, u32),
+    pub(crate) is_keyframe: fn(u64) -> bool,
     pub(crate) clipboard_read: Option<&'static str>,
     pub(crate) pause_readback: bool,
 }
@@ -56,6 +59,9 @@ impl MockRemoteDevice {
             scans: Arc::default(),
             executed_ops: Arc::new(Mutex::new(Vec::new())),
             png_frame: None,
+            frame_ratio: |_| 0.5,
+            frame_size: |_| (640, 400),
+            is_keyframe: |n| n == 1,
             clipboard_read: None,
             pause_readback: false,
         }
@@ -183,14 +189,15 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                             let seq = *rx.borrow_and_update();
                             if seq > last_sent {
                                 last_sent = seq;
+                                let (width,height)=(dev.frame_size)(seq);
                                 let mut env = json!({
                                     "packet": {
                                         "frame_seq": seq,
                                         "ts_ms": seq * 100,
-                                        "is_keyframe": seq == 1,
-                                        "width": 640,
-                                        "height": 400,
-                                        "changed_ratio": 0.5,
+                                        "is_keyframe": (dev.is_keyframe)(seq),
+                                        "width": width,
+                                        "height": height,
+                                        "changed_ratio": (dev.frame_ratio)(seq),
                                         "dirty_rects": [{ "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 }]
                                     },
                                     "image_mime": "image/jpeg",
@@ -199,6 +206,9 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                                 if let Some(png) = dev.png_frame {
                                     env["image_mime"] = json!("image/png");
                                     env["image_base64"] = json!(png(seq));
+                                }
+                                if env["packet"]["changed_ratio"] == 0.0 {
+                                    env["packet"]["dirty_rects"] = json!([]);
                                 }
                                 if tx
                                     .send(Ok(Event::default().event("frame").data(env.to_string())))

@@ -82,13 +82,27 @@ impl LatestFrameSlot {
         self.publish_captured(CapturedFrame::metadata_only(frame))
     }
 
-    /// Publishes a captured frame (metadata + optional encoded image); returns `false` if a
-    /// failpoint simulates a capture drop.
+    /// Publishes the latest observation. A metadata-only heartbeat with identical
+    /// geometry carries no new observation and must not hide an unread change.
+    /// Returns `false` if a failpoint simulates a capture drop.
     pub fn publish_captured(&self, frame: CapturedFrame) -> bool {
         if omni_fail_point_return!("capture::stream::frame_drop", "simulated frame drop").is_some()
         {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return false;
+        }
+        let packet = &frame.packet;
+        if frame.image.is_none()
+            && !packet.is_keyframe
+            && packet.changed_ratio == 0.0
+            && packet.dirty_rects.is_empty()
+            && self
+                .tx
+                .borrow()
+                .as_ref()
+                .is_some_and(|prior| prior.width == packet.width && prior.height == packet.height)
+        {
+            return true;
         }
         if let Some(img) = frame.image {
             let mut guard = match self.recent_images.lock() {

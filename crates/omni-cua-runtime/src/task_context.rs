@@ -110,7 +110,6 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) completion: crate::completion::Completion,
     pub(crate) turn_count: u32,
     pub(crate) last_frame_seq: u64,
-    pub(crate) last_frame_size: (u32, u32),
     pub(crate) active_display_id: Option<String>,
     pub(crate) latest_image_bytes: usize,
     pub(crate) images_in_context: usize,
@@ -128,7 +127,6 @@ pub(crate) struct TaskContextInit<'a> {
     pub(crate) device: &'a dyn DeviceNode,
     pub(crate) steer_hub: &'a Mutex<SteerHub>,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
-    pub(crate) default_edge: u32,
     pub(crate) context_config: ContextConfig,
     pub(crate) request_timeout_ms: u64,
     pub(crate) exact_secrets: Vec<String>,
@@ -143,7 +141,6 @@ impl<'a> TaskContext<'a> {
         let now = Instant::now();
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(init.req.timeout_ms.max(1));
-        let edge = init.default_edge.max(1);
         let mut completion = crate::completion::Completion::default();
         completion.replace_goal(&init.req.goal);
         Self {
@@ -161,7 +158,6 @@ impl<'a> TaskContext<'a> {
             completion,
             turn_count: 0,
             last_frame_seq: 0,
-            last_frame_size: (edge, edge),
             active_display_id: None,
             latest_image_bytes: 0,
             images_in_context: 0,
@@ -171,6 +167,26 @@ impl<'a> TaskContext<'a> {
             terminated: false,
             terminal_record: None,
         }
+    }
+
+    pub(crate) fn append_observation(
+        &mut self,
+        memory: &mut WorkingMemory,
+        frame: &FramePacket,
+        text: String,
+        image: Option<ModelImage>,
+    ) {
+        let entry = memory.append_turn("user", text);
+        if let Some(img) = &image {
+            self.latest_image_bytes = img.bytes.len();
+            memory.turn_images.insert(entry, img.clone());
+        }
+        self.images_in_context = memory.turn_images.len();
+        self.completion.observe(
+            frame,
+            &self.active_display_id,
+            image.filter(|im| !im.bytes.is_empty()),
+        );
     }
 
     pub(crate) fn trace(&self, span: &str, fields: serde_json::Value) {
@@ -418,27 +434,29 @@ pub(crate) async fn emit_frame_delta(
     frame: &FramePacket,
 ) -> bool {
     let serialized = serde_json::to_string(frame).unwrap_or_default();
-    let entry_seq = memory.append_turn("user", format!("frame_delta: {serialized}"));
-    let mut mime_type: Option<&'static str> = None;
-    let mut image_bytes: usize = 0;
-    if let Some(img) = ctx.device.latest_frame_image(frame.frame_seq).await {
-        mime_type = Some(img.mime_type);
-        image_bytes = img.bytes.len();
-        ctx.latest_image_bytes = image_bytes;
-        memory.turn_images.insert(
-            entry_seq,
-            ModelImage {
-                mime_type: img.mime_type.to_string(),
-                bytes: img.bytes,
-            },
-        );
+    let image = ctx.device.latest_frame_image(frame.frame_seq).await;
+    if image.as_ref().is_none_or(|img| img.bytes.is_empty())
+        && !memory.turn_images.is_empty()
+        && ctx.completion.frame_size(&ctx.active_display_id) != Some((frame.width, frame.height))
+    {
+        ctx.fail_and_emit(
+            AtomErrorCode::InternalError,
+            "no image for the new display or frame size",
+        )
+        .await;
+        return false;
     }
-    ctx.completion.latest = memory
-        .turn_images
-        .get(&entry_seq)
-        .filter(|img| !img.bytes.is_empty())
-        .map(|img| (frame.frame_seq, img.bytes.clone()));
-    ctx.images_in_context = memory.turn_images.len();
+    let mime_type = image.as_ref().map(|img| img.mime_type);
+    let image_bytes = image.as_ref().map_or(0, |img| img.bytes.len());
+    ctx.append_observation(
+        memory,
+        frame,
+        format!("frame_delta: {serialized}"),
+        image.map(|img| ModelImage {
+            mime_type: img.mime_type.to_string(),
+            bytes: img.bytes,
+        }),
+    );
     let perf = if ctx.tracer.is_enabled() {
         ctx.device.latest_frame_perf(frame.frame_seq).await
     } else {
@@ -643,7 +661,19 @@ pub(crate) fn map_device_error(err: &DeviceNodeError) -> (AtomErrorCode, String)
 pub(crate) async fn prepare_turn_request(
     mem: &mut crate::session_memory::WorkingMemoryGuard,
     ctx: &mut TaskContext<'_>,
+    coords: omni_cua_protocol::CoordSpace,
 ) -> Option<(ModelTurnRequest, SentTurnSnapshot)> {
+    let Some((resized_width, resized_height)) = ctx.completion.request_size(
+        &ctx.active_display_id,
+        coords == omni_cua_protocol::CoordSpace::PixelResized,
+    ) else {
+        ctx.fail_and_emit(
+            AtomErrorCode::InternalError,
+            "missing observation or invalid image dimensions for the active display",
+        )
+        .await;
+        return None;
+    };
     let (messages, compaction) = match mem.working_mut().prepare_turn_messages(ctx.context_config) {
         Ok(pair) => pair,
         Err(err) => {
@@ -662,8 +692,8 @@ pub(crate) async fn prepare_turn_request(
         ModelTurnRequest {
             static_prefix_json: mem.working_mut().prefix_json().unwrap_or_default(),
             messages,
-            resized_width: ctx.last_frame_size.0,
-            resized_height: ctx.last_frame_size.1,
+            resized_width,
+            resized_height,
         },
         snapshot,
     ))

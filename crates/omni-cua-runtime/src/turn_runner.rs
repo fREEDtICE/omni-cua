@@ -66,7 +66,9 @@ pub(crate) async fn run_single_turn(
     rt: &mut TurnRuntime<'_, '_>,
     max_steps: u32,
 ) -> TurnOutcome {
-    let Some((turn_req, sent_snapshot)) = prepare_turn_request(rt.mem, rt.ctx).await else {
+    let Some((turn_req, sent_snapshot)) =
+        prepare_turn_request(rt.mem, rt.ctx, transport.config().coord_space).await
+    else {
         return TurnOutcome::Terminated;
     };
 
@@ -74,10 +76,7 @@ pub(crate) async fn run_single_turn(
     let mut turn_perf = TurnPerfAcc::start(rt.ctx.turn_count);
     let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
     let transport_bg = Arc::clone(transport);
-    let proposal = rt
-        .ctx
-        .completion
-        .snapshot(&turn_req.messages, rt.ctx.last_frame_seq);
+    let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
     let mut stream_handle =
         tokio::spawn(async move { transport_bg.stream_turn(&turn_req, ev_tx).await });
 
@@ -357,10 +356,12 @@ async fn execute_planned_batch(
         return BatchExecOutcome::Succeeded;
     }
 
-    let ui_write = ctx.completion.begin_batch(&atoms, &ctx.active_display_id);
     if atoms.iter().any(|op| !is_read_only_atom(op)) {
         snapshot_latest_frame_seq(rt.frame_rx, &mut ctx.last_frame_seq);
     }
+    let ui_write = ctx
+        .completion
+        .begin_batch(&atoms, &ctx.active_display_id, ctx.last_frame_seq);
     let exec_start = Instant::now();
     let (urgent_rx, steer_hub) = steer.split_mut();
     let exec_result = tokio::select! {

@@ -584,7 +584,6 @@ async fn refresh_frame_after_steer(
         && (require_current_frame || frame.frame_seq > ctx.last_frame_seq)
     {
         ctx.last_frame_seq = ctx.last_frame_seq.max(frame.frame_seq);
-        ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
         return emit_frame_delta(ctx, mem.working_mut(), &frame).await;
     }
     true

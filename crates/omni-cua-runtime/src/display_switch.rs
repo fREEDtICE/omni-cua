@@ -58,7 +58,6 @@ pub(crate) async fn await_initial_changed_frame(
     ctx.last_frame_seq = probe_seq;
     match outcome {
         FrameWaitOutcome::Ready(frame) => {
-            ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
             if emit_frame_delta(ctx, memory, &frame).await {
                 FrameLoopOutcome::Continue
             } else {
@@ -155,7 +154,6 @@ pub(crate) async fn observe_post_turn_delta(
                 }
             }
             ctx.trace_settle(settle_ms, "frame_ready", Some(frame.changed_ratio));
-            ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
             let diff_threshold = ctx.req.stream_config.diff_threshold;
             let effective_ratio = if frame_has_visual_change(&frame, diff_threshold) {
                 frame.changed_ratio.max(diff_threshold + f32::EPSILON)
@@ -205,6 +203,13 @@ pub(crate) async fn observe_post_turn_delta(
             {
                 ctx.finish_terminal(stagnated).await;
                 return FrameLoopOutcome::Terminated;
+            }
+            if let Some(frame) = frame_rx.borrow().as_ref()
+                && let Some(image) = ctx.completion.unseen_baseline(frame)
+            {
+                ctx.append_observation(memory, frame, format!(
+                    "pre_action_frame: {}. Captured before the action. Use for context only. It cannot confirm the effect of the action.", frame.frame_seq
+                ), Some(image));
             }
             memory.append_turn(
                 "user",
@@ -281,6 +286,14 @@ pub(crate) async fn maybe_auto_follow_display(
     };
 
     let new_display = match switch_res {
+        Ok(d) if d.id.as_ref().is_some_and(|id| id != &target_id) => {
+            ctx.fail_and_emit(
+                AtomErrorCode::InternalError,
+                "display switch acknowledged a different display",
+            )
+            .await;
+            return AutoFollowOutcome::Terminated;
+        }
         Ok(d) => d,
         Err(DeviceNodeError::Disconnected { code, message }) => {
             ctx.fail_and_emit(code, message).await;
@@ -320,7 +333,6 @@ pub(crate) async fn maybe_auto_follow_display(
 
     match frame_outcome {
         FrameWaitOutcome::Ready(frame) => {
-            ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
             let _ = stagnation.observe_step(1.0, ctx.total_steps, ctx.elapsed_ms());
             if emit_frame_delta(ctx, memory, &frame).await {
                 AutoFollowOutcome::SwitchedContinue
@@ -341,8 +353,12 @@ pub(crate) async fn maybe_auto_follow_display(
             AutoFollowOutcome::Terminated
         }
         FrameWaitOutcome::TimedOut => {
-            let _ = stagnation.observe_step(1.0, ctx.total_steps, ctx.elapsed_ms());
-            AutoFollowOutcome::SwitchedContinue
+            ctx.fail_and_emit(
+                AtomErrorCode::InternalError,
+                "timed out waiting for a keyframe after display switch",
+            )
+            .await;
+            AutoFollowOutcome::Terminated
         }
     }
 }

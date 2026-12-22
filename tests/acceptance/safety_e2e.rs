@@ -59,6 +59,15 @@ impl Session {
     }
 
     pub(super) async fn attach(router: Router, fault: Fault) -> Self {
+        Self::attach_model(router, fault, "normalized_1", json!({})).await
+    }
+
+    pub(super) async fn attach_model(
+        router: Router,
+        fault: Fault,
+        coords: &str,
+        options: Value,
+    ) -> Self {
         let node_router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let fault = fault.clone();
             async move {
@@ -110,11 +119,14 @@ impl Session {
         );
         let (api, _server) = spawn_with_env(None, &[("TEST_SESSION_TOKEN", &token)]);
         let client = Client::builder().timeout(LIMIT).build().unwrap();
-        let config = json!({
+        let mut config = json!({
             "remote_node_url":node_url,
             "model":{"provider":"openai_compatible","model":"test","base_url":format!("{model_url}/v1"),
-                "api_key_env":"TEST_SESSION_TOKEN","coord_space":"normalized_1","image_max_long_edge":640,"stream":true}
+                "api_key_env":"TEST_SESSION_TOKEN","coord_space":coords,"image_max_long_edge":640,"stream":true}
         });
+        for (key, value) in options.as_object().unwrap() {
+            config["model"][key] = value.clone();
+        }
         let session: Value = client
             .post(format!("{api}/v1/sessions"))
             .json(&config)
