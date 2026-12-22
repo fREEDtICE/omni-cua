@@ -99,6 +99,12 @@ cargo build -p omni-cua-runtime -p omni-cua-node-server
 cargo test -p omni-cua-harness-tests --features live-device,live-model --test acceptance_blackbox live_macos::vision -- --test-threads=1 --nocapture
 ```
 
+### Runtime 原生工具
+
+在创建会话的 `model` 对象中设置 `"native_tools": true`。本分支的 DeepSeek 用户回归已开启。首条消息是固定行为规则，第二条是只读的初始设备快照，第三条保留用户原文。应用和屏幕变化仅作为后续观测追加。工具坐标与 CLI 一样采用相对当前截图的 0 到 1。通过 `omni-cua commands` 和 `omni-cua skill pointer` 可检查可用操作和技能说明。
+
+原生接口要求模型支持图片、函数调用与按 ID 回传。一次只执行一个动作批次，可同时提出多个独立查询。流式接口等待 `finish_reason=tool_calls`，拒绝执行普通文本和未封口参数。流中断后先核实设备状态，不自动重放。未开启时保留文本模型的行式协议，适用于仅支持图像和文本流的 BYOM。两种协议共用同一个任务循环和设备执行器，会话中不会自动切换协议。
+
 ### 本机调用记录
 
 在启动 Runtime 前显式设置 `OMNI_CUA_TRACE_DIR="$PWD/runs/private"`。每项任务有独立目录，`events.jsonl` 按时间记录已脱敏的任务事件、动作、回执、用量和终态。`turn-001/` 等子目录保存实际发送的 `request.json`、接收的 `response.sse` 或 `response.json`。`meta.json` 记录 HTTP 状态、每块数据相对开始的微秒数与字节数，以及记录是否完整。流式请求记录到消费结束，截断或取消时只保留已收到的部分。

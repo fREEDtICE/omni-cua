@@ -188,7 +188,7 @@ fn parse_atom(value: Value) -> Result<AtomOp, &'static str> {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-enum Observation {
+pub(crate) enum Observation {
     ListDisplays {},
     GetForegroundApp {},
     LocateAppDisplay { app_id: String },
@@ -196,7 +196,7 @@ enum Observation {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Plan {
+pub(crate) enum Plan {
     Batch {
         atoms: Vec<AtomOp>,
         #[serde(skip)]
@@ -206,7 +206,7 @@ enum Plan {
 }
 
 #[derive(Serialize)]
-pub struct CommandPlan(Plan);
+pub struct CommandPlan(pub(crate) Plan);
 
 impl std::fmt::Debug for CommandPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -287,7 +287,7 @@ pub(crate) fn validate_app_id(id: &str) -> Result<(), &'static str> {
 
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn validate_execution(atoms: &[AtomOp]) -> Result<(), &'static str> {
+pub(crate) fn validate_execution(atoms: &[AtomOp]) -> Result<(), &'static str> {
     let mut state = omni_cua_action::ActiveState::new();
     let mut delay_ms = 0_u128;
     for atom in atoms {
@@ -409,5 +409,62 @@ pub async fn submit(server: &str, session: &str, plan: CommandPlan) -> Result<Va
             }
             Ok(json!(result))
         }
+    }
+}
+
+/// Decode once at the CLI/model boundary. Preserve serde_json's depth and
+/// number limits, but reject duplicate keys even in nested atom objects.
+pub fn arguments(raw: &str) -> Result<Value, &'static str> {
+    serde_json::from_str::<UniqueValue>(raw)
+        .map(|v| v.0)
+        .map_err(|_| "invalid or ambiguous JSON arguments")
+}
+
+struct UniqueValue(Value);
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(UniqueVisitor).map(Self)
+    }
+}
+struct UniqueVisitor;
+impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON with unique keys")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut input: A) -> Result<Value, A::Error> {
+        let mut obj = serde_json::Map::new();
+        while let Some(key) = input.next_key::<String>()? {
+            if obj.contains_key(&key) {
+                return Err(serde::de::Error::custom("duplicate argument"));
+            }
+            obj.insert(key, input.next_value::<UniqueValue>()?.0);
+        }
+        Ok(Value::Object(obj))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut input: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = input.next_element::<UniqueValue>()? {
+            items.push(item.0);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
     }
 }

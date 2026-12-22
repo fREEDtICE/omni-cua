@@ -75,7 +75,9 @@ fn parameters(name: &str, params: &[&str]) -> Result<Value, &'static str> {
             if bytes.len() as u64 > INPUT_LIMIT {
                 return Err("command input exceeds 1 MiB");
             }
-            serde_json::from_slice(&bytes).map_err(|_| "expected one JSON object on stdin")
+            omni_cua_runtime::commands::arguments(
+                std::str::from_utf8(&bytes).map_err(|_| "invalid UTF-8")?,
+            )
         }
         ["app", id] if name == "os_open" => Ok(json!({"target":{"kind":"app_id","value":id}})),
         ["url", url] if name == "os_open" => Ok(json!({"target":{"kind":"url","value":url}})),

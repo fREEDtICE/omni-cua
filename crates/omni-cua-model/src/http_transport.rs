@@ -1,5 +1,5 @@
-use crate::action_parser::ActionStreamParser;
 use crate::diagnostics::Exchange;
+use crate::tool_stream::{Choice, Decision};
 use crate::{
     ContextConfig, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS, ModelEvent,
     ModelTransport, ModelTransportError, ModelTurnRequest, validate_model_config,
@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::{ModelConfig, ModelProvider};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -19,7 +20,11 @@ const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(MAX_REQUEST_TIMEOUT_SE
 #[derive(Debug, Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
-    messages: Vec<WireMessage<'a>>,
+    messages: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
@@ -32,51 +37,14 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct WireMessage<'a> {
-    role: &'a str,
-    content: WireContent<'a>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum WireContent<'a> {
-    Text(&'a str),
-    Parts(Vec<WireContentPart<'a>>),
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WireContentPart<'a> {
-    Text { text: &'a str },
-    ImageUrl { image_url: WireImageUrl },
-}
-
-#[derive(Debug, Serialize)]
-struct WireImageUrl {
-    url: String,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ChatCompletionChunk {
+    id: Option<String>,
+    error: Option<Value>,
     #[serde(default)]
-    choices: Vec<ChunkChoice>,
+    choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<WireUsage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChunkChoice {
-    #[serde(default)]
-    delta: Option<ChunkDelta>,
-    #[serde(default)]
-    message: Option<ChunkDelta>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChunkDelta {
-    #[serde(default)]
-    content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,7 +98,17 @@ impl WireUsage {
     }
 }
 
-const RESERVED_EXTRA_BODY_KEYS: [&str; 4] = ["model", "messages", "stream", "stream_options"];
+const RESERVED_EXTRA_BODY_KEYS: [&str; 9] = [
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "n",
+    "functions",
+];
 
 /// Controls provider-native reasoning/thinking behavior (`DeepSeek` / `Qwen` / BYOM).
 ///
@@ -157,6 +135,7 @@ pub struct OpenAiCompatibleTransport {
     request_timeout: Duration,
     context: ContextConfig,
     thinking: ThinkingMode,
+    native_tools: bool,
     user_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     effective_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
@@ -180,11 +159,17 @@ impl OpenAiCompatibleTransport {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             context: ContextConfig::default(),
             thinking: ThinkingMode::Disabled,
+            native_tools: false,
             user_extra_body: None,
             effective_extra_body: None,
         };
         transport.rebuild_effective_extra_body();
         Ok(transport)
+    }
+
+    pub fn with_native_tools(mut self, enabled: bool) -> Self {
+        self.native_tools = enabled;
+        self
     }
 
     /// Overrides the per-request HTTP/SSE timeout (defaults to 60 seconds).
@@ -306,43 +291,72 @@ impl OpenAiCompatibleTransport {
     fn build_request_body<'a>(
         &'a self,
         request: &'a ModelTurnRequest,
-    ) -> ChatCompletionRequest<'a> {
-        let mut messages = Vec::with_capacity(request.messages.len() + 1);
-        messages.push(WireMessage {
-            role: "system",
-            content: WireContent::Text(request.static_prefix_json.as_str()),
-        });
-        for msg in &request.messages {
-            let content = match &msg.image {
-                None => WireContent::Text(msg.content.as_str()),
-                Some(img) => {
-                    let encoded =
-                        base64::engine::general_purpose::STANDARD.encode(img.bytes.as_ref());
-                    let data_url = format!("data:{};base64,{encoded}", img.mime_type);
-                    WireContent::Parts(vec![
-                        WireContentPart::Text {
-                            text: msg.content.as_str(),
-                        },
-                        WireContentPart::ImageUrl {
-                            image_url: WireImageUrl { url: data_url },
-                        },
-                    ])
+    ) -> Result<ChatCompletionRequest<'a>, ModelTransportError> {
+        let bad =
+            || ModelTransportError::InvalidConfig("invalid session prefix or tool history".into());
+        let mut messages = Vec::with_capacity(request.messages.len() + 2);
+        let mut prefix =
+            serde_json::from_str::<Value>(&request.static_prefix_json).unwrap_or_default();
+        let mut tools = None;
+        if let Some(profile) = prefix
+            .as_object_mut()
+            .and_then(|obj| obj.remove("initial_device_profile"))
+        {
+            let (system, coords) = if self.native_tools {
+                let schemas = prefix.get_mut("tools").ok_or_else(bad)?.take();
+                if !schemas.as_array().is_some_and(|t| !t.is_empty()) {
+                    return Err(bad());
                 }
+                tools = Some(schemas);
+                (
+                    prefix["system_prompt"]
+                        .as_str()
+                        .ok_or_else(bad)?
+                        .to_string(),
+                    prefix["coordinates"].clone(),
+                )
+            } else {
+                (prefix.to_string(), json!(self.config.coord_space))
             };
-            messages.push(WireMessage {
-                role: msg.role.as_str(),
-                content,
-            });
+            messages.push(json!({"role":"system","content":system}));
+            let device = json!({"type":"device_context","coordinates":coords,"initial_device_profile":profile});
+            messages.push(json!({"role":"user","content":device.to_string()}));
+        } else if self.native_tools {
+            return Err(bad());
+        } else {
+            messages.push(json!({"role":"system","content":request.static_prefix_json}));
         }
-        ChatCompletionRequest {
+        for msg in &request.messages {
+            if msg.role == "tool_group" && self.native_tools {
+                let group: Vec<Value> = serde_json::from_str(&msg.content).map_err(|_| bad())?;
+                messages.extend(group);
+                continue;
+            }
+            let text = if self.native_tools {
+                msg.content.strip_prefix("goal: ").unwrap_or(&msg.content)
+            } else {
+                &msg.content
+            };
+            let content = if let Some(img) = &msg.image {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(img.bytes.as_ref());
+                let url = format!("data:{};base64,{encoded}", img.mime_type);
+                json!([{"type":"text","text":text},{"type":"image_url","image_url":{"url":url}}])
+            } else {
+                json!(text)
+            };
+            messages.push(json!({"role":msg.role,"content":content}));
+        }
+        Ok(ChatCompletionRequest {
             model: self.config.model.as_str(),
             messages,
+            tools,
+            tool_choice: self.native_tools.then_some("required"),
             stream: self.config.stream,
             stream_options: self.config.stream.then_some(StreamOptions {
                 include_usage: true,
             }),
             extra_body: self.effective_extra_body.as_ref(),
-        }
+        })
     }
 
     async fn read_entity(
@@ -360,7 +374,9 @@ impl OpenAiCompatibleTransport {
             }
             data.extend_from_slice(&bytes);
         }
-        Ok(String::from_utf8_lossy(&data).into_owned())
+        String::from_utf8(data).map_err(|_| {
+            ModelTransportError::StreamAborted("invalid UTF-8 in model response".into())
+        })
     }
 
     async fn send_request(
@@ -409,11 +425,7 @@ impl OpenAiCompatibleTransport {
         tx: &mpsc::Sender<ModelEvent>,
         trace: &mut Option<Exchange<'_>>,
     ) -> Result<(), ModelTransportError> {
-        let mut parser = ActionStreamParser::new(
-            self.config.coord_space,
-            request.resized_width,
-            request.resized_height,
-        );
+        let mut parser = Decision::new(&self.config, request, self.native_tools);
         let mut byte_stream = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut ttft_ms: Option<u64> = None;
@@ -498,18 +510,10 @@ impl OpenAiCompatibleTransport {
             ModelTransportError::StreamAborted(format!("malformed model JSON response: {err}"))
         })?;
 
-        let mut parser = ActionStreamParser::new(
-            self.config.coord_space,
-            request.resized_width,
-            request.resized_height,
-        );
-        for choice in parsed.choices {
-            if let Some(content) = choice.message.and_then(|m| m.content) {
-                for ev in parser.push_delta(&content)? {
-                    if tx.send(ev).await.is_err() {
-                        return Ok(());
-                    }
-                }
+        let mut parser = Decision::new(&self.config, request, self.native_tools);
+        for ev in parser.consume(parsed.id, parsed.choices, false, parsed.error.is_some())? {
+            if tx.send(ev).await.is_err() {
+                return Ok(());
             }
         }
         for ev in parser.finish()? {
@@ -526,7 +530,7 @@ impl OpenAiCompatibleTransport {
 
 async fn process_sse_line(
     raw_line: &str,
-    parser: &mut ActionStreamParser,
+    parser: &mut Decision,
     started_at: Instant,
     ttft_ms: &mut Option<u64>,
     tx: &mpsc::Sender<ModelEvent>,
@@ -552,13 +556,9 @@ async fn process_sse_line(
     }
     let recorded_ttft = ttft_ms.unwrap_or(0);
 
-    for choice in chunk.choices {
-        if let Some(content) = choice.delta.and_then(|d| d.content) {
-            for ev in parser.push_delta(&content)? {
-                if tx.send(ev).await.is_err() {
-                    return Ok(SseLineOutcome::ReceiverClosed);
-                }
-            }
+    for ev in parser.consume(chunk.id, chunk.choices, true, chunk.error.is_some())? {
+        if tx.send(ev).await.is_err() {
+            return Ok(SseLineOutcome::ReceiverClosed);
         }
     }
     if let Some(usage) = chunk.usage
@@ -571,6 +571,9 @@ async fn process_sse_line(
 
 #[async_trait]
 impl ModelTransport for OpenAiCompatibleTransport {
+    fn native_tools(&self) -> bool {
+        self.native_tools
+    }
     fn config(&self) -> &ModelConfig {
         &self.config
     }
@@ -609,7 +612,7 @@ impl ModelTransport for OpenAiCompatibleTransport {
     ) -> Result<(), ModelTransportError> {
         let api_key = self.resolve_api_key()?;
         let started_at = Instant::now();
-        let body = serde_json::to_vec(&self.build_request_body(request)).map_err(|_| {
+        let body = serde_json::to_vec(&self.build_request_body(request)?).map_err(|_| {
             ModelTransportError::InvalidConfig("model request serialization failed".into())
         })?;
         let mut trace = Exchange::begin(&body, api_key.as_deref(), self.config.stream);

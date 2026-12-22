@@ -53,6 +53,8 @@ pub(crate) struct WireModelConfig {
     #[serde(default)]
     thinking: ThinkingMode,
     #[serde(default)]
+    native_tools: bool,
+    #[serde(default)]
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -79,7 +81,8 @@ impl WireModelConfig {
         };
         let mut transport = OpenAiCompatibleTransport::new(cfg)?
             .with_context_config(context)?
-            .with_thinking(thinking);
+            .with_thinking(thinking)
+            .with_native_tools(self.native_tools);
         if let Some(secs) = request_timeout_secs {
             transport = transport.with_request_timeout(Duration::from_secs(secs))?;
         }

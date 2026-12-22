@@ -645,8 +645,10 @@ impl SessionBrain {
         };
         ctx.active_display_id = scan.profile.display.id.clone();
 
+        let native = self.transport.native_tools();
         if let Err(err) = memory.ensure_session(
             self.transport.config().coord_space,
+            native,
             &scan.profile,
             ctx.req.context_mode,
         ) {
@@ -690,7 +692,21 @@ impl SessionBrain {
             return None;
         }
 
-        memory.append_turn("user", format!("goal: {}", ctx.req.goal.trim()));
+        let goal = if native {
+            ctx.req.goal.as_str()
+        } else {
+            ctx.req.goal.trim()
+        };
+        memory.append_turn("user", format!("goal: {goal}"));
+        if native {
+            memory.append_turn(
+                "user",
+                format!(
+                    "active_display: {}",
+                    serde_json::json!(scan.profile.display)
+                ),
+            );
+        }
         memory.push_ledger_note(format!("goal: {}", ctx.redact(ctx.req.goal.trim())));
         if let Some(fg) = &scan.profile.foreground {
             memory.append_turn(

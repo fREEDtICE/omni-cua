@@ -26,6 +26,7 @@ fn model() -> Value {
                 "missing DEEPSEEK_API_KEY"
             );
             config["provider"] = json!("deepseek");
+            config["native_tools"] = json!(true);
             config["base_url"] = json!("https://api.deepseek.com/v1");
             config["api_key_env"] = json!("DEEPSEEK_API_KEY");
         }

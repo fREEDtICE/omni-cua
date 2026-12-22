@@ -108,6 +108,7 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) total_steps: u32,
     pub(crate) completion: crate::completion::Completion,
+    pub(crate) tools: crate::tool_dispatch::Limits,
     pub(crate) diagnostics: Option<omni_cua_model::diagnostics::TaskTrace>,
     pub(crate) turn_count: u32,
     pub(crate) last_frame_seq: u64,
@@ -157,6 +158,7 @@ impl<'a> TaskContext<'a> {
             deadline,
             total_steps: 0,
             completion,
+            tools: Default::default(),
             diagnostics: omni_cua_model::diagnostics::TaskTrace::from_env(),
             turn_count: 0,
             last_frame_seq: 0,
@@ -418,12 +420,12 @@ pub(crate) async fn append_scan_feedback(
                 Some(q) => {
                     let payload = serde_json::to_string(&res.profile.installed_apps)
                         .unwrap_or_else(|_| "[]".to_string());
-                    memory.append_turn("user", format!("scan_apps_result({q}): {payload}"));
+                    memory.feedback(format!("scan_apps_result({q}): {payload}"));
                 }
                 None => {
                     let payload =
                         serde_json::to_string(&res.profile).unwrap_or_else(|_| "{}".to_string());
-                    memory.append_turn("user", format!("scan_device_result: {payload}"));
+                    memory.feedback(format!("scan_device_result: {payload}"));
                 }
             },
             Err(err) => {
@@ -514,14 +516,11 @@ pub(crate) async fn emit_dry_run_receipts(
             clipboard_text: None,
         })
         .collect();
-    memory.append_turn(
-        "user",
-        format!(
-            "dry_run_receipts: step={} count={}",
-            ctx.total_steps,
-            receipts.len()
-        ),
-    );
+    memory.feedback(format!(
+        "dry_run_receipts: step={} count={}",
+        ctx.total_steps,
+        receipts.len()
+    ));
     memory.push_ledger_note(format!(
         "step {} (dry_run): ok ({} ops)",
         ctx.total_steps,
@@ -560,13 +559,10 @@ pub(crate) async fn handle_batch_result(
                 .filter(|m| !m.is_empty())
                 .map(|m| format!(" ({m})"))
                 .unwrap_or_default();
-            memory.append_turn(
-                "user",
-                format!(
-                    "action_receipts step={}{macro_tag}: {summary}",
-                    ctx.total_steps
-                ),
-            );
+            memory.feedback(format!(
+                "action_receipts step={}{macro_tag}: {summary}",
+                ctx.total_steps
+            ));
             memory.push_ledger_note(format!(
                 "step {}{}: ok ({} ops)",
                 ctx.total_steps,
@@ -599,13 +595,10 @@ pub(crate) async fn handle_batch_result(
                 error_message: Some(clean.clone()),
                 clipboard_text: None,
             };
-            memory.append_turn(
-                "user",
-                format!(
-                    "action_error step={}: APP_NOT_FOUND {clean}",
-                    ctx.total_steps
-                ),
-            );
+            memory.feedback(format!(
+                "action_error step={}: APP_NOT_FOUND {clean}",
+                ctx.total_steps
+            ));
             memory.push_ledger_note(format!("step {}: APP_NOT_FOUND {clean}", ctx.total_steps));
             ctx.emit(SseEvent::ActionExecuted {
                 step: ctx.total_steps,
@@ -670,6 +663,7 @@ pub(crate) async fn prepare_turn_request(
     mem: &mut crate::session_memory::WorkingMemoryGuard,
     ctx: &mut TaskContext<'_>,
     coords: omni_cua_protocol::CoordSpace,
+    native: bool,
 ) -> Option<(ModelTurnRequest, SentTurnSnapshot)> {
     let Some((resized_width, resized_height)) = ctx.completion.request_size(
         &ctx.active_display_id,
@@ -692,6 +686,17 @@ pub(crate) async fn prepare_turn_request(
     };
     if let Some(report) = compaction {
         ctx.trace_compaction(&report);
+    }
+    if native
+        && let Some(window) = ctx.context_config.context_window
+        && mem.working_mut().estimate_prompt_tokens() > u64::from(window)
+    {
+        ctx.fail_and_emit(
+            AtomErrorCode::InternalError,
+            "native tool request exceeds context_window",
+        )
+        .await;
+        return None;
     }
     let snapshot = mem.working_mut().snapshot_sent_turn();
     ctx.images_in_context = snapshot.image_count;

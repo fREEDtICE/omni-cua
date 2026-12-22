@@ -126,6 +126,13 @@ const FORBIDDEN_VOLATILE_MARKERS: [&str; 4] = [
 
 impl AppendOnlySession {
     pub fn new(system_prompt: &str, initial_profile: &DeviceProfile) -> Result<Self, PrefixError> {
+        Self::build(system_prompt, initial_profile, false)
+    }
+    pub(crate) fn build(
+        system_prompt: &str,
+        initial_profile: &DeviceProfile,
+        native: bool,
+    ) -> Result<Self, PrefixError> {
         let trimmed = system_prompt.trim();
         if trimmed.is_empty() {
             return Err(PrefixError::EmptySystemPrompt);
@@ -141,11 +148,16 @@ impl AppendOnlySession {
         let mut static_profile = initial_profile.clone();
         static_profile.foreground = None;
 
-        let canonical = serde_json::json!({
+        let mut canonical = serde_json::json!({
             "system_prompt": trimmed,
             "atom_ops": AtomOp::ALL_OP_NAMES,
             "initial_device_profile": static_profile,
         });
+        if native {
+            canonical["tools"] = serde_json::json!(crate::tool_schema::definitions());
+            canonical["coordinates"] =
+                serde_json::json!("normalized 0..1, relative to current image, origin top left");
+        }
         let canonical_bytes = serde_json::to_vec(&canonical)
             .map_err(|e| PrefixError::Serialization(e.to_string()))?;
         let digest = Sha256::digest(&canonical_bytes);

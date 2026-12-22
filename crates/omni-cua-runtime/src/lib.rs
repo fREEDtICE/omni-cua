@@ -25,6 +25,8 @@ pub mod sse_guard;
 pub mod stagnation;
 pub mod steer;
 mod task_context;
+mod tool_dispatch;
+mod tool_schema;
 mod turn_runner;
 
 pub use config::parse_model_config_toml;

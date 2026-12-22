@@ -130,6 +130,7 @@ pub(crate) struct SentTurnSnapshot {
 pub(crate) struct WorkingMemory {
     session: Option<AppendOnlySession>,
     pub(crate) turn_images: HashMap<u64, ModelImage>,
+    pub(crate) tool_feedback: Option<Vec<String>>,
     usage_anchor: Option<UsageAnchor>,
     pub(crate) compaction_count: u32,
     pub(crate) completed_tasks: u32,
@@ -142,19 +143,19 @@ impl WorkingMemory {
     pub(crate) fn ensure_session(
         &mut self,
         coord_space: CoordSpace,
+        native: bool,
         initial_profile: &DeviceProfile,
         mode: ContextMode,
     ) -> Result<&mut AppendOnlySession, PrefixError> {
         if self.session.is_none() {
-            let prompt = default_system_prompt(coord_space);
-            self.session = Some(AppendOnlySession::new(&prompt, initial_profile)?);
+            let prompt = if native {
+                crate::tool_schema::SYSTEM.to_string()
+            } else {
+                default_system_prompt(coord_space)
+            };
+            self.session = Some(AppendOnlySession::build(&prompt, initial_profile, native)?);
         } else if mode == ContextMode::Fresh {
-            if let Some(session) = self.session.as_mut() {
-                session.clear_entries();
-            }
-            self.turn_images.clear();
-            self.usage_anchor = None;
-            self.recent_ledger.clear();
+            self.reset_for_preempt();
         }
         match self.session.as_mut() {
             Some(session) => Ok(session),
@@ -181,6 +182,14 @@ impl WorkingMemory {
         match self.session.as_mut() {
             Some(session) => session.append_turn(role, content),
             None => 0,
+        }
+    }
+
+    pub(crate) fn feedback(&mut self, message: String) {
+        if let Some(items) = &mut self.tool_feedback {
+            items.push(message);
+        } else {
+            self.append_turn("user", message);
         }
     }
 

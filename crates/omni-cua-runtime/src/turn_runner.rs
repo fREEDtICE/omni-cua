@@ -66,8 +66,13 @@ pub(crate) async fn run_single_turn(
     rt: &mut TurnRuntime<'_, '_>,
     max_steps: u32,
 ) -> TurnOutcome {
-    let Some((turn_req, sent_snapshot)) =
-        prepare_turn_request(rt.mem, rt.ctx, transport.config().coord_space).await
+    let Some((turn_req, sent_snapshot)) = prepare_turn_request(
+        rt.mem,
+        rt.ctx,
+        transport.config().coord_space,
+        transport.native_tools(),
+    )
+    .await
     else {
         return TurnOutcome::Terminated;
     };
@@ -123,6 +128,35 @@ pub(crate) async fn run_single_turn(
                     return outcome;
                 }
             }
+            ModelEvent::ToolCalls {
+                calls,
+                content,
+                reasoning,
+            } => {
+                let group = crate::tool_dispatch::Group {
+                    calls,
+                    content,
+                    reasoning,
+                };
+                match crate::tool_dispatch::dispatch(
+                    group,
+                    max_steps,
+                    &mut flags,
+                    rt,
+                    &mut stream_handle,
+                    &mut turn_perf,
+                    &proposal,
+                )
+                .await
+                {
+                    Ok(summary) => done_summary = summary,
+                    Err(outcome) => {
+                        stream_handle.abort();
+                        turn_perf.flush(rt.ctx);
+                        return outcome;
+                    }
+                }
+            }
             ModelEvent::Usage {
                 prompt_tokens,
                 prompt_cache_hit_tokens,
@@ -170,7 +204,7 @@ pub(crate) async fn run_single_turn(
     finalize_turn(stream_handle, done_summary, flags, proposal, rt).await
 }
 
-async fn handle_action_batch_event(
+pub(crate) async fn handle_action_batch_event(
     atoms: Vec<AtomOp>,
     raw_macro: Option<String>,
     max_steps: u32,
