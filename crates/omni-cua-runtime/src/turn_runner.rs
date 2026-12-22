@@ -201,7 +201,15 @@ pub(crate) async fn run_single_turn(
     if rt.ctx.terminated {
         return TurnOutcome::Terminated;
     }
-    finalize_turn(stream_handle, done_summary, flags, proposal, rt).await
+    finalize_turn(
+        stream_handle,
+        done_summary,
+        flags,
+        proposal,
+        rt,
+        transport.as_ref(),
+    )
+    .await
 }
 
 pub(crate) async fn handle_action_batch_event(
@@ -312,6 +320,7 @@ async fn finalize_turn(
     flags: TurnExecFlags,
     proposal: crate::completion::Proposal,
     rt: &mut TurnRuntime<'_, '_>,
+    transport: &dyn ModelTransport,
 ) -> TurnOutcome {
     match stream_handle.await {
         Ok(Ok(())) => {}
@@ -336,7 +345,7 @@ async fn finalize_turn(
         && rt.stagnation.consecutive_stagnant().saturating_add(1)
             >= rt.ctx.req.max_stagnant_steps.max(1);
     let observe = flags.has_mutating_op && rt.ctx.completion.needs_observation(must_settle);
-    if let Some(summary) = done_summary {
+    if let Some(mut summary) = done_summary {
         if observe {
             rt.ctx.trace(
                 "completion_deferred",
@@ -344,7 +353,16 @@ async fn finalize_turn(
             );
             return TurnOutcome::Continue(flags);
         }
-        let verdict = crate::completion::readback(rt.ctx, rt.steer).await;
+        let verdict = if transport.native_tools()
+            && !rt.ctx.req.dry_run
+            && rt.ctx.completion.needs_visual_check()
+        {
+            crate::verification::verify(transport, rt, &proposal)
+                .await
+                .map(|answer| summary = Some(answer))
+        } else {
+            crate::completion::readback(rt.ctx, rt.steer).await
+        };
         match resolve_done_or_relay(
             rt.steer.hub(),
             (proposal, verdict),

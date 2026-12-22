@@ -48,6 +48,7 @@ pub(crate) struct Completion {
     unconfirmed: std::collections::VecDeque<Vec<AtomOp>>,
     clipboard: Option<ClipboardTarget>,
     pub(crate) failed_open: bool,
+    pub(crate) evidence: crate::verification::Evidence,
 }
 
 enum ClipboardTarget {
@@ -68,6 +69,21 @@ impl Completion {
             size: (frame.width, frame.height),
             image,
         });
+    }
+
+    pub(crate) fn verification_image(&self, seq: u64) -> Option<ModelImage> {
+        if self.write.is_some() && self.post_image() != Some(seq) {
+            return None;
+        }
+        self.presented
+            .as_ref()
+            .filter(|o| o.seq == seq)?
+            .image
+            .clone()
+    }
+
+    pub(crate) fn needs_visual_check(&self) -> bool {
+        self.clipboard.is_none()
     }
 
     pub(crate) fn frame_size(&self, display: &Option<String>) -> Option<(u32, u32)> {
@@ -118,10 +134,12 @@ impl Completion {
         self.unconfirmed.clear();
         self.failed_open = false;
         self.clipboard = None;
+        self.evidence = crate::verification::Evidence::default();
         self.amend(goal);
     }
 
     pub(crate) fn amend(&mut self, instruction: &str) {
+        self.evidence.amend(instruction);
         self.revision = self.revision.saturating_add(1);
         // A previous goal cannot authorize a private read after an ambiguous amendment.
         self.clipboard = literal_clipboard_target(instruction)
@@ -184,6 +202,7 @@ impl Completion {
     }
 
     pub(crate) fn acknowledge(&mut self, atoms: &[AtomOp], fence: Option<(u64, ModelImage)>) {
+        self.evidence.confirmed(atoms);
         if self
             .unconfirmed
             .front()

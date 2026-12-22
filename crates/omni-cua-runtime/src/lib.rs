@@ -28,6 +28,7 @@ mod task_context;
 mod tool_dispatch;
 mod tool_schema;
 mod turn_runner;
+mod verification;
 
 pub use config::parse_model_config_toml;
 pub use device_node::{

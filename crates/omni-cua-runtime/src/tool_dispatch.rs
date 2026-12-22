@@ -268,7 +268,11 @@ pub(crate) async fn dispatch(
                     return Err(TurnOutcome::Terminated);
                 }
                 flags.actions_executed = true;
-                results.push(read(rt, query).await?);
+                let result = read(rt, query).await?;
+                if let Some(call) = group.calls.get(results.len()) {
+                    rt.ctx.completion.evidence.queried(call, &result);
+                }
+                results.push(result);
             }
         }
     }

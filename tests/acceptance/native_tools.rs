@@ -81,7 +81,8 @@ async fn run_at(
 async fn native_tools_preserve_prefix_goal_skill_and_feedback() {
     let dev = MockRemoteDevice::new();
     let goal = "  查看当前应用  ";
-    let (out, requests) = run(
+    let (out, requests) = run_with_check(
+        1,
         dev.clone(),
         goal,
         vec![
@@ -178,15 +179,31 @@ async fn native_tools_never_execute_text_truncated_or_unbalanced_input() {
 
 #[tokio::test]
 async fn native_json_returns_arguments_and_exact_execution_receipts() {
-    let dev = MockRemoteDevice::new();
+    let mut dev = MockRemoteDevice::with_block_atoms(true);
+    dev.png_frame = Some(|seq| Some(if seq == 1 { "YQ==" } else { "Yg==" }.into()));
+    let device = dev.clone();
+    let change = tokio::spawn(async move {
+        device.atom_started.notified().await;
+        device.atom_release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        device.publish_next_frame()
+    });
     let message = |c: Value| {
         json!({"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[c]},"finish_reason":"tool_calls"}]}).to_string()
     };
     let first = call("write", "text_input", json!({"text":"alpha"}));
-    let (out, requests) = run(
+    let (out, requests) = run_with_check(
+        2,
         dev.clone(),
         "type alpha",
-        vec![message(first.clone()), message(done())],
+        vec![
+            message(first.clone()),
+            message(call(
+                "end",
+                "propose_completion",
+                json!({"summary":"checked","frame_seq":2}),
+            )),
+        ],
         false,
         "qwen",
     )
@@ -196,6 +213,7 @@ async fn native_json_returns_arguments_and_exact_execution_receipts() {
         dev.received.lock().unwrap().as_slice(),
         &[json!({"op":"text_input","text":"alpha"})]
     );
+    assert_eq!(change.await.unwrap(), 2);
     let m = requests[1]["messages"].as_array().unwrap();
     let n = m.iter().position(|i| i["role"] == "assistant").unwrap();
     assert_eq!(m[n]["tool_calls"][0]["function"], first["function"]);
@@ -206,7 +224,8 @@ async fn native_json_returns_arguments_and_exact_execution_receipts() {
 #[tokio::test]
 async fn native_rejects_stale_claim_and_corrects_bad_parameters_without_input() {
     let dev = MockRemoteDevice::new();
-    let (out, requests) = run(
+    let (out, requests) = run_with_check(
+        1,
         dev.clone(),
         "inspect screen",
         vec![
@@ -437,4 +456,282 @@ async fn native_query_disconnect_is_terminal_before_another_request() {
     assert_eq!(seen.len(), 1);
     assert_terminal(&out, "task_failed");
     assert!(out.contains("DEVICE_DISCONNECTED"));
+}
+
+// E2E-14/18. The independent checker gets no execution-model summary, and no write tools.
+#[tokio::test]
+async fn independent_validation_never_executes_a_verifier_write_or_accepts_a_forged_frame() {
+    for check in [
+        call("v", "text_input", json!({"text":"forbidden"})),
+        call(
+            "v",
+            "report_verification",
+            json!({"verdict":"verified","frame_seq":7,"observation":"blue"}),
+        ),
+        call(
+            "v",
+            "report_verification",
+            json!({"verdict":"unknown","frame_seq":1,"observation":"unclear"}),
+        ),
+        call(
+            "v",
+            "report_verification",
+            json!({"verdict":"unmet","frame_seq":1,"observation":"button unchanged"}),
+        ),
+    ] {
+        let dev = MockRemoteDevice::new();
+        let goal = "Verify that the button shows blue";
+        let proposal = call(
+            "a",
+            "propose_completion",
+            json!({"summary":"ACTOR_GUESS","frame_seq":1}),
+        );
+        let (out, requests) = run(
+            dev.clone(),
+            goal,
+            vec![reply(proposal), reply(check)],
+            true,
+            "deepseek",
+        )
+        .await;
+        assert_terminal(&out, "task_failed");
+        assert_eq!(requests.len(), 2);
+        let verification = &requests[1];
+        assert_eq!(verification["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            verification["tools"][0]["function"]["name"],
+            "report_verification"
+        );
+        assert!(verification.to_string().contains(goal));
+        assert!(!verification.to_string().contains("ACTOR_GUESS"));
+        assert_eq!(image_count(verification), 1);
+        assert!(dev.received.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn no_single_stroke_cannot_be_proved_by_a_model_summary() {
+    let dev = MockRemoteDevice::new();
+    let (out, requests) = run(
+        dev.clone(),
+        "Draw a shape in one continuous stroke",
+        vec![reply(done())],
+        true,
+        "deepseek",
+    )
+    .await;
+    assert_terminal(&out, "task_failed");
+    assert_eq!(requests.len(), 1);
+    assert!(out.contains("uninterrupted timed gesture"));
+    assert!(dev.received.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn isolated_verification_accepts_bound_positive_and_reports_usage() {
+    let dev = MockRemoteDevice::new();
+    let verified = call(
+        "v",
+        "report_verification",
+        json!({"verdict":"verified","frame_seq":1,"observation":"blue on the left"}),
+    );
+    let (out, requests) = run(
+        dev.clone(),
+        "inspect the left color",
+        vec![reply(done()), reply(verified)],
+        true,
+        "deepseek",
+    )
+    .await;
+    let events = assert_terminal(&out, "task_completed");
+    assert_eq!(events.last().unwrap()["summary"], "blue on the left");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event"] == "usage_update")
+            .count(),
+        2
+    );
+    assert!(dev.received.lock().unwrap().is_empty());
+}
+
+async fn run_with_check(
+    seq: u64,
+    dev: MockRemoteDevice,
+    goal: &str,
+    mut replies: Vec<String>,
+    stream: bool,
+    provider: &str,
+) -> (String, Vec<Value>) {
+    let verdict = call(
+        "review",
+        "report_verification",
+        json!({"verdict":"verified","frame_seq":seq,"observation":"visible"}),
+    );
+    replies.push(if stream{reply(verdict)}else{json!({"choices":[{"index":0,"message":{"tool_calls":[verdict]},"finish_reason":"tool_calls"}]}).to_string()});
+    let expected = replies.len();
+    let (out, mut requests) = run(dev, goal, replies, stream, provider).await;
+    assert_eq!(requests.len(), expected);
+    let review = requests.pop().unwrap();
+    assert_eq!(review["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        review["tools"][0]["function"]["name"],
+        "report_verification"
+    );
+    assert!(!review.to_string().contains("checked"));
+    assert_eq!(image_count(&review), 1);
+    (out, requests)
+}
+
+#[tokio::test]
+async fn native_write_with_only_pre_action_image_is_not_verified() {
+    let dev = MockRemoteDevice::new();
+    let write = call("a", "text_input", json!({"text":"alpha"}));
+    let forged = call(
+        "v",
+        "report_verification",
+        json!({"verdict":"verified","frame_seq":1,"observation":"alpha"}),
+    );
+    let (out, requests) = run(
+        dev,
+        "enter alpha",
+        vec![reply(write), reply(done()), reply(forged)],
+        true,
+        "deepseek",
+    )
+    .await;
+    assert_terminal(&out, "task_failed");
+    assert_eq!(requests.len(), 2);
+}
+#[tokio::test]
+async fn native_review_read_only_numerals_are_not_a_gesture() {
+    for goal in [
+        "查看屏幕上最后一笔交易的金额",
+        "Read one continuous line of text",
+        "一笔交易花了多少钱？",
+    ] {
+        let (out, requests) = run_with_check(
+            1,
+            MockRemoteDevice::new(),
+            goal,
+            vec![reply(done())],
+            true,
+            "deepseek",
+        )
+        .await;
+        assert_terminal(&out, "task_completed");
+        assert_eq!(requests.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_review_overflow_cannot_truncate_before_done() {
+    let report = call(
+        "v",
+        "report_verification",
+        json!({"verdict":"verified","frame_seq":1,"observation":"blue"}),
+    );
+    let usage =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n";
+    let malformed = reply(report).replace("data: [DONE]\n\n", &usage.repeat(12));
+    let (out, requests) = run(
+        MockRemoteDevice::new(),
+        "inspect the left color",
+        vec![reply(done()), malformed],
+        true,
+        "deepseek",
+    )
+    .await;
+    assert_terminal(&out, "task_failed");
+    assert_eq!(requests.len(), 2);
+}
+
+#[tokio::test]
+async fn native_review_stop_or_amend_while_verifier_pending() {
+    use tokio::sync::{mpsc, oneshot};
+    for stop in [true, false] {
+        let dev = MockRemoteDevice::new();
+        let (node, nh) = spawn_http_router(build_external_device_router(dev.clone())).await;
+        let (tx, mut turns) = mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let (reply, rx) = oneshot::channel::<String>();
+                tx.send((body, reply)).unwrap();
+                async move { rx.await.unwrap_or_default() }
+            }),
+        );
+        let (model, mh) = spawn_http_router(router).await;
+        let (api, _guard) = spawn_omni_cua_serve(None);
+        let client = reqwest::Client::new();
+        let session:Value=client.post(format!("{api}/v1/sessions")).json(&json!({
+            "remote_node_url":node,"model":{"provider":"deepseek","model":"vision","base_url":format!("{model}/v1"),
+            "coord_space":"normalized_1","image_max_long_edge":640,"stream":true,"native_tools":true}
+        })).send().await.unwrap().json().await.unwrap();
+        let url = format!(
+            "{api}/v1/sessions/{}",
+            session["session_id"].as_str().unwrap()
+        );
+        let request = client
+            .post(format!("{url}/tasks"))
+            .json(&json!({"goal":"Read the left color","timeout_ms":5000}));
+        let task = tokio::spawn(async move { request.send().await.unwrap().text().await.unwrap() });
+        fn next<T>(
+            q: &mut mpsc::UnboundedReceiver<T>,
+        ) -> impl Future<Output = Result<Option<T>, tokio::time::error::Elapsed>> {
+            tokio::time::timeout(std::time::Duration::from_secs(3), q.recv())
+        }
+        next(&mut turns)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .send(reply(done()))
+            .unwrap();
+        let (review, held) = next(&mut turns).await.unwrap().unwrap();
+        assert_eq!(
+            review["tools"][0]["function"]["name"],
+            "report_verification"
+        );
+        if stop {
+            client
+                .post(format!("{url}/stop"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_terminal(&task.await.unwrap(), "task_cancelled");
+        } else {
+            client
+                .post(format!("{url}/steer"))
+                .json(&json!({"mode":"steer_amend","instruction":"Read the right color instead"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            next(&mut turns)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .send(reply(done()))
+                .unwrap();
+            let (updated, tx) = next(&mut turns).await.unwrap().unwrap();
+            assert!(updated.to_string().contains("right color instead"));
+            tx.send(reply(call(
+                "new",
+                "report_verification",
+                json!({"frame_seq":1,"verdict":"verified","observation":"green"}),
+            )))
+            .unwrap();
+            let events = assert_terminal(&task.await.unwrap(), "task_completed");
+            assert_eq!(events.last().unwrap()["summary"], "green");
+        }
+        drop(held);
+        assert!(dev.received.lock().unwrap().is_empty());
+        nh.abort();
+        mh.abort();
+    }
 }
