@@ -74,7 +74,10 @@ pub(crate) async fn run_single_turn(
     let mut turn_perf = TurnPerfAcc::start(rt.ctx.turn_count);
     let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
     let transport_bg = Arc::clone(transport);
-    let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
+    let proposal = rt
+        .ctx
+        .completion
+        .snapshot(&turn_req.messages, rt.ctx.last_frame_seq);
     let mut stream_handle =
         tokio::spawn(async move { transport_bg.stream_turn(&turn_req, ev_tx).await });
 

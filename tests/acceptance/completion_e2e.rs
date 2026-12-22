@@ -636,3 +636,91 @@ async fn e2e_15_stream_closed_after_observation_cannot_complete_or_relay() {
     assert_eq!(events.last().unwrap()["error_code"], "DEVICE_DISCONNECTED");
     assert_eq!(session.status().await["completed_tasks"], 0);
 }
+
+#[tokio::test]
+async fn e2e_21_confirmation_must_match_the_original_batch_and_values() {
+    let enter = r#"{"atoms":[{"op":"key_down","key":"enter"},{"op":"key_up","key":"enter"}]}"#;
+    let unrelated =
+        r#"{"atoms":[{"op":"pointer_move","x":0.4,"y":0.2},{"op":"key_up","key":"shift"}]}"#;
+    let text = r#"{"op":"text_input","text":"unique"}"#;
+    for (original, retry, success) in [
+        (enter, unrelated, false),
+        (enter, enter, true),
+        (text, r#"{"op":"text_input","text":"unrelated"}"#, false),
+        (text, text, true),
+        (
+            r#"{"op":"pointer_move","x":0.1,"y":0.4}"#,
+            r#"{"op":"pointer_move","x":0.8,"y":0.2}"#,
+            false,
+        ),
+    ] {
+        let dev = MockRemoteDevice::with_block_atoms(true);
+        let mut session =
+            Session::attach(build_external_device_router(dev.clone()), Fault::default()).await;
+        let task = session.task("perform the requested action", 4000);
+        send(&mut session, original.to_owned()).await;
+        tokio::time::timeout(Duration::from_secs(2), dev.atom_started.notified())
+            .await
+            .unwrap();
+        assert!(
+            session
+                .steer("steer_amend", "verify the original operation")
+                .await
+                .is_success()
+        );
+        let (req, reply) = session.turn().await;
+        assert_message(&req, "action_interrupted");
+        assert!(dev.executed_ops.lock().unwrap().is_empty());
+        reply.send(format!("{retry}\n{FINISH}")).unwrap();
+        assert_terminal(
+            &task.await.unwrap(),
+            if success {
+                "task_completed"
+            } else {
+                "task_failed"
+            },
+        );
+        assert_eq!(
+            session.status().await["completed_tasks"],
+            u32::from(success)
+        );
+        dev.atom_release.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_missing_initial_image_cannot_disable_observation_validation() {
+    for same_turn in [true, false] {
+        let (mut session, dev, task) = launch(
+            |n| {
+                if n == 1 {
+                    None
+                } else {
+                    frame(if n == 2 { 2 } else { 1 })
+                }
+            },
+            4,
+        )
+        .await;
+        let text = json!({"op":"text_input","text":"try"}).to_string();
+        send(&mut session, text.clone()).await;
+        send(&mut session, text.clone()).await;
+        send(
+            &mut session,
+            if same_turn {
+                format!("{text}\n{FINISH}")
+            } else {
+                text
+            },
+        )
+        .await;
+        publish_after_execution(&dev).await;
+        let (request, reply) = session.turn().await;
+        assert_eq!(image_count(&request), 1);
+        assert_eq!(dev.publish_next_frame(), 3);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reply.send(FINISH.to_owned()).unwrap();
+        assert_terminal(&task.await.unwrap(), "task_failed");
+        assert_eq!(session.status().await["completed_tasks"], 0);
+    }
+}

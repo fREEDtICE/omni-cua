@@ -12,10 +12,18 @@ pub(crate) type Verdict = Result<(), &'static str>;
 pub(crate) struct Proposal {
     pub(crate) revision: u64,
     pub(crate) image: Option<u64>,
+    observed: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Evidence {
+    Receipt,
+    Settled,
+    Image,
 }
 
 struct Write {
-    needs_image: bool,
+    required: Evidence,
     display: Option<String>,
     acknowledged_at: Option<(u64, Arc<[u8]>)>,
     before: Option<Arc<[u8]>>,
@@ -26,7 +34,7 @@ pub(crate) struct Completion {
     revision: u64,
     pub(crate) latest: Option<(u64, Arc<[u8]>)>,
     write: Option<Write>,
-    unconfirmed: std::collections::BTreeSet<&'static str>,
+    unconfirmed: std::collections::VecDeque<Vec<AtomOp>>,
     clipboard: Option<ClipboardTarget>,
     pub(crate) failed_open: bool,
 }
@@ -66,7 +74,10 @@ impl Completion {
                 && !matches!(op, AtomOp::Sleep { .. } | AtomOp::ClipboardSet { .. })
         });
         if changed {
-            let needs_image = self.write.as_ref().is_some_and(|w| w.needs_image)
+            let needs_image = self
+                .write
+                .as_ref()
+                .is_some_and(|w| w.required == Evidence::Image)
                 || atoms.iter().any(|op| {
                     matches!(
                         op,
@@ -76,7 +87,11 @@ impl Completion {
                     ) || (self.failed_open && matches!(op, AtomOp::KeyDown { .. }))
                 });
             self.write = Some(Write {
-                needs_image,
+                required: if needs_image {
+                    Evidence::Image
+                } else {
+                    Evidence::Receipt
+                },
                 display: display.clone(),
                 acknowledged_at: None,
                 before: self.latest.as_ref().map(|(_, img)| img.clone()),
@@ -86,12 +101,21 @@ impl Completion {
     }
 
     pub(crate) fn interrupted(&mut self, atoms: &[AtomOp]) {
-        self.unconfirmed.extend(atoms.iter().filter_map(effect));
+        if atoms
+            .iter()
+            .any(|op| !crate::task_context::is_read_only_atom(op))
+        {
+            self.unconfirmed.push_back(atoms.to_vec());
+        }
     }
 
     pub(crate) fn acknowledge(&mut self, atoms: &[AtomOp], fence: Option<(u64, Arc<[u8]>)>) {
-        for kind in atoms.iter().filter_map(effect) {
-            self.unconfirmed.remove(kind);
+        if self
+            .unconfirmed
+            .front()
+            .is_some_and(|pending| pending == atoms || cursor_replaced(pending, atoms))
+        {
+            self.unconfirmed.pop_front();
         }
         if let (Some(write), Some(frame)) = (&mut self.write, fence) {
             write.acknowledged_at = Some(frame);
@@ -123,34 +147,35 @@ impl Completion {
         (seq > base && img != at_ack && img != write.before.as_ref()?).then_some((*seq, img))
     }
 
-    pub(crate) fn snapshot(&mut self, messages: &[ModelMessage]) -> Proposal {
-        // A post-acknowledgement image used for any turn is pinned, including
-        // ordinary turns without a same-response completion or a spent budget.
-        let changed = self.post_image();
-        let pin = changed.is_some();
-        let image = changed.and_then(|(seq, bytes)| {
+    pub(crate) fn snapshot(&self, messages: &[ModelMessage], observed: u64) -> Proposal {
+        let image = self.post_image().and_then(|(seq, bytes)| {
             messages
                 .iter()
                 .filter_map(|m| m.image.as_ref())
                 .any(|im| Arc::ptr_eq(bytes, &im.bytes))
                 .then_some(seq)
         });
-        if let Some(write) = &mut self.write {
-            write.needs_image |= pin;
-        }
         Proposal {
             revision: self.revision,
             image,
+            observed,
         }
     }
 
     pub(crate) fn needs_observation(&mut self, settle: bool) -> bool {
-        if let Some(write) = &mut self.write {
-            write.needs_image |= settle && write.before.is_some();
+        if settle
+            && let Some(write) = &mut self.write
+            && write.required == Evidence::Receipt
+        {
+            write.required = Evidence::Settled;
         }
         settle
             || self.failed_open
-            || (self.write.as_ref().is_some_and(|w| w.needs_image) && self.post_image().is_none())
+            || (self
+                .write
+                .as_ref()
+                .is_some_and(|w| w.required == Evidence::Image)
+                && self.post_image().is_none())
     }
 
     pub(crate) fn reserve_final_decision(&mut self) -> bool {
@@ -158,7 +183,7 @@ impl Completion {
             return false;
         }
         if let Some(write) = &mut self.write {
-            write.needs_image = true;
+            write.required = Evidence::Image;
             return self.post_image().is_some();
         }
         matches!(
@@ -183,37 +208,61 @@ impl Completion {
         if self.failed_open {
             return Err("APP_NOT_FOUND: no successful alternative action");
         }
-        if let Some(write) = &self.write
-            && write.needs_image
-        {
-            let seq = proposal
-                .image
-                .ok_or("missing changed post-action image for the active display")?;
-            if write.display != *display
-                || Some(seq) != current
-                || !write
-                    .acknowledged_at
-                    .as_ref()
-                    .is_some_and(|(base, _)| seq > *base)
-            {
+        let Some(write) = &self.write else {
+            return Ok(());
+        };
+        // Pure receipt decisions may finish in the write turn. After a settle,
+        // even a metadata-only device must still be on the observation sent.
+        if write.required != Evidence::Receipt || proposal.image.is_some() {
+            if write.display != *display || Some(proposal.observed) != current {
                 return Err("stale post-action image at completion");
+            }
+            let visual = write.required == Evidence::Image
+                || write.before.is_some()
+                || self.latest.is_some();
+            if visual
+                && (proposal.image != current
+                    || !write
+                        .acknowledged_at
+                        .as_ref()
+                        .is_some_and(|(base, _)| proposal.observed > *base))
+            {
+                return Err("missing changed post-action image for the active display");
             }
         }
         Ok(())
     }
 }
-// A steer can interrupt an entire batch before its first receipt. A read,
-// timer or compensating release cannot establish a missing input effect.
-fn effect(op: &AtomOp) -> Option<&'static str> {
-    match op {
-        AtomOp::PointerDown { .. }
-        | AtomOp::PointerMove { .. }
-        | AtomOp::Wheel { .. }
-        | AtomOp::KeyDown { .. } => Some("input"),
-        AtomOp::PointerUp { .. } | AtomOp::KeyUp { .. } => Some("release"),
-        other if crate::task_context::is_read_only_atom(other) => None,
-        other => Some(other.op_name()),
-    }
+// A stopped modifier hold is released by emergency_stop. A subsequent cursor
+// move supersedes transient position only, never a press, click or text input.
+fn cursor_replaced(pending: &[AtomOp], received: &[AtomOp]) -> bool {
+    use omni_cua_protocol::KeyCode;
+    let [AtomOp::PointerMove { pointer_id, .. }] = received else {
+        return false;
+    };
+    let Some((
+        AtomOp::PointerMove {
+            pointer_id: old, ..
+        },
+        modifiers,
+    )) = pending.split_last()
+    else {
+        return false;
+    };
+    !modifiers.is_empty()
+        && old == pointer_id
+        && modifiers.iter().all(|op| {
+            matches!(
+                op,
+                AtomOp::KeyDown {
+                    key: KeyCode::Primary
+                        | KeyCode::Meta
+                        | KeyCode::Ctrl
+                        | KeyCode::Alt
+                        | KeyCode::Shift
+                }
+            )
+        })
 }
 
 fn paired_input(atoms: &[AtomOp]) -> bool {
@@ -273,7 +322,7 @@ pub(crate) async fn acknowledged_frame(
 ) -> Option<(u64, Arc<[u8]>)> {
     // Non-visual operations may still report intermediate frames for observation.
     // Only the later boundary is eligible to establish an effect.
-    if ctx.completion.write.as_ref()?.needs_image {
+    if ctx.completion.write.as_ref()?.required == Evidence::Image {
         ctx.last_frame_seq = seq;
     }
     if let Some((known, bytes)) = &ctx.completion.latest
