@@ -781,3 +781,72 @@ async fn native_invalid_argument_shape_never_injects_a_stroke() {
     assert!(dev.received.lock().unwrap().is_empty());
     assert!(requests[1].to_string().contains("executed"));
 }
+
+// E2E-01/14. A read-only instruction should never require guessing which operations send input.
+#[tokio::test]
+async fn native_descriptions_distinguish_device_input_from_observation() {
+    let device = MockRemoteDevice::new();
+    let goal = "Inspect the screen without changing the device";
+    let (out, requests) = run_with_check(
+        1,
+        device.clone(),
+        goal,
+        vec![reply(done())],
+        true,
+        "deepseek",
+    )
+    .await;
+    assert_terminal(&out, "task_completed");
+    assert!(device.received.lock().unwrap().is_empty());
+    let msg = &requests[0]["messages"];
+    assert_eq!(msg[2]["content"], goal);
+    assert!(msg[0]["content"].as_str().unwrap().contains("read-only"));
+    let tools = requests[0]["tools"].as_array().unwrap();
+    for tool in tools {
+        let name = tool["function"]["name"].as_str().unwrap();
+        let prefix = match name {
+            "get_current_screen" | "read_skill" | "scan_device" | "scan_apps" | "list_displays"
+            | "locate_app_display" | "get_foreground_app" | "clipboard_get" => "Read-only.",
+            "propose_completion" => "Completion.",
+            "sleep" => "Timing.",
+            _ => "Device input.",
+        };
+        assert!(
+            tool["function"]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with(prefix),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_query_empty_success_is_visible_to_read_only_verifier() {
+    let device = MockRemoteDevice::new();
+    let query = call("q", "scan_apps", json!({"query":"absent"}));
+    let report = call(
+        "v",
+        "report_verification",
+        json!({"frame_seq":1,"verdict":"verified","observation":"no matches"}),
+    );
+    let (out, requests) = run(
+        device.clone(),
+        "List installed applications matching absent",
+        vec![reply(query), reply(done()), reply(report)],
+        true,
+        "deepseek",
+    )
+    .await;
+    assert_terminal(&out, "task_completed");
+    assert!(device.received.lock().unwrap().is_empty());
+    let parts = requests[2]["messages"][2]["content"].as_array().unwrap();
+    let text = parts.iter().find_map(|p| p["text"].as_str()).unwrap();
+    let facts: Value = serde_json::from_str(text).unwrap();
+    let read = &facts["confirmed_queries"][0];
+    assert_eq!(read["name"], "scan_apps");
+    assert_eq!(read["result"]["profile"]["installed_apps"], json!([]));
+    assert_eq!(read["ok"], true);
+    assert_eq!(read["args"]["query"], "absent");
+    assert_eq!(read["returned_app_count"], 0);
+}
