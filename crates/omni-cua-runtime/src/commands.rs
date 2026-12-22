@@ -144,8 +144,24 @@ fn parse_atom(value: Value) -> Result<AtomOp, &'static str> {
     if let AtomOp::OsOpen { target } = &atom {
         use omni_cua_protocol::OpenTarget;
         let (OpenTarget::Url(value) | OpenTarget::AppId(value)) = target;
-        if value.trim().is_empty() {
-            return Err("empty open target");
+        if value.trim().is_empty()
+            || value.trim_start().starts_with('-')
+            || value.chars().any(char::is_control)
+        {
+            return Err("invalid open target");
+        }
+        if let OpenTarget::Url(raw) = target {
+            let trimmed = raw.trim();
+            let url = reqwest::Url::parse(trimmed).map_err(|_| "invalid URL")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.has_host()
+                || !trimmed.split_once("://").is_some_and(|(scheme, rest)| {
+                    scheme.eq_ignore_ascii_case(url.scheme())
+                        && !rest.starts_with(['/', '\\', '?', '#'])
+                })
+            {
+                return Err("expected an absolute HTTP or HTTPS URL");
+            }
         }
     }
     Ok(atom)

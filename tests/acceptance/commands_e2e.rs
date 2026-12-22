@@ -334,6 +334,43 @@ async fn e2e_17_raw_batch_covers_every_wire_atom_with_matching_receipts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_01_invalid_launch_target_rejects_the_whole_batch_before_dispatch() {
+    let dev = MockRemoteDevice::new();
+    let session =
+        Session::attach(build_external_device_router(dev.clone()), Fault::default()).await;
+    for (kind, value) in [
+        ("url", "not a url"),
+        ("url", "https://"),
+        ("url", "https://exa\nmple.org"),
+        ("app_id", "--version"),
+        ("app_id", "app\u{0}id"),
+    ] {
+        let body = json!({"atoms":[{"op":"clipboard_set","text":"unchanged"},{"op":"os_open","target":{"kind":kind,"value":value}}]});
+        let execution = cli(&session.url, "atoms", body.clone());
+        assert!(
+            !execution.status.success(),
+            "{kind} unexpectedly dispatched"
+        );
+        assert!(dev.received.lock().unwrap().is_empty());
+        assert!(
+            !run(
+                &["--emit", "tool", "execute_atoms", "--json-stdin"],
+                &body.to_string()
+            )
+            .status
+            .success()
+        );
+    }
+    let good = cli(
+        &session.url,
+        "open",
+        json!({"target":{"kind":"url","value":"https://example.org/path"}}),
+    );
+    assert_eq!(read_json(&good)["receipts"][0]["op"], "os_open");
+    assert_eq!(dev.executed_ops.lock().unwrap().as_slice(), ["os_open"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_13_stop_cancels_direct_input_and_prevents_late_success() {
     let dev = MockRemoteDevice::with_block_atoms(true);
     let session =
