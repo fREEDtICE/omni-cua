@@ -302,6 +302,17 @@ fn completion_requires_frames_and_matching_successful_receipts() {
 }
 
 #[test]
+fn e2e_16_18_replay_anonymized_ui_observations_with_misleading_final_values() {
+    use serde_json::json;
+    // E2E-16 reached the requested value, but required three gestures.
+    let observed = json!({"starts":3,"ends":3,"initial":63,"typed":true,"nameMatches":true,
+        "percent":80,"values":[55,40,63,80],"cancelled":false});
+    assert!(!smooth_drag(&observed));
+    // E2E-18 delivered only the same start and end point to the canvas.
+    assert!(!circle(&[[756.0, 392.8], [756.0, 392.8]]));
+}
+
+#[test]
 fn e2e_16_rejects_a_jump_wrong_text_or_interrupted_drag() {
     use serde_json::json;
     let form = json!({"starts":1,"ends":1,"initial":20,"typed":true,"nameMatches":true,

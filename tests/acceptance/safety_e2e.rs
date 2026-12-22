@@ -190,6 +190,33 @@ fn done() -> String {
     json!({"done":true,"summary":"ready"}).to_string()
 }
 
+// E2E-01 and 16 field failures. Even the valid prefix of a malformed batch
+// must stay on the model side of the device boundary.
+#[tokio::test]
+async fn e2e_01_16_invalid_multi_character_keys_do_not_execute_a_partial_batch() {
+    for key in ["end", "home"] {
+        let dev = MockRemoteDevice::new();
+        let mut session = Session::new(dev.clone(), Fault::default()).await;
+        let task = session.task("use a shortcut", 4000);
+        let batch = json!({"atoms":[
+            {"op":"key_down","key":"primary"},
+            {"op":"key_down","key":{"char":key}},
+            {"op":"key_up","key":{"char":key}},
+            {"op":"key_up","key":"primary"}
+        ]});
+        session.turn().await.1.send(batch.to_string()).unwrap();
+        let events = assert_terminal(&task.await.unwrap(), "task_failed");
+        assert!(
+            events.last().unwrap()["reason"]
+                .as_str()
+                .unwrap()
+                .contains("malformed action")
+        );
+        assert!(dev.received.lock().unwrap().is_empty());
+        assert_eq!(session.status().await["completed_tasks"], 0);
+    }
+}
+
 #[tokio::test]
 async fn e2e_08_sse_scrubs_actions_and_completion_without_changing_device_input() {
     let dev = MockRemoteDevice::new();

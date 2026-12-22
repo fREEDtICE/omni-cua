@@ -59,6 +59,10 @@ path = "../../tests/failpoints/main.rs"
 name = "acceptance_blackbox"
 path = "../../tests/acceptance/blackbox_smoke.rs"
 
+[[example]]
+name = "probe_tools"
+required-features = ["live-model"]
+
 [lints.rust]
 unsafe_code = "forbid"
 

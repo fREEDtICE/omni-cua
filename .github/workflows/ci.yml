@@ -53,6 +53,8 @@ jobs:
           cargo clippy -p omni-cua-harness-tests --features live-device,live-model --tests -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features user-e2e --tests -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features live-model --tests -- -D warnings
+          cargo clippy -p omni-cua-harness-tests --features live-model --example probe_tools -- -D warnings
+          cargo test -p omni-cua-harness-tests --features live-model --example probe_tools
 
       - name: Enforce architectural boundaries, affected-crates & unified anti-bloat guard
         run: |
