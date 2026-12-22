@@ -1,3 +1,5 @@
+mod command_cli;
+
 use omni_cua_failpoints::failpoints_enabled;
 use omni_cua_protocol::{AtomOp, ModelProvider, PROTOCOL_VERSION};
 use omni_cua_runtime::{
@@ -22,8 +24,11 @@ fn main() -> ExitCode {
         Some("--validate-model-config") => validate_model_config_cmd(args.get(1)),
         Some("serve") => serve_cmd(&args[1..]),
         Some("mcp") => mcp_cmd(&args[1..]),
+        Some("commands" | "skill" | "--emit" | "--session") => command_cli::run(&args),
         Some("--help") | Some("-h") | None => {
             println!("omni-cua — Cross-platform Computer Use core runtime");
+            println!("Commands: omni-cua commands | skill NAME | --emit COMMAND [--json-stdin]");
+            println!("Execute: omni-cua --session ID [--server URL] COMMAND [--json-stdin]");
             println!(
                 "Usage: omni-cua [--version | --check-contract | --redact-stdin | \
                  --validate-model-config <toml> | serve [--bind <addr>] | mcp | --help]"

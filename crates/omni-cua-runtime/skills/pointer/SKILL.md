@@ -1,0 +1,18 @@
+---
+name: pointer
+description: Point, click, scroll or draw along a sampled path on the current display.
+---
+
+Use coordinates from the latest image on the active display, normalized to 0–1 from the top left. Choose points from the task and the image. After a dialog closes or the display changes, inspect the new image before choosing another target.
+
+- `pointer move` and `pointer click` take x and y. `pointer wheel` takes integer dx and dy.
+- `pointer drag` takes from and to pairs. `pointer pinch` takes two pairs at each end. Use duration_ms in multiples of 10 from 10 to 30000.
+- `pointer path` takes at least two ordered points and duration_ms. A positive duration must allow at least one millisecond per segment. Zero requests no delays. The path is a single press and release.
+- `pointer down` and `pointer up` take button and optional pointer_id. Use `--emit` to generate fragments. Pair them in one `atoms` batch for execution.
+
+```sh
+omni-cua --session "$SESSION" pointer drag --from 0.2,0.5 --to 0.8,0.5 --duration-ms 500
+omni-cua --emit pointer path --points '[[0.1,0.2],[0.3,0.5],[0.6,0.4]]' --duration-ms 80
+```
+
+An invalid point rejects the entire batch. Check the post-action screen for the requested result. A final position alone cannot verify smoothness.

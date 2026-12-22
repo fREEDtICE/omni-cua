@@ -29,6 +29,7 @@ pub(crate) struct MockRemoteDevice {
     pub(crate) atom_started: Arc<Notify>,
     pub(crate) atom_release: Arc<Notify>,
     pub(crate) received: Arc<Mutex<Vec<Value>>>,
+    pub(crate) scans: Arc<Mutex<Vec<Value>>>,
     pub(crate) executed_ops: Arc<Mutex<Vec<String>>>,
     pub(crate) png_frame: Option<fn(u64) -> Option<String>>,
     pub(crate) clipboard_read: Option<&'static str>,
@@ -50,6 +51,7 @@ impl MockRemoteDevice {
             atom_started: Arc::new(Notify::new()),
             atom_release: Arc::new(Notify::new()),
             received: Arc::default(),
+            scans: Arc::default(),
             executed_ops: Arc::new(Mutex::new(Vec::new())),
             png_frame: None,
             clipboard_read: None,
@@ -66,6 +68,7 @@ impl MockRemoteDevice {
 
 pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
     let dev_stop = dev.clone();
+    let scans = dev.scans.clone();
     let dev_atoms = dev.clone();
     let dev_frames = dev.clone();
     Router::new()
@@ -86,7 +89,9 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
         )
         .route(
             "/node/v1/sessions/{id}/scan",
-            post(|| async {
+            post(move |Json(body): Json<Value>| {
+                scans.lock().unwrap().push(body);
+                async {
                 Json(json!({
                     "profile": {
                         "os": "macos",
@@ -102,6 +107,7 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                         "installed_apps": []
                     }
                 }))
+                }
             }),
         )
         .route(

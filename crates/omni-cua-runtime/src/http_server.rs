@@ -269,7 +269,10 @@ pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
         .route("/v1/sessions/{id}/steer", post(steer_session_handler))
         .route("/v1/sessions/{id}/stop", post(stop_session_handler))
         .route("/v1/sessions/{id}/status", get(status_session_handler))
-        .route("/v1/sessions/{id}/scan", get(scan_session_handler))
+        .route(
+            "/v1/sessions/{id}/scan",
+            get(scan_session_handler).post(scan_with_request),
+        )
         .route("/v1/sessions/{id}/displays", get(list_displays_handler))
         .route("/v1/sessions/{id}/display", post(select_display_handler))
         .route("/v1/sessions/{id}/atoms", post(execute_atoms_handler))
@@ -487,16 +490,28 @@ async fn status_session_handler(State(state): State<ApiState>, Path(id): Path<St
 }
 
 async fn scan_session_handler(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+    scan_with_request(
+        State(state),
+        Path(id),
+        Json(ScanRequest {
+            include_installed_apps: true,
+            app_query: None,
+        }),
+    )
+    .await
+}
+
+async fn scan_with_request(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<ScanRequest>,
+) -> Response {
     let Some(session) = lookup_session(&state, &id).await else {
         return error_response(
             StatusCode::NOT_FOUND,
             AtomErrorCode::InternalError,
             format!("session '{id}' not found"),
         );
-    };
-    let req = ScanRequest {
-        include_installed_apps: true,
-        app_query: None,
     };
     match session.scan(req).await {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
@@ -621,6 +636,7 @@ fn device_error_response(err: &DeviceNodeError) -> Response {
         DeviceNodeError::ActionFailed(ActionExecError::Driver { code, message }) => {
             let status = match code {
                 AtomErrorCode::AppNotFound => StatusCode::NOT_FOUND,
+                AtomErrorCode::Cancelled => StatusCode::CONFLICT,
                 AtomErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
                 AtomErrorCode::InvalidCoordinate => StatusCode::BAD_REQUEST,
                 AtomErrorCode::UnsupportedOnPlatform => StatusCode::NOT_IMPLEMENTED,

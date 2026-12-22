@@ -110,6 +110,54 @@ impl AtomComposer {
         ops
     }
 
+    /// One uninterrupted stroke along caller-supplied normalized points. Distribute
+    /// integer millisecond remainders without adding a second interpolation pass.
+    pub fn draw_path(
+        points: &[(NormalizedCoord, NormalizedCoord)],
+        duration_ms: u32,
+    ) -> Result<Vec<AtomOp>, &'static str> {
+        let Some((&start, tail)) = points.split_first() else {
+            return Err("path requires at least two points");
+        };
+        let segments = u32::try_from(tail.len()).map_err(|_| "path too long")?;
+        if segments == 0
+            || duration_ms > MAX_GESTURE_DURATION_MS
+            || (duration_ms != 0 && duration_ms < segments)
+        {
+            return Err(
+                "path requires two or more points and 0 or 1..=30000 ms with at least 1 ms per segment",
+            );
+        }
+        let move_to = |(x, y): (NormalizedCoord, NormalizedCoord)| AtomOp::PointerMove {
+            x: x.get(),
+            y: y.get(),
+            pointer_id: 0,
+        };
+        let mut ops = vec![
+            move_to(start),
+            AtomOp::PointerDown {
+                button: PointerButton::Left,
+                pointer_id: 0,
+            },
+        ];
+        let mut carry = 0;
+        for &point in tail {
+            if duration_ms != 0 {
+                carry += duration_ms;
+                ops.push(AtomOp::Sleep {
+                    ms: carry / segments,
+                });
+                carry %= segments;
+            }
+            ops.push(move_to(point));
+        }
+        ops.push(AtomOp::PointerUp {
+            button: PointerButton::Left,
+            pointer_id: 0,
+        });
+        Ok(ops)
+    }
+
     /// Deterministic two-finger pinch gesture (`pointer_id = 0` and `pointer_id = 1`, clamped to `MAX_GESTURE_DURATION_MS`).
     pub fn pinch(
         finger0_start: (NormalizedCoord, NormalizedCoord),

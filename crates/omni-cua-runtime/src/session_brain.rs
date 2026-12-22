@@ -209,11 +209,23 @@ impl SessionBrain {
         if *self.closed_tx.borrow() {
             return Err(Self::session_closed_err());
         }
+        // Direct HTTP, CLI and MCP writes share the same slot as managed tasks.
+        // The managed loop already owns the slot and calls DeviceNode directly.
+        let _slot = self.try_acquire_task_slot().ok_or_else(|| {
+            DeviceNodeError::ActionFailed(ActionExecError::Driver {
+                code: AtomErrorCode::Cancelled,
+                message: "session already has active input".to_string(),
+            })
+        })?;
+        let (_tx, mut cancel_rx) = self.create_cancel_channel();
+        let _cancel_guard = ActiveCancelGuard {
+            slot: &self.active_cancels,
+        };
         let mut closed_rx = self.closed_tx.subscribe();
         tokio::select! {
             biased;
-            _ = wait_single_cancel(&mut closed_rx) => {
-                let _ = self.device.emergency_stop().await;
+            _ = crate::frame_wait::wait_cancelled(&mut cancel_rx, &mut closed_rx) => {
+                // Both stop and shutdown independently dispatch emergency_stop.
                 Err(DeviceNodeError::ActionFailed(ActionExecError::EmergencyStopped))
             }
             res = self.device.execute_atoms(batch) => res,
