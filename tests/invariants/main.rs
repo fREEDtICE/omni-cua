@@ -204,6 +204,20 @@ proptest! {
             AtomComposer::paste_text("你好 omni-cua 测试 123"),
         ];
 
+        for (idx, button, ms) in [
+            (0, PointerButton::Left, 30),
+            (2, PointerButton::Right, 30),
+            (3, PointerButton::Touch, duration_ms),
+        ] {
+            let expected = [
+                AtomOp::PointerMove { x: x0.get(), y: y0.get(), pointer_id: 0 },
+                AtomOp::PointerDown { button, pointer_id: 0 },
+                AtomOp::Sleep { ms },
+                AtomOp::PointerUp { button, pointer_id: 0 },
+            ];
+            prop_assert_eq!(batches[idx].as_slice(), expected.as_slice());
+        }
+
         for batch in batches {
             let mut state = ActiveState::new();
             for op in &batch {

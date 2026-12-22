@@ -11,22 +11,7 @@ pub struct AtomComposer;
 
 impl AtomComposer {
     pub fn click(x: NormalizedCoord, y: NormalizedCoord) -> Vec<AtomOp> {
-        vec![
-            AtomOp::PointerMove {
-                x: x.get(),
-                y: y.get(),
-                pointer_id: 0,
-            },
-            AtomOp::PointerDown {
-                button: PointerButton::Left,
-                pointer_id: 0,
-            },
-            AtomOp::Sleep { ms: 30 },
-            AtomOp::PointerUp {
-                button: PointerButton::Left,
-                pointer_id: 0,
-            },
-        ]
+        Self::press_at(x, y, PointerButton::Left, 30)
     }
 
     pub fn double_click(x: NormalizedCoord, y: NormalizedCoord) -> Vec<AtomOp> {
@@ -37,25 +22,19 @@ impl AtomComposer {
     }
 
     pub fn right_click(x: NormalizedCoord, y: NormalizedCoord) -> Vec<AtomOp> {
-        vec![
-            AtomOp::PointerMove {
-                x: x.get(),
-                y: y.get(),
-                pointer_id: 0,
-            },
-            AtomOp::PointerDown {
-                button: PointerButton::Right,
-                pointer_id: 0,
-            },
-            AtomOp::Sleep { ms: 30 },
-            AtomOp::PointerUp {
-                button: PointerButton::Right,
-                pointer_id: 0,
-            },
-        ]
+        Self::press_at(x, y, PointerButton::Right, 30)
     }
 
     pub fn long_press(x: NormalizedCoord, y: NormalizedCoord, hold_ms: u32) -> Vec<AtomOp> {
+        Self::press_at(x, y, PointerButton::Touch, hold_ms)
+    }
+
+    fn press_at(
+        x: NormalizedCoord,
+        y: NormalizedCoord,
+        button: PointerButton,
+        hold_ms: u32,
+    ) -> Vec<AtomOp> {
         vec![
             AtomOp::PointerMove {
                 x: x.get(),
@@ -63,12 +42,12 @@ impl AtomComposer {
                 pointer_id: 0,
             },
             AtomOp::PointerDown {
-                button: PointerButton::Touch,
+                button,
                 pointer_id: 0,
             },
             AtomOp::Sleep { ms: hold_ms },
             AtomOp::PointerUp {
-                button: PointerButton::Touch,
+                button,
                 pointer_id: 0,
             },
         ]
