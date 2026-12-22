@@ -9,6 +9,26 @@ pub const MAX_GESTURE_DURATION_MS: u32 = 30_000;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AtomComposer;
 
+type Point = (NormalizedCoord, NormalizedCoord);
+
+fn move_to(pointer_id: u8, (x, y): Point) -> AtomOp {
+    AtomOp::PointerMove {
+        x: x.get(),
+        y: y.get(),
+        pointer_id,
+    }
+}
+
+fn interpolate(pointer_id: u8, start: Point, end: Point, t: f32) -> AtomOp {
+    let axis =
+        |a: NormalizedCoord, b: NormalizedCoord| (a.get() + (b.get() - a.get()) * t).clamp(0., 1.);
+    AtomOp::PointerMove {
+        x: axis(start.0, end.0),
+        y: axis(start.1, end.1),
+        pointer_id,
+    }
+}
+
 impl AtomComposer {
     pub fn click(x: NormalizedCoord, y: NormalizedCoord) -> Vec<AtomOp> {
         Self::press_at(x, y, PointerButton::Left, 30)
@@ -36,11 +56,7 @@ impl AtomComposer {
         hold_ms: u32,
     ) -> Vec<AtomOp> {
         vec![
-            AtomOp::PointerMove {
-                x: x.get(),
-                y: y.get(),
-                pointer_id: 0,
-            },
+            move_to(0, (x, y)),
             AtomOp::PointerDown {
                 button,
                 pointer_id: 0,
@@ -62,24 +78,14 @@ impl AtomComposer {
     ) -> Vec<AtomOp> {
         let steps = (duration_ms.min(MAX_GESTURE_DURATION_MS) / 10).max(1);
         let mut ops = Vec::with_capacity(usize::try_from(steps).unwrap_or(1) * 2 + 3);
-        ops.push(AtomOp::PointerMove {
-            x: start.0.get(),
-            y: start.1.get(),
-            pointer_id: 0,
-        });
+        ops.push(move_to(0, start));
         ops.push(AtomOp::PointerDown {
             button,
             pointer_id: 0,
         });
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
-            let x = (start.0.get() + (end.0.get() - start.0.get()) * t).clamp(0.0, 1.0);
-            let y = (start.1.get() + (end.1.get() - start.1.get()) * t).clamp(0.0, 1.0);
-            ops.push(AtomOp::PointerMove {
-                x,
-                y,
-                pointer_id: 0,
-            });
+            ops.push(interpolate(0, start, end, t));
             ops.push(AtomOp::Sleep { ms: 10 });
         }
         ops.push(AtomOp::PointerUp {
@@ -139,13 +145,8 @@ impl AtomComposer {
                 "path requires two or more points and 0 or 1..=30000 ms with at least 1 ms per segment",
             );
         }
-        let move_to = |(x, y): (NormalizedCoord, NormalizedCoord)| AtomOp::PointerMove {
-            x: x.get(),
-            y: y.get(),
-            pointer_id: 0,
-        };
         let mut ops = vec![
-            move_to(start),
+            move_to(0, start),
             AtomOp::PointerDown {
                 button: PointerButton::Left,
                 pointer_id: 0,
@@ -160,7 +161,7 @@ impl AtomComposer {
                 });
                 carry %= segments;
             }
-            ops.push(move_to(point));
+            ops.push(move_to(0, point));
         }
         ops.push(AtomOp::PointerUp {
             button: PointerButton::Left,
@@ -179,16 +180,8 @@ impl AtomComposer {
     ) -> Vec<AtomOp> {
         let steps = (duration_ms.min(MAX_GESTURE_DURATION_MS) / 10).max(1);
         let mut ops = Vec::with_capacity(usize::try_from(steps).unwrap_or(1) * 3 + 6);
-        ops.push(AtomOp::PointerMove {
-            x: finger0_start.0.get(),
-            y: finger0_start.1.get(),
-            pointer_id: 0,
-        });
-        ops.push(AtomOp::PointerMove {
-            x: finger1_start.0.get(),
-            y: finger1_start.1.get(),
-            pointer_id: 1,
-        });
+        ops.push(move_to(0, finger0_start));
+        ops.push(move_to(1, finger1_start));
         ops.push(AtomOp::PointerDown {
             button: PointerButton::Touch,
             pointer_id: 0,
@@ -199,24 +192,8 @@ impl AtomComposer {
         });
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
-            let x0 = (finger0_start.0.get() + (finger0_end.0.get() - finger0_start.0.get()) * t)
-                .clamp(0.0, 1.0);
-            let y0 = (finger0_start.1.get() + (finger0_end.1.get() - finger0_start.1.get()) * t)
-                .clamp(0.0, 1.0);
-            let x1 = (finger1_start.0.get() + (finger1_end.0.get() - finger1_start.0.get()) * t)
-                .clamp(0.0, 1.0);
-            let y1 = (finger1_start.1.get() + (finger1_end.1.get() - finger1_start.1.get()) * t)
-                .clamp(0.0, 1.0);
-            ops.push(AtomOp::PointerMove {
-                x: x0,
-                y: y0,
-                pointer_id: 0,
-            });
-            ops.push(AtomOp::PointerMove {
-                x: x1,
-                y: y1,
-                pointer_id: 1,
-            });
+            ops.push(interpolate(0, finger0_start, finger0_end, t));
+            ops.push(interpolate(1, finger1_start, finger1_end, t));
             ops.push(AtomOp::Sleep { ms: 10 });
         }
         ops.push(AtomOp::PointerUp {
