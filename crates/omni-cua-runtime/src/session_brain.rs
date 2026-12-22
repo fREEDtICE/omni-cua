@@ -190,6 +190,18 @@ impl SessionBrain {
         }
     }
 
+    pub(crate) async fn locate_app_display(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<String>, DeviceNodeError> {
+        let mut closed_rx = self.closed_tx.subscribe();
+        tokio::select! {
+            biased;
+            _=wait_single_cancel(&mut closed_rx)=>Err(Self::session_closed_err()),
+            result=self.device.locate_app_display(Some(app_id))=>result,
+        }
+    }
+
     pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
         if *self.closed_tx.borrow() {
             return Err(Self::session_closed_err());

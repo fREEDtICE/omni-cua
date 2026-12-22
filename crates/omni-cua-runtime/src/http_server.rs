@@ -274,6 +274,10 @@ pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
             get(scan_session_handler).post(scan_with_request),
         )
         .route("/v1/sessions/{id}/displays", get(list_displays_handler))
+        .route(
+            "/v1/sessions/{id}/locate-display",
+            post(locate_display_handler),
+        )
         .route("/v1/sessions/{id}/display", post(select_display_handler))
         .route("/v1/sessions/{id}/atoms", post(execute_atoms_handler))
         .with_state(state)
@@ -533,6 +537,32 @@ async fn list_displays_handler(State(state): State<ApiState>, Path(id): Path<Str
             Json(serde_json::json!({ "displays": displays })),
         )
             .into_response(),
+        Err(err) => device_error_response(&err),
+    }
+}
+
+async fn locate_display_handler(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::NodeLocateDisplayRequest>,
+) -> Response {
+    let Some(session) = lookup_session(&state, &id).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' not found"),
+        );
+    };
+    let app_id = req.app_id.as_deref().unwrap_or_default();
+    if let Err(reason) = crate::commands::validate_app_id(app_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            AtomErrorCode::InternalError,
+            reason.to_owned(),
+        );
+    }
+    match session.locate_app_display(app_id).await {
+        Ok(display_id) => Json(crate::NodeLocateDisplayResponse { display_id }).into_response(),
         Err(err) => device_error_response(&err),
     }
 }

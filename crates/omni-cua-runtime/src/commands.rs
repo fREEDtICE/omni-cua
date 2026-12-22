@@ -18,6 +18,17 @@ pub struct Command {
 }
 
 macro_rules! builtin {
+    ($name:ident, $cli:literal, $example:tt => $result:literal) => {
+        Command {
+            name: stringify!($name),
+            cli: $cli,
+            skill: "device",
+            example: json!($example),
+            kind: "observation",
+            read_only: true,
+            result: $result,
+        }
+    };
     ($name:ident, $cli:literal, $skill:ident, $example:tt) => {
         Command {
             name: stringify!($name),
@@ -54,6 +65,9 @@ pub fn commands() -> Vec<Command> {
         builtin!(clipboard_get, "clipboard get", clipboard, {}),
         builtin!(clipboard_set,"clipboard set",clipboard,{"text":"hello"}),
         builtin!(scan_device, "device scan", device, {}),
+        builtin!(list_displays, "device displays", {} => "displays"),
+        builtin!(get_foreground_app, "device foreground", {} => "foreground"),
+        builtin!(locate_app_display, "device locate", {"app_id":"com.apple.calculator"} => "display_id"),
         builtin!(scan_apps,"device apps",device,{"query":"calculator"}),
         builtin!(os_open,"open",launch,{"target":{"kind":"app_id","value":"com.apple.calculator"}}),
         builtin!(sleep,"wait",timing,{"ms":100}),
@@ -167,23 +181,52 @@ fn parse_atom(value: Value) -> Result<AtomOp, &'static str> {
     Ok(atom)
 }
 
-#[derive(Serialize)]
-pub struct CommandPlan {
-    atoms: Vec<AtomOp>,
-    #[serde(skip)]
-    scan: Option<omni_cua_protocol::ScanRequest>,
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "name",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum Observation {
+    ListDisplays {},
+    GetForegroundApp {},
+    LocateAppDisplay { app_id: String },
 }
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Plan {
+    Batch {
+        atoms: Vec<AtomOp>,
+        #[serde(skip)]
+        scan: Option<omni_cua_protocol::ScanRequest>,
+    },
+    Observe(Observation),
+}
+
+#[derive(Serialize)]
+pub struct CommandPlan(Plan);
 
 impl std::fmt::Debug for CommandPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CommandPlan")
-            .field("atom_count", &self.atoms.len())
-            .finish_non_exhaustive()
+        f.debug_struct("CommandPlan").finish_non_exhaustive()
     }
 }
 
 pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str> {
     let obj = args.as_object_mut().ok_or("expected an argument object")?;
+    if commands()
+        .iter()
+        .any(|c| c.name == name && c.kind == "observation")
+    {
+        let query = serde_json::from_value(json!({"name":name,"args":args}))
+            .map_err(|_| "invalid device query")?;
+        if let Observation::LocateAppDisplay { app_id } = &query {
+            validate_app_id(app_id)?;
+        }
+        return Ok(CommandPlan(Plan::Observe(query)));
+    }
     let atoms = if AtomOp::ALL_OP_NAMES.contains(&name) {
         if obj.insert("op".into(), json!(name)).is_some() {
             return Err("op is fixed by the command");
@@ -232,7 +275,14 @@ pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str>
         ("scan_device", _) => Some(omni_cua_protocol::ScanRequest::default()),
         _ => None,
     };
-    Ok(CommandPlan { atoms, scan })
+    Ok(CommandPlan(Plan::Batch { atoms, scan }))
+}
+
+pub(crate) fn validate_app_id(id: &str) -> Result<(), &'static str> {
+    if id.trim().is_empty() || id.chars().any(char::is_control) {
+        return Err("expected a nonempty application ID");
+    }
+    Ok(())
 }
 
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -269,9 +319,7 @@ fn validate_execution(atoms: &[AtomOp]) -> Result<(), &'static str> {
 /// Submit a compiled batch to an explicitly selected Runtime. No tool argument can
 /// supply a host or a session. Only the --emit form can leave a Down unpaired.
 pub async fn submit(server: &str, session: &str, plan: CommandPlan) -> Result<Value, &'static str> {
-    let CommandPlan { atoms, scan } = plan;
-    validate_execution(&atoms)?;
-    let mut url = reqwest::Url::parse(server).map_err(|_| "invalid server URL")?;
+    let url = reqwest::Url::parse(server).map_err(|_| "invalid server URL")?;
     if session.is_empty()
         || !session
             .bytes()
@@ -289,20 +337,34 @@ pub async fn submit(server: &str, session: &str, plan: CommandPlan) -> Result<Va
     {
         return Err("use HTTPS or loopback HTTP with an origin URL");
     }
-    let path = if scan.is_some() { "scan" } else { "atoms" };
-    url.set_path(&format!("/v1/sessions/{session}/{path}"));
+    let endpoint = |path: &str| {
+        let mut resource = url.clone();
+        resource.set_path(&format!("/v1/sessions/{session}/{path}"));
+        resource
+    };
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(COMMAND_TIMEOUT)
         .build()
         .map_err(|_| "cannot initialize client")?;
-    let request = client.post(url);
-    let request = match &scan {
-        Some(body) => request.json(body),
-        None => request.json(&crate::NodeAtomsRequest {
-            atoms: atoms.clone(),
-        }),
+    let request = match &plan.0 {
+        Plan::Observe(Observation::ListDisplays {}) => client.get(endpoint("displays")),
+        Plan::Observe(Observation::GetForegroundApp {}) => client
+            .post(endpoint("scan"))
+            .json(&omni_cua_protocol::ScanRequest::default()),
+        Plan::Observe(Observation::LocateAppDisplay { app_id }) => client
+            .post(endpoint("locate-display"))
+            .json(&crate::NodeLocateDisplayRequest {
+                app_id: Some(app_id.clone()),
+            }),
+        Plan::Batch {
+            scan: Some(body), ..
+        } => client.post(endpoint("scan")).json(body),
+        Plan::Batch { scan: None, atoms } => {
+            validate_execution(atoms)?;
+            client.post(endpoint("atoms")).json(&plan)
+        }
     };
     let response = request
         .send()
@@ -314,17 +376,38 @@ pub async fn submit(server: &str, session: &str, plan: CommandPlan) -> Result<Va
         404 => return Err("session or application not found"),
         _ => return Err("runtime rejected the command"),
     }
-    if path == "scan" {
-        let result: omni_cua_protocol::ScanResult =
-            response.json().await.map_err(|_| "invalid scan response")?;
-        return Ok(json!(result));
+    match plan.0 {
+        Plan::Observe(Observation::ListDisplays {}) => {
+            let data: crate::NodeDisplaysResponse =
+                response.json().await.map_err(|_| "invalid display list")?;
+            Ok(json!(data))
+        }
+        Plan::Observe(Observation::LocateAppDisplay { .. }) => {
+            let data: crate::NodeLocateDisplayResponse = response
+                .json()
+                .await
+                .map_err(|_| "invalid display location")?;
+            Ok(json!({"display_id":data.display_id}))
+        }
+        Plan::Observe(Observation::GetForegroundApp {}) => {
+            let data: omni_cua_protocol::ScanResult =
+                response.json().await.map_err(|_| "invalid scan response")?;
+            Ok(json!({"foreground":data.profile.foreground}))
+        }
+        Plan::Batch { scan: Some(_), .. } => {
+            let result: omni_cua_protocol::ScanResult =
+                response.json().await.map_err(|_| "invalid scan response")?;
+            Ok(json!(result))
+        }
+        Plan::Batch { scan: None, atoms } => {
+            let result: crate::NodeAtomsResponse = response
+                .json()
+                .await
+                .map_err(|_| "invalid execution response")?;
+            if !crate::completion::valid_receipts(&atoms, &result.receipts) {
+                return Err("incomplete or failed execution receipts");
+            }
+            Ok(json!(result))
+        }
     }
-    let result: crate::NodeAtomsResponse = response
-        .json()
-        .await
-        .map_err(|_| "invalid execution response")?;
-    if !crate::completion::valid_receipts(&atoms, &result.receipts) {
-        return Err("incomplete or failed execution receipts");
-    }
-    Ok(json!(result))
 }

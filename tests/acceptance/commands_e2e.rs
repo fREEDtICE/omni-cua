@@ -412,3 +412,117 @@ async fn e2e_13_stop_cancels_direct_input_and_prevents_late_success() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("stopped"));
 }
+
+fn observation_node(known: bool) -> axum::Router {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    let main = json!({"id":"primary","origin":[0,0],"is_primary":true,"logical_size":[800,500],"physical_size":[800,500],"scale_factor":1.0,"rotation":0});
+    let second = json!({"id":"left","origin":[-640,0],"is_primary":false,"logical_size":[640,400],"physical_size":[1280,800],"scale_factor":2.0,"rotation":0});
+    let displays = json!({"displays":[main,second]});
+    let foreground = known.then(|| json!({"app_id":"com.example.app","title":"work"}));
+    let profile = json!({"profile":{"os":"macos","display":second,"foreground":foreground,"installed_apps":[]}});
+    Router::new()
+        .route(
+            "/node/v1/sessions",
+            post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    Json(json!({"node_session_id":"screen_test"})),
+                )
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/displays",
+            get(move || {
+                let data = displays.clone();
+                async move { Json(data) }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/scan",
+            post(move |Json(req): Json<Value>| {
+                let data = profile.clone();
+                async move {
+                    assert_eq!(req["include_installed_apps"], false);
+                    Json(data)
+                }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/locate-display",
+            post(move |Json(req): Json<Value>| async move {
+                assert_eq!(req["app_id"], "com.example.app");
+                Json(json!({"display_id":known.then_some("left")}))
+            }),
+        )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_01_16_device_queries_distinguish_active_and_primary_and_preserve_unknown() {
+    for known in [true, false] {
+        let session = Session::attach(observation_node(known), Fault::default()).await;
+        let displays = read_json(&cli(&session.url, "device displays", json!({})));
+        assert_eq!(displays["displays"][0]["is_primary"], true);
+        assert_eq!(displays["displays"][1]["origin"], json!([-640, 0]));
+        assert_eq!(displays["displays"][1]["scale_factor"], 2.0);
+        assert_eq!(
+            read_json(&cli(&session.url, "device scan", json!({})))["profile"]["display"]["id"],
+            "left"
+        );
+        let foreground = read_json(&cli(&session.url, "device foreground", json!({})));
+        let locate = read_json(&cli(
+            &session.url,
+            "device locate",
+            json!({"app_id":"com.example.app"}),
+        ));
+        assert_eq!(
+            foreground,
+            json!({"foreground":known.then(||json!({"app_id":"com.example.app","title":"work"}))})
+        );
+        assert_eq!(locate, json!({"display_id":known.then_some("left")}));
+        for (name, alias, args) in [
+            ("device displays", "list_displays", json!({})),
+            ("device foreground", "get_foreground_app", json!({})),
+            (
+                "device locate",
+                "locate_app_display",
+                json!({"app_id":"com.example.app"}),
+            ),
+        ] {
+            let plan = emit(name, &args);
+            assert_eq!(plan, json!({"name":alias,"args":args}));
+            assert_eq!(plan, emit(&format!("tool {alias}"), &args));
+            assert_eq!(
+                read_json(&cli(&session.url, name, args.clone())),
+                read_json(&cli(&session.url, &format!("tool {alias}"), args))
+            );
+        }
+    }
+}
+
+#[test]
+fn e2e_16_device_queries_accept_only_registered_parameters() {
+    for (command, args) in [
+        ("list_displays", json!({"session":"other"})),
+        ("locate_app_display", json!({"app_id":" "})),
+        ("get_foreground_app", json!({"display_id":"other"})),
+    ] {
+        assert!(
+            !run(
+                &["--emit", "tool", command, "--json-stdin"],
+                &args.to_string()
+            )
+            .status
+            .success()
+        );
+    }
+    assert_eq!(
+        read_json(&run(
+            &["--emit", "device", "locate", "--app-id", "com.example.app"],
+            ""
+        )),
+        json!({"name":"locate_app_display","args":{"app_id":"com.example.app"}})
+    );
+}
