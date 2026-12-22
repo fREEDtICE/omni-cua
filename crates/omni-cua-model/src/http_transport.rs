@@ -1,4 +1,5 @@
 use crate::action_parser::ActionStreamParser;
+use crate::diagnostics::Exchange;
 use crate::{
     ContextConfig, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS, ModelEvent,
     ModelTransport, ModelTransportError, ModelTurnRequest, validate_model_config,
@@ -344,17 +345,36 @@ impl OpenAiCompatibleTransport {
         }
     }
 
+    async fn read_entity(
+        mut response: reqwest::Response,
+        api_key: Option<&str>,
+        trace: &mut Option<Exchange<'_>>,
+    ) -> Result<String, ModelTransportError> {
+        let mut data = Vec::new();
+        while let Some(bytes) = response.chunk().await.map_err(|err| {
+            let clean = Self::scrub_secret(&err.to_string(), api_key);
+            ModelTransportError::StreamAborted(format!("failed reading model response: {clean}"))
+        })? {
+            if let Some(t) = trace {
+                t.chunk(&bytes);
+            }
+            data.extend_from_slice(&bytes);
+        }
+        Ok(String::from_utf8_lossy(&data).into_owned())
+    }
+
     async fn send_request(
         &self,
-        request: &ModelTurnRequest,
+        body: Vec<u8>,
         api_key: Option<&str>,
+        trace: &mut Option<Exchange<'_>>,
     ) -> Result<reqwest::Response, ModelTransportError> {
-        let body = self.build_request_body(request);
         let mut builder = self
             .client
             .post(&self.endpoint_url)
             .timeout(self.request_timeout)
-            .json(&body);
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
         if let Some(secret) = api_key {
             builder = builder.bearer_auth(secret);
         }
@@ -362,15 +382,19 @@ impl OpenAiCompatibleTransport {
             let clean = Self::scrub_secret(&err.to_string(), api_key);
             ModelTransportError::StreamAborted(format!("model HTTP request failed: {clean}"))
         })?;
+        if let Some(t) = trace {
+            t.status = Some(resp.status().as_u16());
+        }
         if !resp.status().is_success() {
             let status = resp.status();
-            let raw_body = resp.text().await.unwrap_or_default();
-            // Redact on the full error body BEFORE truncating so secrets straddling offset 256
-            // can never leak partial fragments into SSE `TaskFailed.reason`.
-            let scrubbed = Self::scrub_secret(&raw_body, api_key);
-            let snippet = scrubbed.chars().take(256).collect::<String>();
+            Self::read_entity(resp, api_key, trace).await?;
+            if let Some(t) = trace {
+                t.outcome = "http_error";
+            }
+            // Untrusted error bodies may encode secrets across unrelated fields.
+            // Only the status can cross the public SSE boundary.
             return Err(ModelTransportError::StreamAborted(format!(
-                "upstream model returned HTTP {status}: {snippet}"
+                "upstream model returned HTTP {status}: [REDACTED]"
             )));
         }
         Ok(resp)
@@ -383,6 +407,7 @@ impl OpenAiCompatibleTransport {
         started_at: Instant,
         api_key: Option<&str>,
         tx: &mpsc::Sender<ModelEvent>,
+        trace: &mut Option<Exchange<'_>>,
     ) -> Result<(), ModelTransportError> {
         let mut parser = ActionStreamParser::new(
             self.config.coord_space,
@@ -407,6 +432,9 @@ impl OpenAiCompatibleTransport {
                 let clean = Self::scrub_secret(&err.to_string(), api_key);
                 ModelTransportError::StreamAborted(format!("model stream read failed: {clean}"))
             })?;
+            if let Some(t) = trace {
+                t.chunk(&chunk);
+            }
             line_buf.extend_from_slice(&chunk);
 
             while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
@@ -462,11 +490,9 @@ impl OpenAiCompatibleTransport {
         started_at: Instant,
         api_key: Option<&str>,
         tx: &mpsc::Sender<ModelEvent>,
+        trace: &mut Option<Exchange<'_>>,
     ) -> Result<(), ModelTransportError> {
-        let body = resp.text().await.map_err(|err| {
-            let clean = Self::scrub_secret(&err.to_string(), api_key);
-            ModelTransportError::StreamAborted(format!("failed reading model response: {clean}"))
-        })?;
+        let body = Self::read_entity(resp, api_key, trace).await?;
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let parsed: ChatCompletionChunk = serde_json::from_str(&body).map_err(|err| {
             ModelTransportError::StreamAborted(format!("malformed model JSON response: {err}"))
@@ -583,14 +609,41 @@ impl ModelTransport for OpenAiCompatibleTransport {
     ) -> Result<(), ModelTransportError> {
         let api_key = self.resolve_api_key()?;
         let started_at = Instant::now();
-        let resp = self.send_request(request, api_key.as_deref()).await?;
+        let body = serde_json::to_vec(&self.build_request_body(request)).map_err(|_| {
+            ModelTransportError::InvalidConfig("model request serialization failed".into())
+        })?;
+        let mut trace = Exchange::begin(&body, api_key.as_deref(), self.config.stream);
+        let resp = self
+            .send_request(body, api_key.as_deref(), &mut trace)
+            .await?;
 
-        if self.config.stream {
-            self.consume_sse_response(resp, request, started_at, api_key.as_deref(), &tx)
-                .await
+        let result = if self.config.stream {
+            self.consume_sse_response(
+                resp,
+                request,
+                started_at,
+                api_key.as_deref(),
+                &tx,
+                &mut trace,
+            )
+            .await
         } else {
-            self.consume_json_response(resp, request, started_at, api_key.as_deref(), &tx)
-                .await
+            self.consume_json_response(
+                resp,
+                request,
+                started_at,
+                api_key.as_deref(),
+                &tx,
+                &mut trace,
+            )
+            .await
+        };
+        if let Some(t) = &mut trace
+            && result.is_ok()
+            && !tx.is_closed()
+        {
+            t.outcome = "complete";
         }
+        result
     }
 }

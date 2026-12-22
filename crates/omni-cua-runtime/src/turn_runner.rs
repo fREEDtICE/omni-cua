@@ -77,8 +77,15 @@ pub(crate) async fn run_single_turn(
     let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
     let transport_bg = Arc::clone(transport);
     let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
-    let mut stream_handle =
-        tokio::spawn(async move { transport_bg.stream_turn(&turn_req, ev_tx).await });
+    let directory = rt
+        .ctx
+        .diagnostics
+        .as_ref()
+        .map(|d| d.turn(rt.ctx.turn_count));
+    let mut stream_handle = tokio::spawn(omni_cua_model::diagnostics::TaskTrace::scope(
+        directory,
+        async move { transport_bg.stream_turn(&turn_req, ev_tx).await },
+    ));
 
     let mut flags = TurnExecFlags::default();
     let mut done_summary: Option<Option<String>> = None;

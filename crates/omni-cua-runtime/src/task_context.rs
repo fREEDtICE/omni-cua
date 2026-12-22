@@ -108,6 +108,7 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) total_steps: u32,
     pub(crate) completion: crate::completion::Completion,
+    pub(crate) diagnostics: Option<omni_cua_model::diagnostics::TaskTrace>,
     pub(crate) turn_count: u32,
     pub(crate) last_frame_seq: u64,
     pub(crate) active_display_id: Option<String>,
@@ -156,6 +157,7 @@ impl<'a> TaskContext<'a> {
             deadline,
             total_steps: 0,
             completion,
+            diagnostics: omni_cua_model::diagnostics::TaskTrace::from_env(),
             turn_count: 0,
             last_frame_seq: 0,
             active_display_id: None,
@@ -283,6 +285,9 @@ impl<'a> TaskContext<'a> {
             return false;
         }
         let event = crate::sse_guard::redact_event(event, &self.exact_secrets);
+        if let Some(trace) = &self.diagnostics {
+            trace.record(self.turn_count, &event, &self.exact_secrets);
+        }
         self.sse_tx.send(event).await.is_ok()
     }
 
@@ -313,6 +318,9 @@ impl<'a> TaskContext<'a> {
             }
         }
         let event = crate::sse_guard::redact_event(event, &self.exact_secrets);
+        if let Some(trace) = &self.diagnostics {
+            trace.record(self.turn_count, &event, &self.exact_secrets);
+        }
         let outcome = event.terminal_outcome();
         let record = match &event {
             SseEvent::TaskCompleted {

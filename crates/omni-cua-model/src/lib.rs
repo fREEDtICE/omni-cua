@@ -3,6 +3,7 @@
 //! Zero dependencies on `omni-cua-capture`, `omni-cua-action`, or OS GUI FFI crates.
 
 mod action_parser;
+pub mod diagnostics;
 pub mod http_transport;
 pub mod redact;
 
