@@ -107,6 +107,7 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) started: Instant,
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) total_steps: u32,
+    pub(crate) completion: crate::completion::Completion,
     pub(crate) turn_count: u32,
     pub(crate) last_frame_seq: u64,
     pub(crate) last_frame_size: (u32, u32),
@@ -143,6 +144,8 @@ impl<'a> TaskContext<'a> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(init.req.timeout_ms.max(1));
         let edge = init.default_edge.max(1);
+        let mut completion = crate::completion::Completion::default();
+        completion.replace_goal(&init.req.goal);
         Self {
             session_id: init.session_id,
             tracer: init.tracer,
@@ -155,6 +158,7 @@ impl<'a> TaskContext<'a> {
             started: now,
             deadline,
             total_steps: 0,
+            completion,
             turn_count: 0,
             last_frame_seq: 0,
             last_frame_size: (edge, edge),
@@ -429,6 +433,11 @@ pub(crate) async fn emit_frame_delta(
             },
         );
     }
+    ctx.completion.latest = memory
+        .turn_images
+        .get(&entry_seq)
+        .filter(|img| !img.bytes.is_empty())
+        .map(|img| (frame.frame_seq, img.bytes.clone()));
     ctx.images_in_context = memory.turn_images.len();
     let perf = if ctx.tracer.is_enabled() {
         ctx.device.latest_frame_perf(frame.frame_seq).await
@@ -511,6 +520,14 @@ pub(crate) async fn handle_batch_result(
 ) -> bool {
     match exec_result {
         Ok(receipts) => {
+            if !crate::completion::valid_receipts(atoms, &receipts) {
+                ctx.fail_and_emit(
+                    AtomErrorCode::InternalError,
+                    "device did not confirm the complete action batch",
+                )
+                .await;
+                return false;
+            }
             let summary = serde_json::to_string(&receipts).unwrap_or_default();
             let macro_tag = raw_macro
                 .map(str::trim)

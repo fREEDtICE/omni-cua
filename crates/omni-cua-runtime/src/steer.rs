@@ -177,10 +177,6 @@ impl SteerHub {
         self.urgent_queue.drain(..).collect()
     }
 
-    pub(crate) fn drain_subgoals(&mut self) -> Vec<String> {
-        self.deferred_subgoals.drain(..).collect()
-    }
-
     pub(crate) fn pending_len(&self) -> usize {
         self.pending_queue.len()
     }
@@ -188,12 +184,29 @@ impl SteerHub {
     /// Single-lock atomic transition at `ModelEvent::Done`: claims the highest-priority pending
     /// work (`urgent` > `subgoals` > `enqueued`), or atomically sets `active = false` so no
     /// concurrent `steer()` can be accepted and then silently dropped during `finish_terminal()`.
-    pub(crate) fn claim_done_transition(&mut self) -> DoneMailboxAction {
+    fn claim_done_transition(
+        &mut self,
+        cancelled: bool,
+        expired: bool,
+        verdict: crate::completion::Verdict,
+    ) -> DoneMailboxAction {
+        if !self.active || self.closed || cancelled {
+            self.deactivate();
+            return DoneMailboxAction::Cancelled;
+        }
+        if expired {
+            self.deactivate();
+            return DoneMailboxAction::Rejected("task exceeded timeout_ms during completion");
+        }
         if !self.urgent_queue.is_empty() {
             return DoneMailboxAction::HasUrgent;
         }
-        if !self.deferred_subgoals.is_empty() {
-            return DoneMailboxAction::Subgoals(self.deferred_subgoals.drain(..).collect());
+        if let Err(reason) = verdict {
+            self.deactivate();
+            return DoneMailboxAction::Rejected(reason);
+        }
+        if let Some(subgoal) = self.deferred_subgoals.pop_front() {
+            return DoneMailboxAction::Subgoal(subgoal);
         }
         if let Some(next_goal) = self.pending_queue.pop_front() {
             return DoneMailboxAction::Enqueued {
@@ -207,8 +220,10 @@ impl SteerHub {
 }
 
 pub(crate) enum DoneMailboxAction {
+    Cancelled,
+    Rejected(&'static str),
     HasUrgent,
-    Subgoals(Vec<String>),
+    Subgoal(String),
     Enqueued { next_goal: String, remaining: usize },
     DeactivatedEmpty,
 }
@@ -335,6 +350,7 @@ pub(crate) async fn apply_urgent_steers(
 
     if let Some(preempt_idx) = last_preempt_idx {
         let reset_cmd = &cmds[preempt_idx];
+        ctx.completion.replace_goal(&reset_cmd.instruction);
         mem.working_mut().reset_for_preempt();
         let safe_goal = ctx.redact(&reset_cmd.instruction);
         mem.working_mut()
@@ -380,10 +396,11 @@ pub(crate) async fn apply_urgent_steers(
 fn apply_single_amend(
     cmd: &UrgentSteerCommand,
     mem: &mut WorkingMemoryGuard,
-    ctx: &TaskContext<'_>,
+    ctx: &mut TaskContext<'_>,
     interrupted_atoms: bool,
     stage: &'static str,
 ) {
+    ctx.completion.amend(&cmd.instruction);
     let safe_inst = ctx.redact(&cmd.instruction);
     mem.working_mut().append_turn(
         "user",
@@ -405,49 +422,30 @@ fn apply_single_amend(
     );
 }
 
-/// Applies all non-disruptive `AddSubgoal` commands cleanly at a turn boundary without aborting
-/// any in-flight model stream or atom batch. Returns the number of subgoals appended.
-pub(crate) fn apply_deferred_subgoals(
-    hub: &Mutex<SteerHub>,
+/// Activate exactly one condition after the preceding goal has passed verification.
+fn activate_subgoal(
+    subgoal: &str,
     mem: &mut WorkingMemoryGuard,
     stagnation: &mut StagnationGuard,
-    ctx: &TaskContext<'_>,
-) -> usize {
-    let subgoals = match hub.lock() {
-        Ok(mut guard) => guard.drain_subgoals(),
-        Err(poisoned) => poisoned.into_inner().drain_subgoals(),
-    };
-    if subgoals.is_empty() {
-        return 0;
-    }
-    record_subgoals_into_memory(&subgoals, mem, stagnation, ctx);
-    subgoals.len()
-}
-
-fn record_subgoals_into_memory(
-    subgoals: &[String],
-    mem: &mut WorkingMemoryGuard,
-    stagnation: &mut StagnationGuard,
-    ctx: &TaskContext<'_>,
+    ctx: &mut TaskContext<'_>,
 ) {
-    for subgoal in subgoals {
-        let safe_sub = ctx.redact(subgoal);
-        mem.working_mut().append_turn(
+    ctx.completion.replace_goal(subgoal);
+    let safe_sub = ctx.redact(subgoal);
+    mem.working_mut().append_turn(
             "user",
             format!(
                 "user_subgoal: {subgoal} (co-active parallel subgoal; complete alongside the active goal without discarding prior progress)"
             ),
         );
-        mem.working_mut()
-            .push_ledger_note(format!("subgoal: {safe_sub}"));
-        ctx.trace(
-            "steer_applied",
-            json!({
-                "mode": SteerMode::AddSubgoal.as_str(),
-                "stage": "turn_boundary",
-            }),
-        );
-    }
+    mem.working_mut()
+        .push_ledger_note(format!("subgoal: {safe_sub}"));
+    ctx.trace(
+        "steer_applied",
+        json!({
+            "mode": SteerMode::AddSubgoal.as_str(),
+            "stage": "turn_boundary",
+        }),
+    );
     stagnation.reset();
     mem.sync_status();
 }
@@ -465,26 +463,55 @@ pub(crate) enum DoneRelayOutcome {
 /// under a single lock so no accepted steer can be dropped during `finish_terminal()`.
 pub(crate) async fn resolve_done_or_relay(
     hub: &Mutex<SteerHub>,
+    (proposal, verdict): (crate::completion::Proposal, crate::completion::Verdict),
     done_summary: Option<&str>,
     frame_rx: &mut FrameReceiver,
     mem: &mut WorkingMemoryGuard,
     stagnation: &mut StagnationGuard,
     ctx: &mut TaskContext<'_>,
 ) -> DoneRelayOutcome {
-    let action = match hub.lock() {
-        Ok(mut guard) => guard.claim_done_transition(),
-        Err(poisoned) => poisoned.into_inner().claim_done_transition(),
+    let action = {
+        let mut guard = hub.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let frame = frame_rx.borrow();
+        let decision = verdict.and_then(|()| {
+            ctx.completion.validate(
+                &proposal,
+                &ctx.active_display_id,
+                frame.as_ref().map(|packet| packet.frame_seq),
+            )
+        });
+        guard.claim_done_transition(
+            ctx.is_cancelled(),
+            tokio::time::Instant::now() >= ctx.deadline,
+            decision,
+        )
     };
+    ctx.trace(
+        "completion_check",
+        json!({"goal_revision":proposal.revision,"frame_seq":proposal.image,"step":ctx.total_steps,"result":match &action{
+            DoneMailboxAction::Cancelled=>"cancelled",
+            DoneMailboxAction::Rejected(reason)=>reason,
+            DoneMailboxAction::HasUrgent=>"interrupted",
+            _=>"accepted",
+        }}),
+    );
     match action {
+        DoneMailboxAction::Cancelled => {
+            ctx.cancel_and_emit().await;
+            DoneRelayOutcome::Terminated
+        }
+        DoneMailboxAction::Rejected(reason) => {
+            ctx.fail_and_emit(omni_cua_protocol::AtomErrorCode::InternalError, reason)
+                .await;
+            DoneRelayOutcome::Terminated
+        }
         DoneMailboxAction::HasUrgent => DoneRelayOutcome::UrgentSteer,
         DoneMailboxAction::DeactivatedEmpty => DoneRelayOutcome::EmitCompleted,
-        DoneMailboxAction::Subgoals(subgoals) => {
-            if let Some(summary) = done_summary {
-                let clean = ctx.redact(summary);
-                mem.working_mut()
-                    .append_turn("user", format!("subtask_completed: {clean}"));
-            }
-            record_subgoals_into_memory(&subgoals, mem, stagnation, ctx);
+        DoneMailboxAction::Subgoal(subgoal) => {
+            let clean = ctx.redact(done_summary.unwrap_or("model reported completion"));
+            mem.working_mut()
+                .append_turn("user", format!("subtask_completed: {clean}"));
+            activate_subgoal(&subgoal, mem, stagnation, ctx);
             if !refresh_frame_after_steer(frame_rx, mem, ctx, false).await {
                 return DoneRelayOutcome::Terminated;
             }
@@ -495,6 +522,7 @@ pub(crate) async fn resolve_done_or_relay(
             next_goal,
             remaining,
         } => {
+            ctx.completion.replace_goal(&next_goal);
             let safe_summary = ctx.redact(done_summary.unwrap_or("model reported completion"));
             mem.working_mut()
                 .record_task_outcome("completed", &safe_summary);
@@ -544,4 +572,57 @@ async fn refresh_frame_after_steer(
         return emit_frame_delta(ctx, mem.working_mut(), &frame).await;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_or_closed_mailbox_cannot_grant_a_late_completion() {
+        for close in [false, true] {
+            let mut hub = SteerHub::new();
+            hub.active = true;
+            assert_eq!(
+                hub.submit(SteerRequest {
+                    instruction: "queued D".into(),
+                    mode: SteerMode::Enqueue,
+                }),
+                Ok(1)
+            );
+            if close {
+                hub.mark_closed();
+            } else {
+                hub.deactivate();
+            }
+            assert_eq!(hub.pending_len(), 0);
+            assert!(matches!(
+                hub.claim_done_transition(false, false, Ok(())),
+                DoneMailboxAction::Cancelled
+            ));
+        }
+    }
+
+    #[test]
+    fn first_terminal_claim_closes_the_mailbox_and_expiration_blocks_relay() {
+        let mut hub = SteerHub::new();
+        hub.active = true;
+        assert!(matches!(
+            hub.claim_done_transition(false, false, Ok(())),
+            DoneMailboxAction::DeactivatedEmpty
+        ));
+        let enqueue = SteerRequest {
+            instruction: "D".into(),
+            mode: SteerMode::Enqueue,
+        };
+        assert_eq!(hub.submit(enqueue.clone()), Err(SteerError::NoActiveTask));
+        hub.active = true;
+        assert_eq!(hub.submit(enqueue), Ok(1));
+        assert!(matches!(
+            hub.claim_done_transition(false, true, Ok(())),
+            DoneMailboxAction::Rejected(_)
+        ));
+        assert_eq!(hub.pending_len(), 0);
+        assert!(!hub.active);
+    }
 }

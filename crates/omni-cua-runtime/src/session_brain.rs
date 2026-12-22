@@ -12,7 +12,7 @@ use crate::session_memory::{
 use crate::stagnation::StagnationGuard;
 use crate::steer::{
     ActiveSteerGuard, SteerError, SteerHub, SteerRequest, SteerResponse, UrgentInterrupt,
-    apply_deferred_subgoals, apply_urgent_steers, deactivate_steer_hub, has_pending_urgent,
+    apply_urgent_steers, deactivate_steer_hub, has_pending_urgent,
 };
 use crate::task_context::{
     TaskContext, TaskContextInit, handle_empty_model_turn, map_device_error, resolve_exact_secrets,
@@ -304,6 +304,17 @@ impl SessionBrain {
         sse_tx: mpsc::Sender<SseEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) {
+        let Some(_slot) = self.try_acquire_task_slot() else {
+            let _ = sse_tx
+                .send(SseEvent::TaskFailed {
+                    reason: "session already has an active task".to_owned(),
+                    error_code: Some(AtomErrorCode::InternalError),
+                    total_steps: 0,
+                    total_elapsed_ms: 0,
+                })
+                .await;
+            return;
+        };
         let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
         let refs: Vec<&str> = exact_secrets.iter().map(String::as_str).collect();
         let safe_goal = redact_secrets(&req.goal, &refs);
@@ -388,7 +399,9 @@ impl SessionBrain {
         let mut consecutive_empty_turns: u8 = 0;
         let mut total_empty_turns: u8 = 0;
 
-        while ctx.total_steps < max_steps && !ctx.terminated {
+        let mut final_observation = false;
+        while (ctx.total_steps < max_steps || final_observation) && !ctx.terminated {
+            final_observation = false;
             if ctx.is_cancelled() {
                 ctx.cancel_and_emit().await;
                 return;
@@ -419,7 +432,6 @@ impl SessionBrain {
                 consecutive_empty_turns = 0;
                 continue;
             }
-            let _ = apply_deferred_subgoals(steer.hub(), mem, &mut stagnation, ctx);
 
             if need_initial_frame {
                 match await_initial_changed_frame(&mut frame_rx, mem.working_mut(), steer, ctx)
@@ -486,13 +498,7 @@ impl SessionBrain {
                     consecutive_empty_turns = 0;
                 }
                 TurnOutcome::Continue(flags) => {
-                    let mut rt = TurnRuntime {
-                        frame_rx: &mut frame_rx,
-                        mem,
-                        steer,
-                        stagnation: &mut stagnation,
-                        ctx,
-                    };
+                    let last_write = flags.has_mutating_op && rt.ctx.total_steps == max_steps;
                     if !self
                         .handle_turn_continue(
                             flags,
@@ -504,6 +510,9 @@ impl SessionBrain {
                     {
                         return;
                     }
+                    // One final decision with a fresh image or a readable result. The action handler still rejects
+                    // every model batch once the original step budget is exhausted.
+                    final_observation = last_write && ctx.completion.reserve_final_decision();
                 }
             }
         }

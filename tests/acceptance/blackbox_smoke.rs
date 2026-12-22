@@ -4,6 +4,7 @@
 //! `omni_cua_action`, `omni_cua_model`, `omni_cua_runtime`, `omni_cua_node_server`)
 //! or out-of-tree `#[path = ...]` / `include!(`. Always spawns real compiled workspace binaries.
 
+mod completion_e2e;
 mod e2e_harness;
 #[cfg(all(target_os = "macos", feature = "live-device"))]
 mod live_macos;

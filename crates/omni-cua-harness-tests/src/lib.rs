@@ -179,6 +179,14 @@ pub fn keyframe_packet(seq: u64, width: u32, height: u32) -> FramePacket {
 pub async fn read_sse_events(
     resp: reqwest::Response,
 ) -> Result<(String, Vec<(String, SseEvent)>), String> {
+    observe_sse_events(resp, |_| {}).await
+}
+
+/// Observe each parsed event before waiting for the next chunk of the same response.
+pub async fn observe_sse_events(
+    resp: reqwest::Response,
+    mut observe: impl FnMut(&SseEvent),
+) -> Result<(String, Vec<(String, SseEvent)>), String> {
     let mut stream = resp.bytes_stream();
     let mut raw = String::new();
     let mut buf = String::new();
@@ -199,6 +207,7 @@ pub async fn read_sse_events(
                 if !trimmed.is_empty() {
                     let parsed: SseEvent =
                         serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+                    observe(&parsed);
                     out.push((current_event.clone(), parsed));
                 }
             }

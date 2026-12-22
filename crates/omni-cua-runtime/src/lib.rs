@@ -8,6 +8,7 @@
 //! - Single-trunk `SessionBrain` execute-while-streaming + HTTP/SSE API (`docs/01` §8)
 //! - Secret redaction (`redact_secrets`)
 
+mod completion;
 pub mod config;
 pub mod device_node;
 mod display_switch;

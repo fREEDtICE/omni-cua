@@ -3,7 +3,7 @@
 
 use crate::device_node::FrameReceiver;
 use crate::frame_wait::{snapshot_latest_frame_seq, wait_cancelled};
-use crate::session_memory::{WorkingMemory, WorkingMemoryGuard};
+use crate::session_memory::WorkingMemoryGuard;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, DoneRelayOutcome, resolve_done_or_relay, wait_urgent_steer};
 use crate::task_context::{
@@ -74,6 +74,7 @@ pub(crate) async fn run_single_turn(
     let mut turn_perf = TurnPerfAcc::start(rt.ctx.turn_count);
     let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
     let transport_bg = Arc::clone(transport);
+    let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
     let mut stream_handle =
         tokio::spawn(async move { transport_bg.stream_turn(&turn_req, ev_tx).await });
 
@@ -157,7 +158,7 @@ pub(crate) async fn run_single_turn(
     if rt.ctx.terminated {
         return TurnOutcome::Terminated;
     }
-    finalize_turn(stream_handle, done_summary, flags, rt).await
+    finalize_turn(stream_handle, done_summary, flags, proposal, rt).await
 }
 
 async fn handle_action_batch_event(
@@ -177,9 +178,6 @@ async fn handle_action_batch_event(
             )
             .await;
         return Some(TurnOutcome::Terminated);
-    }
-    if !flags.actions_executed {
-        snapshot_latest_frame_seq(rt.frame_rx, &mut rt.ctx.last_frame_seq);
     }
     flags.actions_executed = true;
     let batch_open_hint = atoms.iter().rev().find_map(|op| match op {
@@ -210,16 +208,7 @@ async fn handle_action_batch_event(
         stream_handle.abort();
         return Some(TurnOutcome::Terminated);
     }
-    match execute_planned_batch(
-        atoms,
-        raw_macro,
-        rt.mem.working_mut(),
-        rt.steer,
-        rt.ctx,
-        stream_handle,
-    )
-    .await
-    {
+    match execute_planned_batch(atoms, raw_macro, rt, stream_handle).await {
         BatchExecOutcome::Succeeded => {
             if let Some(hint) = batch_open_hint {
                 flags.opened_app_id = Some(hint);
@@ -228,6 +217,7 @@ async fn handle_action_batch_event(
             None
         }
         BatchExecOutcome::RecoverableFailure => {
+            rt.ctx.completion.failed_open = true;
             rt.mem.sync_status();
             None
         }
@@ -277,6 +267,7 @@ async fn finalize_turn(
     stream_handle: StreamHandle,
     done_summary: Option<Option<String>>,
     flags: TurnExecFlags,
+    proposal: crate::completion::Proposal,
     rt: &mut TurnRuntime<'_, '_>,
 ) -> TurnOutcome {
     match stream_handle.await {
@@ -299,8 +290,20 @@ async fn finalize_turn(
     }
 
     if let Some(summary) = done_summary {
+        let must_settle = !rt.ctx.req.dry_run
+            && rt.stagnation.consecutive_stagnant().saturating_add(1)
+                >= rt.ctx.req.max_stagnant_steps.max(1);
+        if flags.has_mutating_op && rt.ctx.completion.needs_observation(must_settle) {
+            rt.ctx.trace(
+                "completion_deferred",
+                serde_json::json!({"goal_revision":proposal.revision,"step":rt.ctx.total_steps}),
+            );
+            return TurnOutcome::Continue(flags);
+        }
+        let verdict = crate::completion::readback(rt.ctx, rt.steer).await;
         match resolve_done_or_relay(
             rt.steer.hub(),
+            (proposal, verdict),
             summary.as_deref(),
             rt.frame_rx,
             rt.mem,
@@ -336,11 +339,12 @@ async fn finalize_turn(
 async fn execute_planned_batch(
     atoms: Vec<AtomOp>,
     raw_macro: Option<String>,
-    memory: &mut WorkingMemory,
-    steer: &mut ActiveSteerGuard,
-    ctx: &mut TaskContext<'_>,
+    rt: &mut TurnRuntime<'_, '_>,
     stream_handle: &mut StreamHandle,
 ) -> BatchExecOutcome {
+    let ctx = &mut *rt.ctx;
+    let memory = rt.mem.working_mut();
+    let steer = &mut *rt.steer;
     if ctx.req.dry_run {
         if !emit_dry_run_receipts(&atoms, memory, ctx).await {
             stream_handle.abort();
@@ -349,6 +353,10 @@ async fn execute_planned_batch(
         return BatchExecOutcome::Succeeded;
     }
 
+    let ui_write = ctx.completion.begin_batch(&atoms, &ctx.active_display_id);
+    if atoms.iter().any(|op| !is_read_only_atom(op)) {
+        snapshot_latest_frame_seq(rt.frame_rx, &mut ctx.last_frame_seq);
+    }
     let exec_start = Instant::now();
     let (urgent_rx, steer_hub) = steer.split_mut();
     let exec_result = tokio::select! {
@@ -385,6 +393,15 @@ async fn execute_planned_batch(
     }
 
     let exec_ok = exec_result.is_ok();
+    let fence = if ui_write && exec_ok {
+        // The frame stream can advance while a remote write is waiting to execute.
+        // Only a frame received after this batch's acknowledgement may be considered.
+        let mut seq = ctx.last_frame_seq;
+        snapshot_latest_frame_seq(rt.frame_rx, &mut seq);
+        crate::completion::acknowledged_frame(ctx, steer, seq).await
+    } else {
+        None
+    };
     let exec_elapsed = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     ctx.trace_action_batch(&atoms, exec_elapsed, exec_ok);
     if !handle_batch_result(
@@ -400,11 +417,12 @@ async fn execute_planned_batch(
         stream_handle.abort();
         return BatchExecOutcome::Terminated;
     }
-    if exec_ok && !append_scan_feedback(&atoms, memory, ctx).await {
-        stream_handle.abort();
-        return BatchExecOutcome::Terminated;
-    }
     if exec_ok {
+        ctx.completion.acknowledge(&atoms, fence);
+        if !append_scan_feedback(&atoms, memory, ctx).await {
+            stream_handle.abort();
+            return BatchExecOutcome::Terminated;
+        }
         BatchExecOutcome::Succeeded
     } else {
         BatchExecOutcome::RecoverableFailure

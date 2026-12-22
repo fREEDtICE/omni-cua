@@ -30,6 +30,9 @@ pub(crate) struct MockRemoteDevice {
     pub(crate) atom_release: Arc<Notify>,
     pub(crate) received: Arc<Mutex<Vec<Value>>>,
     pub(crate) executed_ops: Arc<Mutex<Vec<String>>>,
+    pub(crate) png_frame: Option<fn(u64) -> Option<String>>,
+    pub(crate) clipboard_read: Option<&'static str>,
+    pub(crate) pause_readback: bool,
 }
 
 impl MockRemoteDevice {
@@ -48,6 +51,9 @@ impl MockRemoteDevice {
             atom_release: Arc::new(Notify::new()),
             received: Arc::default(),
             executed_ops: Arc::new(Mutex::new(Vec::new())),
+            png_frame: None,
+            clipboard_read: None,
+            pause_readback: false,
         }
     }
 
@@ -131,7 +137,8 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                 async move {
                     let atoms = body["atoms"].as_array().cloned().unwrap_or_default();
                     dev.received.lock().unwrap().extend_from_slice(&atoms);
-                    if dev.block_atoms.swap(false, Ordering::SeqCst) {
+                    if dev.block_atoms.swap(false, Ordering::SeqCst)
+                        || (dev.pause_readback && atoms.iter().any(|op| op["op"]=="clipboard_get")) {
                         dev.atom_started.notify_one();
                         dev.atom_release.notified().await;
                     }
@@ -140,12 +147,16 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                     for (idx, atom) in atoms.iter().enumerate() {
                         let op = atom["op"].as_str().unwrap_or("unknown").to_string();
                         ops.push(op.clone());
-                        receipts.push(json!({
+                        let mut receipt = json!({
                             "index": idx,
                             "op": op,
                             "ok": true,
                             "elapsed_ms": 1
-                        }));
+                        });
+                        if op == "clipboard_get" {
+                            receipt["clipboard_text"] = json!(dev.clipboard_read);
+                        }
+                        receipts.push(receipt);
                     }
                     Json(json!({ "receipts": receipts }))
                 }
@@ -164,7 +175,7 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                             let seq = *rx.borrow_and_update();
                             if seq > last_sent {
                                 last_sent = seq;
-                                let env = json!({
+                                let mut env = json!({
                                     "packet": {
                                         "frame_seq": seq,
                                         "ts_ms": seq * 100,
@@ -177,6 +188,10 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                                     "image_mime": "image/jpeg",
                                     "image_base64": "/9j/2w=="
                                 });
+                                if let Some(png) = dev.png_frame {
+                                    env["image_mime"] = json!("image/png");
+                                    env["image_base64"] = json!(png(seq));
+                                }
                                 if tx
                                     .send(Ok(Event::default().event("frame").data(env.to_string())))
                                     .await
