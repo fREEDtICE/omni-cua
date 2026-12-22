@@ -31,6 +31,31 @@ async fn submit_task(client: &reqwest::Client, url: &str, request: Value) -> Str
     stream
 }
 
+// Inspect the actual model request. Recovery guidance must survive continue/fresh
+// without adding case-specific instructions to the user's goal (E2E-01/06/11/14).
+fn assert_recovery_prompt(body: &Value) {
+    let system = &body["messages"][0];
+    assert_eq!(system["role"], "system");
+    let prefix: Value = serde_json::from_str(system["content"].as_str().unwrap()).unwrap();
+    let prompt = prefix["system_prompt"].as_str().unwrap();
+    for rule in [
+        "blocking dialog",
+        "the user's target",
+        "reversible dismissal",
+        "end the response after dismissal",
+        "next screenshot",
+        "without explicit authorization",
+        "no_visual_change",
+        "change strategy",
+        "different control",
+        "nearby coordinates",
+        "APP_NOT_FOUND",
+        "avoid duplicate side effects",
+    ] {
+        assert!(prompt.contains(rule), "missing recovery guidance: {rule}");
+    }
+}
+
 /// User-facing black-box E2E-19 (real `omni-cua serve` binary):
 /// Interactive long-session flow — idle status -> live `running` status (redacted, zero-image) ->
 /// default `continue` follow-up preserving history & `SealedPrefix` -> explicit `fresh` reset
@@ -193,6 +218,7 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
     assert_eq!(bodies.len(), 3);
     assert_eq!(bodies[0]["messages"][0], bodies[1]["messages"][0]);
     assert_eq!(bodies[0]["messages"][0], bodies[2]["messages"][0]);
+    assert_recovery_prompt(&bodies[0]);
     let t2_texts = message_texts(&bodies[1]);
     assert!(
         t2_texts

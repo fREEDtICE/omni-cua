@@ -479,11 +479,19 @@ async fn e2e_14_stop_error_keeps_stagnation_and_original_reason() {
     )
     .await;
     let task = session.task("repeat on stationary screen", 4500);
-    for _ in 0..3 {
-        session
-            .turn()
-            .await
-            .1
+    for step in 0..3 {
+        let (body, reply) = session.turn().await;
+        let texts = message_texts(&body);
+        let observations: Vec<_> = texts
+            .iter()
+            .filter(|s| s.starts_with("post_action_observation: no_visual_change"))
+            .collect();
+        assert_eq!(observations.len(), step);
+        for observation in observations {
+            assert!(observation.contains("different route"));
+            assert!(observation.contains("do not repeat"));
+        }
+        reply
             .send(json!({"op":"text_input","text":"try"}).to_string())
             .unwrap();
     }

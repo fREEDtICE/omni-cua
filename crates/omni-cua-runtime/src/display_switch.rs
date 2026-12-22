@@ -206,7 +206,13 @@ pub(crate) async fn observe_post_turn_delta(
                 ctx.finish_terminal(stagnated).await;
                 return FrameLoopOutcome::Terminated;
             }
-            memory.append_turn("user", "post_action_observation: no_visual_change");
+            memory.append_turn(
+                "user",
+                "post_action_observation: no_visual_change. If the goal is still unmet, do not repeat \
+                 the previous action. Look at the last screenshot again and take a different route NOW. \
+                 For a click with no effect, use another visible link or control for the same goal \
+                 instead of clicking the primary target again. Check for partial success before retrying.",
+            );
             FrameLoopOutcome::Continue
         }
     }
