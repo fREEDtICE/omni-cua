@@ -67,7 +67,7 @@ fn prepare(
     rt: &TurnRuntime<'_, '_>,
     image: Option<u64>,
 ) -> Result<Operation, &'static str> {
-    let args: Value = commands::arguments(&call.arguments)?;
+    let mut args: Value = commands::arguments(&call.arguments)?;
     let fields = args.as_object().ok_or("expected object")?;
     match call.name.as_str() {
         "read_skill" if fields.len() == 1 => {
@@ -95,6 +95,17 @@ fn prepare(
         _ => {
             if call.name == "draw_path" && args["duration_ms"] == 0 {
                 return Err("use a paced gesture");
+            }
+            if call.name == "draw_path" && args.get("circle").is_some() {
+                if args.get("viewport").is_some() {
+                    return Err("viewport is supplied by the current image");
+                }
+                let size = rt
+                    .ctx
+                    .completion
+                    .request_size(&rt.ctx.active_display_id, true)
+                    .ok_or("missing valid viewport for gesture")?;
+                args["viewport"] = json!(size);
             }
             let plan = commands::compile(&call.name, args)?.0;
             if let Plan::Batch { atoms, scan: None } = &plan {

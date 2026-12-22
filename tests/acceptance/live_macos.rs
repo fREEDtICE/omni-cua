@@ -565,3 +565,57 @@ async fn live_e2e_22_non_interrupting_subgoal_and_queue_type_in_order() {
     assert_eq!(status["completed_tasks"], 2);
     assert_eq!(status["pending_queue_len"], 0);
 }
+
+/// E2E-18 pacing diagnostic. Zero is a negative control, measured without assuming event coalescing.
+#[tokio::test]
+async fn live_e2e_18_path_pacing() {
+    let _idle = DESKTOP.lock().await;
+    let mut canvas = Canvas::input_target();
+    let model = json!({"provider":"openai_compatible","model":"unused","base_url":"http://127.0.0.1:1/v1","coord_space":"normalized_1","image_max_long_edge":1280,"stream":true});
+    let desktop = Desktop::open(false, model).await;
+    for delay in [0, 8, 10, 12, 16] {
+        let size = canvas.read("reset");
+        let viewport = json!([
+            size["width"].as_f64().unwrap() as u32,
+            size["height"].as_f64().unwrap() as u32
+        ]);
+        let out = Command::new(crate::require_binary("omni-cua"))
+            .args([
+                "--emit",
+                "pointer",
+                "path",
+                "--viewport",
+                &viewport.to_string(),
+                "--circle",
+                r#"{"center":[0.5,0.5],"radius":0.18,"segments":48}"#,
+                "--duration-ms",
+                &(delay * 48).to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let batch: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let atoms = batch["atoms"].as_array().unwrap().clone();
+        assert_eq!(
+            atoms.iter().filter(|a| a["op"] == "pointer_move").count(),
+            49
+        );
+        let start = Instant::now();
+        desktop.execute(&mut canvas, atoms).await;
+        let s = canvas.wait(|s| s["strokes"] == 1 && released(s)).await;
+        let samples = s["points"].as_array().unwrap().len();
+        eprintln!(
+            "PATH interval_ms={delay} elapsed_ms={} samples={samples}",
+            start.elapsed().as_millis()
+        );
+        if delay > 0 {
+            check_circle(&mut canvas).await;
+        }
+    }
+    interrupt_drag(&desktop, &mut canvas).await;
+    desktop.close().await;
+}

@@ -89,6 +89,38 @@ impl AtomComposer {
         ops
     }
 
+    /// Radius is a fraction of the shorter image dimension. Require an explicit
+    /// viewport for offline replay and never clip an out-of-bounds stroke.
+    pub fn circle(
+        (x, y): (f64, f64),
+        radius: f64,
+        (width, height): (u32, u32),
+        segments: u32,
+        duration_ms: u32,
+    ) -> Result<Vec<AtomOp>, &'static str> {
+        if width == 0 || height == 0 || !(16..=1024).contains(&segments) {
+            return Err("expected nonempty viewport and 16..=1024 circle segments");
+        }
+        let pixels = f64::from(width.min(height)) * radius;
+        let (rx, ry) = (pixels / f64::from(width), pixels / f64::from(height));
+        // Test in the original precision before rounding the sampled points to f32.
+        let fits =
+            |c: f64, r: f64| c.is_finite() && c + f64::EPSILON >= r && c + r <= 1. + f64::EPSILON;
+        if !(0.0..=0.5).contains(&radius) || pixels < 1. || !fits(x, rx) || !fits(y, ry) {
+            return Err("circle must fit on screen with at least one pixel of radius");
+        }
+        let mut points = Vec::with_capacity(segments as usize + 1);
+        for i in 0..=segments {
+            let angle = std::f64::consts::TAU * f64::from(i % segments) / f64::from(segments);
+            let coord = |v: f64| {
+                NormalizedCoord::new(v.clamp(0., 1.) as f32)
+                    .map_err(|_| "invalid circle coordinate")
+            };
+            points.push((coord(x + rx * angle.cos())?, coord(y + ry * angle.sin())?));
+        }
+        Self::draw_path(&points, duration_ms)
+    }
+
     /// One uninterrupted stroke along caller-supplied normalized points. Distribute
     /// integer millisecond remainders without adding a second interpolation pass.
     pub fn draw_path(

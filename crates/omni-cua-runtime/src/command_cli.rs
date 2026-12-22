@@ -96,11 +96,12 @@ fn flags(params: &[&str]) -> Result<Value, &'static str> {
         let value = tokens.next().ok_or("missing argument")?;
         let parsed = match key.as_str() {
             "from" | "to" if !value.starts_with('[') => {
-                serde_json::from_str(&format!("[{value}]")).map_err(|_| "expected x,y")?
+                omni_cua_runtime::commands::arguments(&format!("[{value}]"))
+                    .map_err(|_| "expected x,y")?
             }
             "text" | "query" | "button" | "app_id" => json!(value),
             "key" if !value.starts_with('{') => json!(value),
-            _ => serde_json::from_str(value).map_err(|_| "invalid option value")?,
+            _ => omni_cua_runtime::commands::arguments(value)?,
         };
         if obj.insert(key, parsed).is_some() {
             return Err("duplicate option");

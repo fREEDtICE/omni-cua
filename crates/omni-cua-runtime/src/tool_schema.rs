@@ -65,10 +65,18 @@ fn parameters(name: &str) -> Value {
                 &["from", "to", "duration_ms"],
             )
         }
-        "draw_path" => object(
-            json!({"points":{"type":"array","items":point,"minItems":2},"duration_ms":{"type":"integer","minimum":1,"maximum":30000}}),
-            &["points", "duration_ms"],
-        ),
+        "draw_path" => {
+            let circle = object(
+                json!({"center":point,"radius":{"type":"number","exclusiveMinimum":0,"maximum":0.5},"segments":{"type":"integer","minimum":16,"maximum":1024}}),
+                &["center", "radius", "segments"],
+            );
+            let mut spec = object(
+                json!({"circle":circle,"points":{"type":"array","items":point,"minItems":2},"duration_ms":{"type":"integer","minimum":1,"maximum":30000}}),
+                &["duration_ms"],
+            );
+            spec["oneOf"] = json!([{"required":["points"]},{"required":["circle"]}]);
+            spec
+        }
         "execute_atoms" => object(
             json!({"atoms":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":omni_cua_protocol::AtomOp::ALL_OP_NAMES}}}}}),
             &["atoms"],
@@ -111,7 +119,7 @@ pub(super) fn definitions() -> Vec<Value> {
             }
             "drag" => "One smooth press, movement and release over the requested duration.",
             "draw_path" => {
-                "One continuous stroke. Pick ordered points in the displayed image and pace them at about 10-16 ms per segment. Correct for image aspect ratio."
+                "One continuous stroke. Choose ordered points OR for a circle supply circle with center, radius as fraction of the shorter screen side and segments (typically 48). Aspect ratio is automatic for circle. Use 10-16 ms per segment."
             }
             "pointer_down" | "pointer_up" | "key_down" | "key_up" => {
                 "Batch fragment only. Pair down and up inside execute_atoms."

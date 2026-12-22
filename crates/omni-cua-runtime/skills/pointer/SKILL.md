@@ -7,7 +7,8 @@ Use coordinates from the latest image on the active display, normalized to 0–1
 
 - `pointer move` and `pointer click` take x and y. `pointer wheel` takes integer dx and dy.
 - `pointer drag` takes from and to pairs. `pointer pinch` takes two pairs at each end. Use duration_ms in multiples of 10 from 10 to 30000.
-- `pointer path` takes at least two ordered points and duration_ms. A positive duration must allow at least one millisecond per segment. Zero requests no delays. The path is a single press and release.
+- `pointer path` takes at least two ordered points and duration_ms. A positive duration must allow at least one millisecond per segment. Zero requests no delays. The path is a single press and release. Allow 10–16 ms per segment for smooth sampling.
+- For a closed circle, replace points with a circle object containing center, radius as a fraction of the shorter image side, and segments (16–1024). Select the center and radius from the available space. The tool uses the delivered image dimensions. When replaying via CLI supply the original [width,height] as viewport. For example use `--viewport '[1200,800]' --circle '{"center":[0.4,0.6],"radius":0.15,"segments":48}' --duration-ms 576`. A circle that would leave the screen is rejected.
 - `pointer down` and `pointer up` take button and optional pointer_id. Use `--emit` to generate fragments. Pair them in one `atoms` batch for execution.
 
 ```sh

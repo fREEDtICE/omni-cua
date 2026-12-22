@@ -325,22 +325,9 @@ async fn native_first_ack_precedes_stream_end_and_follows_argument_seal() {
 #[cfg(feature = "live-model")]
 #[tokio::test]
 async fn native_live_deepseek_reads_device_and_synthetic_pixels() {
-    use base64::Engine as _;
     assert!(std::env::var("DEEPSEEK_API_KEY").is_ok_and(|key| !key.trim().is_empty()));
     let mut dev = MockRemoteDevice::new();
-    dev.png_frame = Some(|_| {
-        let mut bytes = Vec::new();
-        let mut encoder = png::Encoder::new(&mut bytes, 640, 400);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        let row = [[0, 0, 255].repeat(320), [255, 0, 0].repeat(320)].concat();
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&row.repeat(400))
-            .unwrap();
-        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
-    });
+    dev.png_frame = Some(color_frame);
     let (node, nh) = spawn_http_router(build_external_device_router(dev.clone())).await;
     let (api, _server) = spawn_omni_cua_serve(None);
     let client = reqwest::Client::new();
@@ -734,4 +721,63 @@ async fn native_review_stop_or_amend_while_verifier_pending() {
         nh.abort();
         mh.abort();
     }
+}
+
+fn color_frame(_: u64) -> Option<String> {
+    use base64::Engine as _;
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 640, 400);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let row = [[0, 0, 255].repeat(320), [255, 0, 0].repeat(320)].concat();
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&row.repeat(400))
+        .unwrap();
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+#[tokio::test]
+async fn native_path_uses_only_the_delivered_viewport() {
+    for spoof in [false, true] {
+        let mut dev = MockRemoteDevice::new();
+        dev.png_frame = Some(color_frame);
+        let mut args =
+            json!({"circle":{"center":[0.25,0.5],"radius":0.2,"segments":48},"duration_ms":576});
+        if spoof {
+            args["viewport"] = json!([400, 640]);
+        }
+        let first = reply(call("gesture", "draw_path", args));
+        let (out, requests) = run(dev.clone(), "draw", vec![first], true, "deepseek").await;
+        // No later valid decision is provided. Never claim completion from the path itself.
+        assert_terminal(&out, "task_failed");
+        let ops = dev.received.lock().unwrap();
+        if spoof {
+            assert!(ops.is_empty());
+            assert!(requests[1].to_string().contains("viewport is supplied"));
+        } else {
+            assert_eq!(ops.len(), 99);
+            assert_eq!(ops[0]["x"], 0.375);
+            assert_eq!(ops[0], ops[97]);
+            assert_eq!(ops[1]["op"], "pointer_down");
+            assert_eq!(ops[98]["op"], "pointer_up");
+        }
+    }
+}
+#[tokio::test]
+async fn native_invalid_argument_shape_never_injects_a_stroke() {
+    let mut dev = MockRemoteDevice::new();
+    dev.png_frame = Some(color_frame);
+    let args = json!({"circle":[[0.5,0.5],0.25,16],"duration_ms":192});
+    let (out, requests) = run(
+        dev.clone(),
+        "draw",
+        vec![reply(call("stroke", "draw_path", args))],
+        true,
+        "deepseek",
+    )
+    .await;
+    assert_terminal(&out, "task_failed");
+    assert!(dev.received.lock().unwrap().is_empty());
+    assert!(requests[1].to_string().contains("executed"));
 }

@@ -526,3 +526,110 @@ fn e2e_16_device_queries_accept_only_registered_parameters() {
         json!({"name":"locate_app_display","args":{"app_id":"com.example.app"}})
     );
 }
+
+// E2E-18: arbitrary centers and both orientations, no test-specific model coordinates.
+#[test]
+fn e2e_18_circle_is_closed_and_round_in_image_pixels() {
+    for (w, h) in [(1440, 900), (380, 720), (800, 800)] {
+        let path = emit(
+            "pointer path",
+            &json!({"viewport":[w,h],"circle":{"center":[0.38,0.42],"radius":0.19,"segments":48},"duration_ms":577}),
+        );
+        let atoms = path["atoms"].as_array().unwrap();
+        let positions: Vec<_> = atoms.iter().filter(|a| a["op"] == "pointer_move").collect();
+        assert_eq!(positions.len(), 49);
+        assert_eq!(positions.first(), positions.last());
+        assert_eq!(atoms[1]["op"], "pointer_down");
+        assert_eq!(atoms.last().unwrap()["op"], "pointer_up");
+        let mut duration = 0;
+        for (i, p) in positions.into_iter().enumerate() {
+            let theta = std::f64::consts::TAU * i as f64 / 48.;
+            let r = 0.19 * w.min(h) as f64;
+            let dx = (p["x"].as_f64().unwrap() - 0.38) * w as f64;
+            let dy = (p["y"].as_f64().unwrap() - 0.42) * h as f64;
+            assert!((dx - r * theta.cos()).hypot(dy - r * theta.sin()) < 0.001);
+            if i > 0 {
+                duration += atoms[i * 2]["ms"].as_u64().unwrap();
+            }
+        }
+        assert_eq!(duration, 577);
+    }
+    let case = json!({"viewport":[1200,800],"circle":{"center":[0.48,0.54],"radius":0.24,"segments":48},"duration_ms":576});
+    for (k, v) in [
+        ("/viewport", json!([0, 0])),
+        ("/circle/radius", json!(0.49)),
+        ("/circle/segments", json!(65535)),
+        ("/circle/radius", json!(0)),
+        ("/duration_ms", json!(2)),
+    ] {
+        let mut invalid = case.clone();
+        *invalid.pointer_mut(k).unwrap() = v;
+        assert!(
+            !run(
+                &["--emit", "pointer", "path", "--json-stdin"],
+                &invalid.to_string()
+            )
+            .status
+            .success()
+        );
+    }
+    let mut both = case;
+    both["points"] = json!([[0, 0], [1, 1]]);
+    assert!(
+        !run(
+            &["--emit", "pointer", "path", "--json-stdin"],
+            &both.to_string()
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn e2e_18_flag_json_also_rejects_ambiguous_batch_fields() {
+    for args in [
+        r#"[{"op":"pointer_move","x":0.5,"x":0.6,"y":0.2}]"#,
+        r#"[{"op":"text_input","text":"one","\u0074ext":"two"}]"#,
+    ] {
+        assert!(
+            !run(&["--emit", "atoms", "--atoms", args], "")
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn e2e_18_argument_shape_requires_a_named_circle() {
+    let bad = json!({"viewport":[100,100],"circle":[[0.5,0.5],0.25,16],"duration_ms":192});
+    assert!(
+        !run(
+            &["--emit", "pointer", "path", "--json-stdin"],
+            &bad.to_string()
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn e2e_18_argument_shape_respects_tangent_and_single_pixel_circles() {
+    for (x, r) in [(0.8, 0.2), (0.2, 0.2), (0.5, 0.01)] {
+        let path = emit(
+            "pointer path",
+            &json!({"viewport":[100,100],"circle":{"center":[x,0.5],"radius":r,"segments":16},"duration_ms":192}),
+        );
+        assert_eq!(path["atoms"].as_array().unwrap().len(), 35);
+    }
+    for r in [0.200000001, 0.009999999] {
+        let bad = json!({"viewport":[100,100],"circle":{"center":[0.8,0.5],"radius":r,"segments":16},"duration_ms":192});
+        assert!(
+            !run(
+                &["--emit", "pointer", "path", "--json-stdin"],
+                &bad.to_string()
+            )
+            .status
+            .success()
+        );
+    }
+}

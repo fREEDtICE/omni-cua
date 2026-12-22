@@ -96,6 +96,28 @@ pub fn read_skill(name: &str) -> Option<&'static str> {
 type Point = (NormalizedCoord, NormalizedCoord);
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Circle {
+    center: (f64, f64),
+    radius: f64,
+    segments: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PathArgs {
+    Samples {
+        points: Vec<Point>,
+        duration_ms: u32,
+    },
+    Round {
+        circle: Circle,
+        viewport: (u32, u32),
+        duration_ms: u32,
+    },
+}
+
+#[derive(Deserialize)]
 #[serde(
     tag = "name",
     content = "args",
@@ -112,10 +134,7 @@ enum Composite {
         to: Point,
         duration_ms: u32,
     },
-    DrawPath {
-        points: Vec<Point>,
-        duration_ms: u32,
-    },
+    DrawPath(PathArgs),
     Pinch {
         from: [Point; 2],
         to: [Point; 2],
@@ -227,6 +246,10 @@ pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str>
         }
         return Ok(CommandPlan(Plan::Observe(query)));
     }
+    // Serde structs also accept positional arrays. This tool requires named fields.
+    if name == "draw_path" && obj.get("circle").is_some_and(|v| !v.is_object()) {
+        return Err("expected a circle object");
+    }
     let atoms = if AtomOp::ALL_OP_NAMES.contains(&name) {
         if obj.insert("op".into(), json!(name)).is_some() {
             return Err("op is fixed by the command");
@@ -247,10 +270,21 @@ pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str>
                 to,
                 duration_ms,
             } => AtomComposer::pinch(from[0], to[0], from[1], to[1], duration(duration_ms)?),
-            Composite::DrawPath {
+            Composite::DrawPath(PathArgs::Samples {
                 points,
                 duration_ms,
-            } => AtomComposer::draw_path(&points, duration_ms)?,
+            }) => AtomComposer::draw_path(&points, duration_ms)?,
+            Composite::DrawPath(PathArgs::Round {
+                circle,
+                viewport,
+                duration_ms,
+            }) => AtomComposer::circle(
+                circle.center,
+                circle.radius,
+                viewport,
+                circle.segments,
+                duration_ms,
+            )?,
             Composite::PressKey { key } => AtomComposer::key_combo(&[key]),
             Composite::KeyCombo { keys } => {
                 if keys.is_empty()
