@@ -28,6 +28,7 @@ pub(crate) struct MockRemoteDevice {
     block_atoms: Arc<AtomicBool>,
     pub(crate) atom_started: Arc<Notify>,
     pub(crate) atom_release: Arc<Notify>,
+    pub(crate) received: Arc<Mutex<Vec<Value>>>,
     pub(crate) executed_ops: Arc<Mutex<Vec<String>>>,
 }
 
@@ -45,6 +46,7 @@ impl MockRemoteDevice {
             block_atoms: Arc::new(AtomicBool::new(block_atoms)),
             atom_started: Arc::new(Notify::new()),
             atom_release: Arc::new(Notify::new()),
+            received: Arc::default(),
             executed_ops: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -128,8 +130,9 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                 let dev = dev_atoms.clone();
                 async move {
                     let atoms = body["atoms"].as_array().cloned().unwrap_or_default();
+                    dev.received.lock().unwrap().extend_from_slice(&atoms);
                     if dev.block_atoms.swap(false, Ordering::SeqCst) {
-                        dev.atom_started.notify_waiters();
+                        dev.atom_started.notify_one();
                         dev.atom_release.notified().await;
                     }
                     let mut receipts = Vec::with_capacity(atoms.len());
@@ -205,9 +208,17 @@ pub(crate) async fn spawn_http_router(router: Router) -> (String, tokio::task::J
 pub(crate) fn spawn_omni_cua_serve(
     perf_trace: Option<&std::path::Path>,
 ) -> (String, ChildKillGuard) {
+    spawn_with_env(perf_trace, &[])
+}
+
+pub(crate) fn spawn_with_env(
+    perf_trace: Option<&std::path::Path>,
+    env: &[(&str, &str)],
+) -> (String, ChildKillGuard) {
     let bin = require_binary("omni-cua");
     let mut cmd = Command::new(&bin);
-    cmd.args(["serve", "--bind", "127.0.0.1:0"])
+    cmd.envs(env.iter().copied())
+        .args(["serve", "--bind", "127.0.0.1:0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(path) = perf_trace {
@@ -279,4 +290,30 @@ pub(crate) fn image_count(body: &Value) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+pub(crate) fn assert_terminal(stream: &str, expected: &str) -> Vec<Value> {
+    let events: Vec<Value> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let names: Vec<_> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("event:"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(names.len(), events.len());
+    for (name, event) in names.iter().zip(&events) {
+        assert_eq!(event["event"], *name);
+    }
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.starts_with("task_"))
+            .count(),
+        1
+    );
+    assert_eq!(names.last().copied(), Some(expected));
+    events
 }

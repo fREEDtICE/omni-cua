@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-* **五端统一覆盖**：一套标准抽象统一驱动 **macOS、Windows、Linux（X11 / Wayland）、Android（USB / 局域网 `scrcpy`）、iOS（USB / 局域网 `WDA`）**。
+* **平台支持**。五端共用协议和动作抽象。当前原生采集与输入驱动已接入 macOS，Windows、Linux、Android 和 iOS 的内置端点仍待接入。
 * **单一最短主干闭环**：去除冗余双通道，以一条全异步主干贯穿「常驻硬件采流 → 增量门控 → 统一模型流 → SSE 边吐边执行与反馈」，端到端路径最短。
 * **三层增量视觉加速体系**：
   * **L1（一期必做）**：端侧 30–60fps 硬件视频流 + 毫秒级瓦片差分跳过静止帧 + 关键帧与局部脏矩形裁剪（`dirty_rects`）；
@@ -64,9 +64,31 @@
 ## 一期边界与后续演进路线
 
 ### 一期范围（Current Milestone — Architecture Frozen）
-* ✅ 完成 `omni-cua` 四模块 Rust Workspace 架构、核心 Trait 与五端采集/扫描/原子执行通用能力；
-* ✅ Android（USB / 局域网 `scrcpy`）与 iOS（USB / 局域网 `WDA`）直连已就绪 `DeviceEndpoint` 完成通用操控与采流；
-* ✅ 内置 DeepSeek + 千问 + BYOM 模型适配，跑通全部 22 条用户端 E2E 验收用例。
+* macOS 支持同进程与独立设备服务两种模式。未接入驱动的端点返回 `501 UNSUPPORTED_ON_PLATFORM`。
+* [22 条 E2E 用例](docs/02-e2e-test-plan.md)是五端验收目标。当前真机套件在同一台 Mac 上验证原生输入、录屏、急停、断连、会话续接和改向。跨主机网络和其他平台需单独验收。
+
+### 用户端测试
+
+先构建两个可执行文件。默认黑盒套件通过公开接口运行，设备故障和模型输出由本机测试服务控制。
+
+```bash
+cargo build -p omni-cua-runtime -p omni-cua-node-server
+cargo test -p omni-cua-harness-tests --test acceptance_blackbox
+```
+
+macOS 动作验收使用受控模型输出和真实键鼠事件，无需安装模型。测试会打开前台画布并录制主屏。请在空闲、已解锁、装有 Swift 且有辅助功能和录屏权限的 Mac 上串行运行，期间保持画布聚焦。
+
+```bash
+cargo test -p omni-cua-harness-tests --features live-device --test acceptance_blackbox live_macos -- --test-threads=1 --nocapture
+```
+
+可用 `curl --noproxy '*' --fail http://127.0.0.1:11434/v1/models` 检查本机 Ollama 的兼容接口和模型列表。该命令不触发推理。
+
+单独评估视觉模型时，将 `OMNI_CUA_OLLAMA_MODEL` 设为已安装、支持图像和结构化输出的本机模型名，再执行下列测试。它会把测试画面交给本机 Ollama，核对多轮识别结果和限定词输入。模型识别错误会使该测试失败。
+
+```bash
+cargo test -p omni-cua-harness-tests --features live-device,live-model --test acceptance_blackbox live_macos::vision -- --test-threads=1 --nocapture
+```
 
 ### 明确非目标 / 后续期规划（Phase 2+）
 * ⏳ **移动端连接层基础设施**（USB 热插拔守护、局域网 mDNS 自动发现、自动重连池、配对鉴权管理）；

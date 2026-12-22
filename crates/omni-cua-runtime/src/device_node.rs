@@ -213,6 +213,12 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
 
     async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
         self.runner.emergency_stop().await;
+        if !self.runner.is_state_clean().await {
+            return Err(DeviceNodeError::ActionFailed(ActionExecError::Driver {
+                code: AtomErrorCode::InternalError,
+                message: "emergency_stop could not confirm release of all inputs".into(),
+            }));
+        }
         Ok(())
     }
 
@@ -249,9 +255,9 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
         }
         // Abort any in-flight `execute_atoms` first, then acquire the exclusive display write lock
         // and re-verify zero held keys/buttons before mutating coordinate frames.
-        self.runner.emergency_stop().await;
+        self.emergency_stop().await?;
         let _write = self.display_rw.write().await;
-        self.runner.emergency_stop().await;
+        self.emergency_stop().await?;
         controller.switch_display(trimmed).await
     }
 

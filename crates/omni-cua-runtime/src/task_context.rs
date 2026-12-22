@@ -262,34 +262,51 @@ impl<'a> TaskContext<'a> {
                 .await;
             return false;
         }
-        if event.is_terminal() {
-            deactivate_steer_hub(self.steer_hub);
-            let _ = self.device.emergency_stop().await;
-            self.terminated = true;
-        }
+        let event = crate::sse_guard::redact_event(event, &self.exact_secrets);
         self.sse_tx.send(event).await.is_ok()
     }
 
-    pub(crate) async fn finish_terminal(&mut self, event: SseEvent) {
+    pub(crate) async fn finish_terminal(&mut self, mut event: SseEvent) {
         if self.terminated {
             return;
         }
         deactivate_steer_hub(self.steer_hub);
+        if let Err(err) = self.device.emergency_stop().await {
+            let (code, reason) = map_device_error(&err);
+            let failure = format!("emergency_stop failed: {reason}");
+            match &mut event {
+                SseEvent::TaskStagnated { reason, .. }
+                | SseEvent::TaskCancelled { reason, .. }
+                | SseEvent::TaskFailed { reason, .. } => {
+                    // A cleanup error cannot change an already decided non-success outcome.
+                    reason.push_str("; ");
+                    reason.push_str(&failure);
+                }
+                _ => {
+                    event = SseEvent::TaskFailed {
+                        reason: failure,
+                        error_code: Some(code),
+                        total_steps: self.total_steps,
+                        total_elapsed_ms: self.elapsed_ms(),
+                    };
+                }
+            }
+        }
+        let event = crate::sse_guard::redact_event(event, &self.exact_secrets);
         let outcome = event.terminal_outcome();
         let record = match &event {
             SseEvent::TaskCompleted {
                 reason, summary, ..
             } => Some((
                 "completed",
-                self.redact(summary.as_deref().unwrap_or(reason.as_str())),
+                summary.clone().unwrap_or_else(|| reason.clone()),
             )),
-            SseEvent::TaskFailed { reason, .. } => Some(("failed", self.redact(reason))),
-            SseEvent::TaskCancelled { reason, .. } => Some(("cancelled", self.redact(reason))),
-            SseEvent::TaskStagnated { reason, .. } => Some(("stagnated", self.redact(reason))),
+            SseEvent::TaskFailed { reason, .. } => Some(("failed", reason.clone())),
+            SseEvent::TaskCancelled { reason, .. } => Some(("cancelled", reason.clone())),
+            SseEvent::TaskStagnated { reason, .. } => Some(("stagnated", reason.clone())),
             _ => None,
         };
         self.terminal_record = record;
-        let _ = self.device.emergency_stop().await;
         self.terminated = true;
         self.trace(
             "task_done",
@@ -303,9 +320,8 @@ impl<'a> TaskContext<'a> {
     }
 
     pub(crate) async fn fail_and_emit(&mut self, code: AtomErrorCode, reason: impl AsRef<str>) {
-        let clean = self.redact(reason.as_ref());
         self.finish_terminal(SseEvent::TaskFailed {
-            reason: clean,
+            reason: reason.as_ref().to_owned(),
             error_code: Some(code),
             total_steps: self.total_steps,
             total_elapsed_ms: self.elapsed_ms(),

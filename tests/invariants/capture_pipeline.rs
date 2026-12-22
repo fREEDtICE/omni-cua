@@ -543,6 +543,15 @@ async fn live_macos_screencapturekit_captures_valid_png_frame_and_stops_cleanly(
     assert_eq!((pw, ph), (pkt.width, pkt.height));
 
     capture.stop();
+    // A final frame can arrive while the PNG is decoded. Check the sender is already
+    // gone before acknowledging that frame, then verify no further updates arrive.
+    assert!(rx.has_changed().is_err(), "capture sender outlived stop");
+    let last = rx.borrow_and_update().clone().expect("missing last frame");
+    assert!(last.frame_seq >= pkt.frame_seq);
+    eprintln!(
+        "ScreenCaptureKit first={} last={}",
+        pkt.frame_seq, last.frame_seq
+    );
     let closed = tokio::time::timeout(Duration::from_secs(2), rx.changed())
         .await
         .expect("timed out waiting for channel closure after stop");

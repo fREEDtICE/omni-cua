@@ -11,11 +11,27 @@ use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::e2e_harness::{
-    MockRemoteDevice, build_external_device_router, image_count, message_texts, openai_sse_events,
-    spawn_http_router, spawn_omni_cua_serve,
+    MockRemoteDevice, assert_terminal, build_external_device_router, image_count, message_texts,
+    openai_sse_events, spawn_http_router, spawn_omni_cua_serve,
 };
 
-/// User-facing black-box E2E #1 (real `omni-cua serve` binary):
+async fn submit_task(client: &reqwest::Client, url: &str, request: Value) -> String {
+    let stream = client
+        .post(url)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_terminal(&stream, "task_completed");
+    stream
+}
+
+/// User-facing black-box E2E-19 (real `omni-cua serve` binary):
 /// Interactive long-session flow — idle status -> live `running` status (redacted, zero-image) ->
 /// default `continue` follow-up preserving history & `SealedPrefix` -> explicit `fresh` reset
 /// preserving `SealedPrefix` -> `DELETE` session -> `404` status.
@@ -102,17 +118,10 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
     let t1_client = client.clone();
     let t1_url = format!("{api_url}/v1/sessions/{sid}/tasks");
     let t1_goal = format!("remember todo item alpha ({goal_secret})");
-    let t1_handle = tokio::spawn(async move {
-        t1_client
-            .post(t1_url)
-            .json(&json!({ "goal": t1_goal }))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap()
-    });
+    let t1_handle =
+        tokio::spawn(
+            async move { submit_task(&t1_client, &t1_url, json!({"goal":t1_goal})).await },
+        );
     entered_t1.notified().await;
     let running_raw = client
         .get(format!("{api_url}/v1/sessions/{sid}/status"))
@@ -136,28 +145,23 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
 
     // 3. Task 2 (default `continue`): inherits Task 1 memory & byte-identical SealedPrefix.
     dev.publish_next_frame();
-    let t2_sse = client
-        .post(format!("{api_url}/v1/sessions/{sid}/tasks"))
-        .json(&json!({ "goal": "send todo item alpha to notes" }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let task_url = format!("{api_url}/v1/sessions/{sid}/tasks");
+    let t2_sse = submit_task(
+        &client,
+        &task_url,
+        json!({"goal":"send todo item alpha to notes"}),
+    )
+    .await;
     assert!(t2_sse.contains("task_completed"));
 
     // 4. Task 3 (explicit `fresh`): resets history while keeping identical SealedPrefix.
     dev.publish_next_frame();
-    let t3_sse = client
-        .post(format!("{api_url}/v1/sessions/{sid}/tasks"))
-        .json(&json!({ "goal": "unrelated weather lookup", "context_mode": "fresh" }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let t3_sse = submit_task(
+        &client,
+        &task_url,
+        json!({"goal":"unrelated weather lookup","context_mode":"fresh"}),
+    )
+    .await;
     assert!(t3_sse.contains("task_completed"));
 
     let post_status: Value = client
@@ -190,10 +194,25 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
     assert_eq!(bodies[0]["messages"][0], bodies[1]["messages"][0]);
     assert_eq!(bodies[0]["messages"][0], bodies[2]["messages"][0]);
     let t2_texts = message_texts(&bodies[1]);
+    assert!(
+        t2_texts
+            .iter()
+            .any(|t| t.contains("goal: remember todo item alpha"))
+    );
+    assert!(
+        t2_texts
+            .iter()
+            .any(|t| t.contains("task_outcome(completed): task-1-finished"))
+    );
     assert!(t2_texts.iter().any(|t| t.contains("task-1-finished")));
     assert!(t2_texts.iter().any(|t| t.contains("send todo item alpha")));
     assert_eq!(image_count(&bodies[1]), 2);
     let t3_texts = message_texts(&bodies[2]);
+    assert!(
+        !t3_texts
+            .iter()
+            .any(|t| t.contains("todo item alpha") || t.contains("task_outcome("))
+    );
     assert!(!t3_texts.iter().any(|t| t.contains("task-1-finished")));
     assert!(
         t3_texts
@@ -206,7 +225,7 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
     node_srv.abort();
 }
 
-/// User-facing black-box E2E #2 (real `omni-cua serve` binary):
+/// User-facing black-box E2E-20 (real `omni-cua serve` binary):
 /// Local bounded-context model (Ollama-style) automatically compacts via L1+L2 deterministic
 /// epoch ledger and records `context_compacted` in `OMNI_CUA_TRACE_FILE`, while a misconfigured
 /// tiny `context_window` fails cleanly before issuing any upstream model call.
@@ -239,7 +258,7 @@ async fn blackbox_e2e_bounded_context_compaction_and_hard_guard() {
                 } else {
                     r#"{"done":true,"summary":"bounded-local-vl-complete"}"#.to_string()
                 };
-                let prompt_tokens = if step == 2 { 3_400 } else { 2_200 };
+                let prompt_tokens = if step == 2 { 3_400 } else { 1_200 };
                 let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
                 tokio::spawn(async move {
                     for ev in openai_sse_events(&content, prompt_tokens) {
@@ -316,6 +335,20 @@ async fn blackbox_e2e_bounded_context_compaction_and_hard_guard() {
 
     let bodies = seen.lock().unwrap().clone();
     assert_eq!(bodies.len(), 4);
+    assert_terminal(&sse, "task_completed");
+    for pair in bodies.windows(2) {
+        assert_eq!(pair[0]["messages"][0], pair[1]["messages"][0]);
+    }
+    let images: Vec<_> = bodies.iter().map(image_count).collect();
+    assert_eq!(images, [1, 2, 3, 1]);
+    for pair in bodies[..3].windows(2) {
+        assert!(
+            pair[1]["messages"]
+                .as_array()
+                .unwrap()
+                .starts_with(pair[0]["messages"].as_array().unwrap())
+        );
+    }
     let last_texts = message_texts(bodies.last().unwrap());
     assert!(
         last_texts
@@ -387,6 +420,7 @@ async fn blackbox_e2e_bounded_context_compaction_and_hard_guard() {
         tiny_sse.contains("task_failed") && tiny_sse.contains("context_window"),
         "expected explicit context_window hard-guard task_failed, got: {tiny_sse}"
     );
+    assert_terminal(&tiny_sse, "task_failed");
     assert_eq!(tiny_calls.load(Ordering::SeqCst), 0);
 
     tiny_model_srv.abort();

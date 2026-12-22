@@ -91,6 +91,45 @@ mod concurrency_and_safety {
         }
     }
 
+    #[tokio::test]
+    async fn e2e_13_unconfirmed_releases_survive_for_retry_and_fail_stop() {
+        struct RejectFirstUp(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl ActionDriver for RejectFirstUp {
+            async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError> {
+                if matches!(op, AtomOp::PointerUp { .. })
+                    && self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    Err(ActionExecError::Driver {
+                        code: omni_cua_protocol::AtomErrorCode::PermissionDenied,
+                        message: "up rejected".into(),
+                    })
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+        let (node, _) = LocalDeviceNode::new(
+            Arc::new(StaticScanner::macos(640, 400, 1.0)),
+            Arc::new(RejectFirstUp(true.into())),
+        );
+        node.execute_atoms(vec![
+            AtomOp::KeyDown {
+                key: KeyCode::Shift,
+            },
+            AtomOp::PointerDown {
+                button: PointerButton::Left,
+                pointer_id: 0,
+            },
+        ])
+        .await
+        .unwrap();
+        assert!(node.emergency_stop().await.is_err());
+        assert!(!node.is_action_state_clean().await);
+        node.emergency_stop().await.unwrap();
+        assert!(node.is_action_state_clean().await);
+    }
+
     #[derive(Debug)]
     struct LeakyErrorTransport {
         cfg: ModelConfig,

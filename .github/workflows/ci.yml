@@ -50,6 +50,7 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features failpoints --all-targets -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
+          cargo clippy -p omni-cua-harness-tests --features live-device,live-model --tests -- -D warnings
           cargo clippy -p omni-cua-harness-tests --features live-model --tests -- -D warnings
 
       - name: Enforce architectural boundaries, affected-crates & unified anti-bloat guard
@@ -160,6 +161,7 @@ jobs:
           )
           cargo clippy --workspace --lib --bins -- -D warnings "${PROD_FORBID_LINTS[@]}"
           cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
+          cargo clippy -p omni-cua-harness-tests --features live-device,live-model --tests -- -D warnings
 
       - name: Build & run unit, invariant, contract, failpoints & black-box tests
         run: |

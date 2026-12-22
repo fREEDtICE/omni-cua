@@ -12,7 +12,7 @@ use crate::session_memory::{
 use crate::stagnation::StagnationGuard;
 use crate::steer::{
     ActiveSteerGuard, SteerError, SteerHub, SteerRequest, SteerResponse, UrgentInterrupt,
-    apply_deferred_subgoals, apply_urgent_steers, has_pending_urgent,
+    apply_deferred_subgoals, apply_urgent_steers, deactivate_steer_hub, has_pending_urgent,
 };
 use crate::task_context::{
     TaskContext, TaskContextInit, handle_empty_model_turn, map_device_error, resolve_exact_secrets,
@@ -223,6 +223,7 @@ impl SessionBrain {
     /// Signals cancellation to any running task (both HTTP `/tasks` and direct Rust SDK `run_task`)
     /// and immediately triggers `<50ms` `emergency_stop`.
     pub async fn stop(&self) -> Result<(), DeviceNodeError> {
+        deactivate_steer_hub(&self.steer_hub);
         if let Ok(guard) = self.active_cancels.lock() {
             for tx in guard.iter() {
                 let _ = tx.send(true);
@@ -592,6 +593,10 @@ impl SessionBrain {
                 ctx.cancel_and_emit().await;
                 return None;
             }
+            _ = tokio::time::sleep_until(ctx.deadline) => {
+                ctx.fail_and_emit(AtomErrorCode::InternalError, "task exceeded timeout_ms during scan").await;
+                return None;
+            }
             res = self.device.scan(ScanRequest {
                 include_installed_apps: true,
                 app_query: None,
@@ -623,6 +628,10 @@ impl SessionBrain {
             biased;
             _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
                 ctx.cancel_and_emit().await;
+                return None;
+            }
+            _ = tokio::time::sleep_until(ctx.deadline) => {
+                ctx.fail_and_emit(AtomErrorCode::InternalError, "task exceeded timeout_ms during subscribe_frames").await;
                 return None;
             }
             res = self.device.subscribe_frames(ctx.req.stream_config.clone()) => res,
