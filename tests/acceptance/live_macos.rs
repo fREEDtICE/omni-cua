@@ -1,6 +1,6 @@
 //! E2E-08/13/16/17/18. Real macOS HID, ScreenCaptureKit and a foreground AppKit target.
 //! Run on an unlocked, idle desktop. No external model is contacted.
-use super::e2e_harness::{assert_terminal, image_count, message_texts, spawn_omni_cua_serve};
+use super::e2e_harness::{assert_terminal, image_count, message_texts};
 use super::safety_e2e::{Fault, Session, deadline};
 use super::{ChildKillGuard, spawn_listening_binary};
 use reqwest::{Client, StatusCode};
@@ -98,7 +98,11 @@ struct Desktop {
 
 impl Desktop {
     async fn open(remote: bool, model: Value) -> Self {
-        let (api, _runtime) = spawn_omni_cua_serve(None);
+        Self::with_env(remote, model, &[]).await
+    }
+
+    async fn with_env(remote: bool, model: Value, env: &[(&str, &str)]) -> Self {
+        let (api, _runtime) = crate::e2e_harness::spawn_with_env(None, env);
         let node = remote.then(spawn_node);
         let client = Client::builder()
             .timeout(Duration::from_secs(90))

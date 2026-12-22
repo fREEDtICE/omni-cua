@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = {"regression": [], "device": ["live-device"], "user": ["user-e2e"]}
@@ -19,7 +20,7 @@ def options():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("layer", choices=FEATURES)
     cli.add_argument("--list", action="store_true", help="List selected tests without running them")
-    cli.add_argument("--case", choices=["01", "11", "16", "18"], help="Run one original user task")
+    cli.add_argument("--case", choices=["01", "08", "11", "16", "18"], help="Run one original user task")
     cli.add_argument("--provider", choices=["ollama", "deepseek"])
     cli.add_argument("--model", help="Model name, never an API key")
     args = cli.parse_args()
@@ -65,8 +66,11 @@ def main():
               args.provider, flush=True)
     started = datetime.datetime.now(datetime.timezone.utc)
     results = {test: "incomplete" for test in tests}
-    run = subprocess.run([*cmd, "--test-threads=1", "--show-output"], env=env,
-                         stdout=subprocess.PIPE, text=True)
+    with tempfile.TemporaryDirectory(prefix="omni-timing-") as timing:
+        if args.layer == "user" and args.case in (None, "08") and not env.get("OMNI_CUA_TRACE_DIR"):
+            env["OMNI_CUA_E2E_TIMING_DIR"] = timing
+        run = subprocess.run([*cmd, "--test-threads=1", "--show-output"], env=env,
+                             stdout=subprocess.PIPE, text=True)
     print(run.stdout, end="")
     for name, outcome in re.findall(r"^test (\S+) \.\.\. (ok|FAILED)$", run.stdout, re.M):
         if name in results:

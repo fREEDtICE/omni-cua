@@ -426,3 +426,133 @@ fn e2e_16_click_then_split_drag_is_not_a_drag_batch() {
     assert!(!continuous_drag(&[path], 16, true));
     assert!(!continuous_drag(&[&path[1..]], 3, true));
 }
+
+/// Local client receive times. Record only events whose complete SSE delimiter has arrived.
+#[derive(Default)]
+pub(super) struct Timeline {
+    pub wire: Vec<u8>,
+    parsed: usize,
+    pub timings: Vec<(String, u128)>,
+}
+
+impl Timeline {
+    pub(super) fn receive(&mut self, chunk: &[u8], us: u128) {
+        self.wire.extend_from_slice(chunk);
+        while let Some(i) = self.wire[self.parsed..]
+            .windows(2)
+            .position(|v| v == b"\n\n")
+        {
+            let record = std::str::from_utf8(&self.wire[self.parsed..self.parsed + i]).unwrap();
+            if let Some(kind) = record.lines().find_map(|s| s.strip_prefix("event:")) {
+                self.timings.push((kind.trim().to_owned(), us));
+            }
+            self.parsed += i + 2;
+        }
+    }
+
+    pub(super) fn ack(&self) -> Option<u128> {
+        self.timings
+            .iter()
+            .find(|(kind, _)| kind == "action_executed")
+            .map(|v| v.1)
+    }
+
+    pub(super) fn early(&self, end: Option<u128>) -> bool {
+        let Some((ack, end)) = self.ack().zip(end) else {
+            return false;
+        };
+        let mut plans = 0;
+        let mut receipts = 0;
+        for (name, _) in &self.timings {
+            match name.as_str() {
+                "action_planned" if plans == receipts => plans += 1,
+                "action_executed" if plans == receipts + 1 => receipts += 1,
+                "action_executed" | "action_planned" => return false,
+                _ => {}
+            }
+        }
+        ack < end
+            && plans == receipts
+            && self
+                .timings
+                .last()
+                .is_some_and(|(name, t)| name == "task_completed" && *t >= end)
+            && self.timings.windows(2).all(|pair| pair[0].1 <= pair[1].1)
+    }
+}
+
+#[test]
+fn e2e_08_only_count_a_complete_receipt_before_eof() {
+    assert_eq!(
+        goal("08"),
+        "依次输入三行内容：第一行 alpha、第二行 beta、第三行 gamma，每行后按回车"
+    );
+    let mut stream = Timeline::default();
+    stream.receive(
+        b"event: action_planned\n\nevent: action_executed\ndata: {}\n",
+        100,
+    );
+    assert_eq!(stream.ack(), None);
+    stream.receive(b"\n", 104);
+    assert_eq!(stream.ack(), Some(104));
+    stream.receive(b"event: task_completed\n\n", 110);
+    assert!(stream.early(Some(105)));
+    for end in [None, Some(103), Some(104)] {
+        assert!(!stream.early(end));
+    }
+    for payload in [
+        "event: action_planned\n\nevent: action_executed\n\nevent: task_completed\n\n",
+        "event: action_executed\n\nevent: action_planned\n\n",
+    ] {
+        let mut bad = Timeline::default();
+        bad.receive(payload.as_bytes(), 100);
+        assert!(!bad.early(Some(101)));
+    }
+}
+
+pub(super) fn first_receipt_turn(events: &str) -> Option<u64> {
+    let mut plan = None;
+    let mut ack = None;
+    for line in events.lines() {
+        let row: Value = serde_json::from_str(line).ok()?;
+        let event = &row["event"];
+        let kind = event["event"].as_str()?;
+        if !matches!(kind, "action_planned" | "action_executed") {
+            continue;
+        }
+        let turn = row["turn"].as_u64().filter(|n| *n > 0)?;
+        match (kind, event["step"].as_u64()?) {
+            ("action_planned", 1) if plan.is_none() => plan = Some(turn),
+            ("action_executed", 1) if plan == Some(turn) && ack.is_none() => ack = Some(turn),
+            (_, step) if step > 1 && ack.is_some() => (),
+            _ => return None,
+        }
+    }
+    ack
+}
+
+#[test]
+fn e2e_08_do_not_substitute_a_later_model_turn_for_missing_evidence() {
+    let plan = r#"{"turn":3,"event":{"event":"action_planned","step":1}}"#;
+    let ack = r#"{"turn":3,"event":{"event":"action_executed","step":1}}"#;
+    let later = r#"{"turn":4,"event":{"event":"action_executed","step":2}}"#;
+    assert_eq!(first_receipt_turn(&[plan, ack, later].join("\n")), Some(3));
+    for lines in [
+        vec![plan, later],
+        vec![ack],
+        vec![plan, "{", later],
+        vec![plan, r#"{"turn":3,"event":"withheld"}"#, later],
+        vec![
+            plan,
+            r#"{"turn":4,"event":{"event":"action_executed","step":1}}"#,
+        ],
+        vec![plan, ack, ack],
+        vec![
+            plan,
+            ack,
+            r#"{"turn":4,"event":{"event":"action_executed","step":1}}"#,
+        ],
+    ] {
+        assert_eq!(first_receipt_turn(&lines.join("\n")), None);
+    }
+}

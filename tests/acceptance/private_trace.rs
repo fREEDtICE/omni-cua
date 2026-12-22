@@ -156,6 +156,11 @@ async fn private_trace_matches_wire_and_isolates_tasks() {
             ][i]
         );
         if i == 0 {
+            assert!(
+                meta["last_chunk_unix_us"]
+                    .as_u64()
+                    .is_some_and(|v| v >= u64::try_from(nonce / 1000).unwrap())
+            );
             assert_eq!(
                 fs::read_to_string(turn.join("request.json")).unwrap(),
                 incoming.lock().unwrap()[0]

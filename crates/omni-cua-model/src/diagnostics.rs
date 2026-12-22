@@ -100,6 +100,7 @@ pub(super) struct Exchange<'a> {
     stream: bool,
     data: Vec<u8>,
     chunks: Vec<(u128, usize)>,
+    last_chunk_unix_us: Option<u128>,
     overflow: bool,
 }
 
@@ -119,12 +120,17 @@ impl<'a> Exchange<'a> {
             stream,
             data: Vec::new(),
             chunks: Vec::new(),
+            last_chunk_unix_us: None,
             overflow: false,
         };
         log.request = log.save("request.json", body);
         Some(log)
     }
     pub fn chunk(&mut self, bytes: &[u8]) {
+        self.last_chunk_unix_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_micros());
         if self.chunks.len() >= CHUNK_LIMIT || bytes.len() > LIMIT.saturating_sub(self.data.len()) {
             self.overflow = true;
         } else if !self.overflow {
@@ -218,7 +224,7 @@ impl Drop for Exchange<'_> {
             self.save(name, &self.data)
         };
         let meta = json!({"status":self.status,"outcome":self.outcome,"request":self.request,"response":response,
-            "elapsed_us":self.start.elapsed().as_micros(),"chunks":self.chunks});
+            "elapsed_us":self.start.elapsed().as_micros(),"last_chunk_unix_us":self.last_chunk_unix_us,"chunks":self.chunks});
         if file(&self.dir.join("meta.json"))
             .and_then(|mut f| f.write_all(meta.to_string().as_bytes()))
             .is_err()

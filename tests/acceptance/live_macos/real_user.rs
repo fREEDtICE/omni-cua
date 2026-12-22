@@ -288,3 +288,96 @@ async fn e2e_18_circle() {
         "no continuous pointer batch"
     );
 }
+
+fn first_action_end(dir: &std::path::Path, pid: u32) -> Option<u64> {
+    let mut tasks = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(&format!("-{pid}-000000001"))
+        });
+    let task = tasks.next()?.path();
+    if tasks.next().is_some() {
+        return None;
+    }
+    let events = std::fs::read_to_string(task.join("events.jsonl")).ok()?;
+    let n = crate::user_evidence::first_receipt_turn(&events)?;
+    let turn = task.join(format!("turn-{n:03}"));
+    let meta: Value = serde_json::from_slice(&std::fs::read(turn.join("meta.json")).ok()?).ok()?;
+    let body = std::fs::read_to_string(turn.join("response.sse")).ok()?;
+    if meta["outcome"] != "complete"
+        || !body.lines().any(|l| {
+            l.strip_prefix("data:")
+                .is_some_and(|s| s.trim() == "[DONE]")
+        })
+    {
+        return None;
+    }
+    meta["last_chunk_unix_us"].as_u64()
+}
+
+#[tokio::test]
+async fn e2e_08_streaming_editor() {
+    let _desktop = DESKTOP.lock().await;
+    let config = model();
+    let root = std::env::var("OMNI_CUA_TRACE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("OMNI_CUA_E2E_TIMING_DIR").ok())
+        .expect("run via scripts/test-e2e.py user or set OMNI_CUA_TRACE_DIR");
+    let mut editor = Canvas::with_mode("editor");
+    let start = editor.read("arm");
+    assert!(released(&start) && start["text"] == "" && start["editing"] == true);
+    let d = Desktop::with_env(false, config, &[("OMNI_CUA_TRACE_DIR", root.as_str())]).await;
+    let mut timeline = crate::user_evidence::Timeline::default();
+    let result = async {
+        let mut response = d
+            .client
+            .post(format!("{}/tasks", d.url))
+            .timeout(Duration::from_secs(200))
+            .json(&json!({"goal":goal("08"), "max_steps":12, "timeout_ms":180000}))
+            .send()
+            .await?
+            .error_for_status()?;
+
+        while let Some(chunk) = response.chunk().await? {
+            let us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros();
+            timeline.receive(&chunk, us);
+        }
+        Ok::<_, reqwest::Error>(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = d.client.post(format!("{}/stop", d.url)).send().await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let state = editor.read("state");
+    let ack = timeline.ack();
+    let end = first_action_end(std::path::Path::new(&root), d._runtime.0.id()).map(u128::from);
+    d.close().await;
+    let text_ok = state["text"] == "alpha\nbeta\ngamma\n";
+    let returns_ok = state["returns"] == json!([5, 10, 16]);
+    let early = timeline.early(end);
+    let evidence = json!({"case":"08","editor_ok":text_ok,"returns_ok":returns_ok,"ack_before_end":early,
+        "ack_us":ack,"model_end_us":end,"sse":timeline.timings});
+    eprintln!("USER_E2E {evidence}");
+    result.expect("user task SSE failed");
+    let events = assert_terminal(
+        std::str::from_utf8(&timeline.wire).unwrap(),
+        "task_completed",
+    );
+    let plans = batches(&events, false, false);
+    assert!(plans[0][0] == json!({"op":"text_input","text":"alpha"}));
+    assert!(returns_ok, "expected a Return key after each line");
+    assert!(released(&state) && state["editing"] == true && state["visible"] == true && text_ok);
+    assert!(
+        early,
+        "first action receipt did not precede the model stream end"
+    );
+}

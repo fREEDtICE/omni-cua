@@ -85,14 +85,15 @@ python3 scripts/test-e2e.py user --provider ollama --model qwen3-vl:8b --case 18
 python3 scripts/test-e2e.py user --provider deepseek --model deepseek-flash --case 01
 ```
 
-省略 `--case` 会串行运行下列四项。脚本只在 `user` 层启用 `user-e2e`，该特性依赖 `live-device` 和 `live-model`。CI 编译检查真机路径，日常回归不启动桌面或真实模型。
+省略 `--case` 会串行运行下列五项。脚本只在 `user` 层启用 `user-e2e`，该特性依赖 `live-device` 和 `live-model`。CI 编译检查真机路径，日常回归不启动桌面或真实模型。
 
 - **01 浏览器**。要求 Retina 2x，已安装的浏览器仅限 Safari 或 Arc，默认浏览器须在扫描清单内。通过浏览器的 Apple Events 脚本接口只读核对地址与滚动位置。权限不足、无可滚动距离或无法确认到底均不会通过。脚本不修改浏览器设置。
+- **08 流式输入**。用空白 AppKit 编辑器核对三行内容和每一行末尾的回车事件。逐条记录客户端 SSE 到达时间，并与首批动作对应模型流最后一块的接收时间比较。运行包含 08 的用户套件时，如未指定 `OMNI_CUA_TRACE_DIR`，脚本仅为 08 用私有临时目录记录调用并在退出时清理。
 - **11 计算器**。初始显示不能已有 46。模型自行探测应用，最后由 macOS 辅助功能读取前台计算器的表达式与结果。
 - **16 网页滑块**。计划未固定逐字指令，两个模式使用同一条任务「在当前网页的名称输入框里填入“测试”，再将进度滑块从20%平滑拖到80%。确认文字和滑块值后结束。」同机两进程只覆盖回环链路。核对 WebKit 收到的文字、同批次内的单次拖动、连续进度和两端 SSE 事件顺序。此页面将单步跳变超过 15 个百分点视为不连续。
 - **18 画圆**。准备空白画板，按真实收到的单笔点列核对样本数、闭合、比例、半径波动和绕行情况。另要求圆度（4π × 面积 ÷ 周长²）至少为 0.95，避免把沿方形边缘采样的轨迹算作圆。只在其他应用中绘图时，本画板没有可验收的轨迹。
 
-01、11、18 的目标直接从[验收计划](docs/02-e2e-test-plan.md)读取。另保留两条受控 Ollama 专项诊断，使用 `OMNI_CUA_OLLAMA_MODEL` 和受限的结构化输出，单独运行，不计入真实用户路径。
+01、08、11、18 的目标直接从[验收计划](docs/02-e2e-test-plan.md)读取。另保留两条受控 Ollama 专项诊断，使用 `OMNI_CUA_OLLAMA_MODEL` 和受限的结构化输出，单独运行，不计入真实用户路径。
 
 ```bash
 cargo build -p omni-cua-runtime -p omni-cua-node-server
@@ -109,7 +110,7 @@ cargo test -p omni-cua-harness-tests --features live-device,live-model --test ac
 
 ### 本机调用记录
 
-在启动 Runtime 前显式设置 `OMNI_CUA_TRACE_DIR="$PWD/runs/private"`。每项任务有独立目录，`events.jsonl` 按时间记录已脱敏的任务事件、动作、回执、用量和终态。`turn-001/` 等子目录保存实际发送的 `request.json`、接收的 `response.sse` 或 `response.json`。`meta.json` 记录 HTTP 状态、每块数据相对开始的微秒数与字节数，以及记录是否完整。流式请求记录到消费结束，截断或取消时只保留已收到的部分。
+在启动 Runtime 前显式设置 `OMNI_CUA_TRACE_DIR="$PWD/runs/private"`。每项任务有独立目录，`events.jsonl` 按时间记录已脱敏的任务事件、动作、回执、用量和终态。`turn-001/` 等子目录保存实际发送的 `request.json`、接收的 `response.sse` 或 `response.json`。`meta.json` 记录 HTTP 状态、每块数据相对开始的微秒数与字节数、最后一块数据的接收时间（Unix 微秒），以及记录是否完整。流式请求记录到消费结束，截断或取消时只保留已收到的部分。
 
 默认关闭。只在自有私密目录短时开启，检查后删除。内容可能包含整屏图像、应用列表、剪贴板和用户输入。Unix 任务目录权限为 0700，文件为 0600，其他平台请预先限制父目录访问。不会采集请求头或请求 URL。公开错误事件仅包含上游 HTTP 状态，隐藏错误正文。检测到密钥则不保存对应正文，标记为 `withheld`。单份正文超过 32 MiB 或响应超过 65536 块时标记为 `too_large`。普通性能日志继续由 `OMNI_CUA_TRACE_FILE` 单独控制。
 

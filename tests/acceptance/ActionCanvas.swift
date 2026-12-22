@@ -8,6 +8,18 @@ final class TestWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 }
 
+// Count Return key events independently of the final string (e.g. a paste).
+final class Editor: NSTextView {
+    var returns: [Int] = []
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 {
+            returns.append(string.utf16.count)
+        }
+        super.keyDown(with: event)
+    }
+}
+
 final class Canvas: NSView, WKScriptMessageHandler {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -15,6 +27,19 @@ final class Canvas: NSView, WKScriptMessageHandler {
     var selected = Set<Int>()
     var slider = 0.2
     var text = ""
+    var editor: Editor?
+
+    func showEditor() {
+        let view = Editor(frame: bounds)
+        view.isRichText = false
+        view.font = .systemFont(ofSize: 32)
+        view.textContainerInset = NSSize(width: 50, height: 60)
+        view.isAutomaticSpellingCorrectionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        addSubview(view)
+        editor = view
+        window?.makeFirstResponder(view)
+    }
     var scrolled = false
     var down = false
     var shift = false
@@ -180,7 +205,7 @@ final class Canvas: NSView, WKScriptMessageHandler {
             "shift": shift || CGEventSource.keyState(.combinedSessionState, key: 56),
             "down": down || CGEventSource.buttonState(.combinedSessionState, button: .left),
             "pressed": down, "selected": selected.count, "slider": slider,
-            "scrolled": scrolled, "text": text, "strokes": ink.count,
+            "scrolled": scrolled, "text": editor?.string ?? text, "returns": editor?.returns ?? [], "editing": editor != nil && window?.firstResponder === editor, "strokes": ink.count,
             "points": (ink.last ?? []).map { [$0.x, $0.y] }
         ]
         let data = try! JSONSerialization.data(withJSONObject: state)
@@ -206,6 +231,7 @@ window.level = mode == "actions" ? .floating : .normal
 window.makeKeyAndOrderFront(nil)
 window.makeFirstResponder(canvas)
 if mode == "combo" { canvas.showForm() }
+if mode == "editor" { canvas.showEditor() }
 app.activate(ignoringOtherApps: true)
 DispatchQueue.global().async {
     while let command = readLine() {
