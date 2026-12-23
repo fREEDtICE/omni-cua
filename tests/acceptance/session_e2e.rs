@@ -45,7 +45,7 @@ fn assert_recovery_prompt(body: &Value) {
         "end the response after dismissal",
         "next screenshot",
         "without explicit authorization",
-        "no_visual_change",
+        "Judge the result after each batch",
         "change strategy",
         "different control",
         "nearby coordinates",
@@ -257,7 +257,9 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
 /// tiny `context_window` fails cleanly before issuing any upstream model call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blackbox_e2e_bounded_context_compaction_and_hard_guard() {
-    let dev = MockRemoteDevice::new();
+    // Compaction needs distinct images. The default fixture repeats the same JPEG.
+    let mut dev = MockRemoteDevice::new();
+    dev.png_frame = Some(|seq| crate::e2e_harness::grayscale(&vec![seq as u8; 640 * 400]));
     let (node_url, node_srv) = spawn_http_router(build_external_device_router(dev.clone())).await;
 
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -362,31 +364,7 @@ async fn blackbox_e2e_bounded_context_compaction_and_hard_guard() {
     let bodies = seen.lock().unwrap().clone();
     assert_eq!(bodies.len(), 4);
     assert_terminal(&sse, "task_completed");
-    for pair in bodies.windows(2) {
-        assert_eq!(pair[0]["messages"][0], pair[1]["messages"][0]);
-    }
-    let images: Vec<_> = bodies.iter().map(image_count).collect();
-    assert_eq!(images, [1, 2, 3, 1]);
-    for pair in bodies[..3].windows(2) {
-        assert!(
-            pair[1]["messages"]
-                .as_array()
-                .unwrap()
-                .starts_with(pair[0]["messages"].as_array().unwrap())
-        );
-    }
-    let last_texts = message_texts(bodies.last().unwrap());
-    assert!(
-        last_texts
-            .iter()
-            .any(|t| t.contains("complete 4-step local workflow"))
-    );
-    assert!(
-        last_texts
-            .iter()
-            .any(|t| t.starts_with("compacted_session_ledger("))
-    );
-    assert_eq!(image_count(bodies.last().unwrap()), 1);
+    assert_compacted_history(&bodies, dev.png_frame.unwrap());
 
     let trace_raw = std::fs::read_to_string(&trace_path).unwrap();
     let _ = std::fs::remove_file(&trace_path);
@@ -452,4 +430,35 @@ async fn blackbox_e2e_bounded_context_compaction_and_hard_guard() {
     tiny_model_srv.abort();
     model_srv.abort();
     node_srv.abort();
+}
+
+fn assert_compacted_history(bodies: &[Value], image: fn(u64) -> Option<String>) {
+    for pair in bodies.windows(2) {
+        assert_eq!(pair[0]["messages"][0], pair[1]["messages"][0]);
+    }
+    let images: Vec<_> = bodies.iter().map(image_count).collect();
+    assert_eq!(images, [1, 2, 3, 1]);
+    for (seq, body) in (1..=4).zip(bodies) {
+        assert!(body.to_string().contains(&image(seq).unwrap()));
+    }
+    for pair in bodies[..3].windows(2) {
+        assert!(
+            pair[1]["messages"]
+                .as_array()
+                .unwrap()
+                .starts_with(pair[0]["messages"].as_array().unwrap())
+        );
+    }
+    let last_texts = message_texts(bodies.last().unwrap());
+    assert!(
+        last_texts
+            .iter()
+            .any(|t| t.contains("complete 4-step local workflow"))
+    );
+    assert!(
+        last_texts
+            .iter()
+            .any(|t| t.starts_with("compacted_session_ledger("))
+    );
+    assert_eq!(image_count(bodies.last().unwrap()), 1);
 }

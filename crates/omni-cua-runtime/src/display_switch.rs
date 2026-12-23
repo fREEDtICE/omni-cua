@@ -43,6 +43,7 @@ pub(crate) async fn await_initial_changed_frame(
     let outcome = tokio::select! {
         biased;
         res = wait_for_l1_changed_frame(
+            ctx.device,
             frame_rx,
             &mut probe_seq,
             ctx.req.stream_config.diff_threshold,
@@ -115,6 +116,7 @@ pub(crate) async fn observe_post_turn_delta(
         )
     };
     let settle_start = Instant::now();
+    let ack_seq = ctx.last_frame_seq;
     let (urgent_rx, steer_hub) = steer.split_mut();
     let mut probe_seq = ctx.last_frame_seq;
     let maybe_frame = tokio::select! {
@@ -139,43 +141,12 @@ pub(crate) async fn observe_post_turn_delta(
     ctx.last_frame_seq = probe_seq;
     let settle_ms = u64::try_from(settle_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let settled = matches!(maybe_frame, FrameWaitOutcome::Ready(_));
     match maybe_frame {
-        FrameWaitOutcome::Ready(frame) => {
-            if policy.auto_follow_display
-                && let Some(app_hint) = policy.opened_app_id
-                && frame.changed_ratio < AUTO_FOLLOW_SMALL_DELTA_RATIO
-            {
-                match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, true)
-                    .await
-                {
-                    AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
-                    AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
-                    AutoFollowOutcome::NoSwitch => {}
-                }
-            }
-            ctx.trace_settle(settle_ms, "frame_ready", Some(frame.changed_ratio));
-            let diff_threshold = ctx.req.stream_config.diff_threshold;
-            let effective_ratio = if frame_has_visual_change(&frame, diff_threshold) {
-                frame.changed_ratio.max(diff_threshold + f32::EPSILON)
-            } else {
-                frame.changed_ratio
-            };
-            if let Some(stagnated) =
-                stagnation.observe_step(effective_ratio, ctx.total_steps, ctx.elapsed_ms())
-            {
-                ctx.finish_terminal(stagnated).await;
-                return FrameLoopOutcome::Terminated;
-            }
-            if emit_frame_delta(ctx, memory, &frame).await {
-                FrameLoopOutcome::Continue
-            } else {
-                FrameLoopOutcome::Terminated
-            }
-        }
         FrameWaitOutcome::Cancelled => {
             ctx.trace_settle(settle_ms, "cancelled", None);
             ctx.cancel_and_emit().await;
-            FrameLoopOutcome::Terminated
+            return FrameLoopOutcome::Terminated;
         }
         FrameWaitOutcome::Disconnected => {
             ctx.trace_settle(settle_ms, "disconnected", None);
@@ -184,43 +155,85 @@ pub(crate) async fn observe_post_turn_delta(
                 "device video frame stream closed",
             )
             .await;
-            FrameLoopOutcome::Terminated
+            return FrameLoopOutcome::Terminated;
         }
-        FrameWaitOutcome::TimedOut => {
-            if policy.auto_follow_display
-                && let Some(app_hint) = policy.opened_app_id
-            {
-                match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, false)
-                    .await
-                {
-                    AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
-                    AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
-                    AutoFollowOutcome::NoSwitch => {}
-                }
-            }
-            ctx.trace_settle(settle_ms, "timeout_no_change", Some(0.0));
-            if let Some(stagnated) = stagnation.observe_step(0.0, ctx.total_steps, ctx.elapsed_ms())
-            {
-                ctx.finish_terminal(stagnated).await;
-                return FrameLoopOutcome::Terminated;
-            }
-            if let Some(frame) = frame_rx.borrow().as_ref()
-                && let Some(image) = ctx.completion.unseen_baseline(frame)
-            {
-                ctx.append_observation(memory, frame, format!(
-                    "pre_action_frame: {}. Captured before the action. Use for context only. It cannot confirm the effect of the action.", frame.frame_seq
-                ), Some(image));
-            }
-            memory.append_turn(
-                "user",
-                "post_action_observation: no_visual_change. If the goal is still unmet, do not repeat \
-                 the previous action. Look at the last screenshot again and take a different route NOW. \
-                 For a click with no effect, use another visible link or control for the same goal \
-                 instead of clicking the primary target again. Check for partial success before retrying.",
-            );
-            FrameLoopOutcome::Continue
+        _ => {}
+    }
+    let fresh = probe_seq > ack_seq;
+    let small = frame_rx
+        .borrow()
+        .as_ref()
+        .is_some_and(|f| f.changed_ratio < AUTO_FOLLOW_SMALL_DELTA_RATIO);
+    if policy.auto_follow_display
+        && let Some(app_hint) = policy.opened_app_id
+        && (!fresh || small)
+    {
+        match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, settled).await
+        {
+            AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
+            AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
+            AutoFollowOutcome::NoSwitch => {}
         }
     }
+    let Some(frame) = frame_rx.borrow_and_update().clone() else {
+        ctx.fail_and_emit(
+            AtomErrorCode::DeviceDisconnected,
+            "no video frame available",
+        )
+        .await;
+        return FrameLoopOutcome::Terminated;
+    };
+    let status = if frame.frame_seq <= ack_seq {
+        "latest_available"
+    } else if settled && frame.frame_seq == probe_seq {
+        "settled"
+    } else {
+        "settle_timeout"
+    };
+    ctx.last_frame_seq = frame.frame_seq;
+    ctx.trace_settle(settle_ms, status, Some(frame.changed_ratio));
+    let delivered = ctx.completion.presented_seq() == Some(frame.frame_seq);
+    // The latest-only slot may have coalesced an entire animation while the
+    // model was streaming. Describe the delivered result, not unseen motion.
+    let image = if delivered {
+        None
+    } else {
+        ctx.device.latest_frame_image(frame.frame_seq).await
+    };
+    let repeated = delivered
+        || match &image {
+            Some(img) => ctx.reusable_image(memory, &frame, img).is_some(),
+            None => !frame_has_visual_change(&frame, ctx.req.stream_config.diff_threshold),
+        };
+    ctx.completion.observation_status = Some(status);
+    let note = match status {
+        "latest_available" => {
+            "No newer sample after acknowledgement. This image may predate the action."
+        }
+        "settle_timeout" => "The screen may still be moving.",
+        _ => "The quiet window elapsed.",
+    };
+    let mut observation = format!(
+        "post_action_observation: {status}, frame_seq={}. {note}",
+        frame.frame_seq
+    );
+    if stagnation.observe_step(repeated) {
+        observation.push_str(" Several actions without new screen evidence. Review progress and consider a different strategy or report stagnation.");
+    }
+    if delivered {
+        memory.append_turn("user", observation);
+    } else if !crate::task_context::emit_frame_with_image(
+        ctx,
+        memory,
+        &frame,
+        image,
+        Some(observation),
+    )
+    .await
+    {
+        return FrameLoopOutcome::Terminated;
+    }
+    FrameLoopOutcome::Continue
 }
 
 pub(crate) enum AutoFollowOutcome {
@@ -333,7 +346,8 @@ pub(crate) async fn maybe_auto_follow_display(
 
     match frame_outcome {
         FrameWaitOutcome::Ready(frame) => {
-            let _ = stagnation.observe_step(1.0, ctx.total_steps, ctx.elapsed_ms());
+            stagnation.reset();
+            ctx.completion.observation_status = Some("display_switched");
             if emit_frame_delta(ctx, memory, &frame).await {
                 AutoFollowOutcome::SwitchedContinue
             } else {

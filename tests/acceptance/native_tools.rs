@@ -4,6 +4,8 @@ use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+mod observations;
+
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
 }
@@ -43,6 +45,19 @@ async fn run_at(
     stream: bool,
     provider: &str,
 ) -> (String, Vec<Value>) {
+    run_script(router, goal, stream, provider, move |i| {
+        std::future::ready(responses.get(i).cloned().unwrap_or_default())
+    })
+    .await
+}
+
+async fn run_script<F: Future<Output = Vec<u8>> + Send + 'static>(
+    router: Router,
+    goal: &str,
+    stream: bool,
+    provider: &str,
+    respond: impl Fn(usize) -> F + Clone + Send + Sync + 'static,
+) -> (String, Vec<Value>) {
     let (node, nh) = spawn_http_router(router).await;
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
@@ -50,9 +65,10 @@ async fn run_at(
         "/v1/chat/completions",
         post(move |Json(body): Json<Value>| {
             let mut seen = seen.lock().unwrap();
-            let response = responses.get(seen.len()).cloned().unwrap_or_default();
+            let index = seen.len();
             seen.push(body);
-            async move { response }
+            drop(seen);
+            respond(index)
         }),
     );
     let (url, mh) = spawn_http_router(model).await;
@@ -502,14 +518,30 @@ async fn no_single_stroke_cannot_be_proved_by_a_model_summary() {
     let (out, requests) = run(
         dev.clone(),
         "Draw a shape in one continuous stroke",
-        vec![reply(done())],
+        vec![
+            reply(done()),
+            reply(call(
+                "review",
+                "report_verification",
+                json!({"frame_seq":1,"verdict":"unmet","observation":"no stroke"}),
+            )),
+        ],
         true,
         "deepseek",
     )
     .await;
     assert_terminal(&out, "task_failed");
-    assert_eq!(requests.len(), 1);
-    assert!(out.contains("uninterrupted timed gesture"));
+    assert_eq!(requests.len(), 2);
+    let facts: Value = serde_json::from_str(
+        &message_texts(&requests[1])
+            .into_iter()
+            .find(|s| s.contains("paced_strokes"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(facts["strokes"], 0);
+    assert_eq!(facts["paced_strokes"], 0);
+    assert!(out.contains("unmet requirement"));
     assert!(dev.received.lock().unwrap().is_empty());
 }
 
@@ -807,7 +839,7 @@ async fn native_descriptions_distinguish_device_input_from_observation() {
         let prefix = match name {
             "get_current_screen" | "read_skill" | "scan_device" | "scan_apps" | "list_displays"
             | "locate_app_display" | "get_foreground_app" | "clipboard_get" => "Read-only.",
-            "propose_completion" => "Completion.",
+            "propose_completion" | "report_stagnation" => "Completion.",
             "sleep" => "Timing.",
             _ => "Device input.",
         };

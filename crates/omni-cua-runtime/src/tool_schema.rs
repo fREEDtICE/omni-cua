@@ -11,10 +11,10 @@ Group inputs not requiring feedback in a single balanced batch. Use a timed gest
 Look for a blocking dialog. If it is the user's target, follow their instruction. Otherwise use a reversible dismissal \
 only when safe, end the response after dismissal and check the next screenshot. Never grant permissions, accept terms, \
 send, pay or discard work without explicit authorization. Avoid unrelated windows. \
-Use observed app IDs. On APP_NOT_FOUND use a verified alternative. If the effect is absent or no_visual_change is reported, \
+Use observed app IDs. On APP_NOT_FOUND use a verified alternative. Judge the result yourself after each batch, even when pixels are reused. If the effect is absent, \
 check focus, partial success and receipts to avoid duplicate side effects. Change strategy, using a different control or \
 shortcut instead of nearby coordinates, repeated scrolling or waiting. \
-Only propose completion after verifying all requested results and process constraints against current evidence. \
+If no safe way to progress remains, use report_stagnation and explain the obstacle. Only propose completion after verifying all requested results and process constraints against current evidence. \
 An input receipt proves injection only. Never claim a missing or unobservable result.";
 
 fn object(props: Value, required: &[&str]) -> Value {
@@ -87,6 +87,7 @@ fn parameters(name: &str) -> Value {
             json!({"name":{"type":"string","enum":["keyboard","pointer","device","timing","clipboard","launch"]}}),
             &["name"],
         ),
+        "report_stagnation" => object(json!({"reason":text}), &["reason"]),
         "propose_completion" => object(
             json!({"summary":text,"frame_seq":{"type":"integer","minimum":1}}),
             &["summary", "frame_seq"],
@@ -107,7 +108,11 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         function(
             "get_current_screen",
-            "Read-only. Inspect the currently delivered screen reference. Reuses the image already in context.",
+            "Read-only. Check the latest screen. A new image follows the tool results if it changed. Otherwise reuse the referenced image.",
+        ),
+        function(
+            "report_stagnation",
+            "Completion. Stop without success when no safe strategy remains. Explain why. No other calls.",
         ),
         function(
             "propose_completion",

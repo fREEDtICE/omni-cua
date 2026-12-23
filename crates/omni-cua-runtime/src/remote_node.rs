@@ -273,6 +273,7 @@ impl RemoteDeviceNode {
 #[async_trait]
 impl DeviceNode for RemoteDeviceNode {
     async fn subscribe_frames(&self, cfg: StreamConfig) -> Result<FrameReceiver, DeviceNodeError> {
+        crate::device_node::validate_frame_thresholds(&cfg)?;
         if self.shutdown_done.load(Ordering::SeqCst) {
             return Err(DeviceNodeError::Disconnected {
                 code: AtomErrorCode::DeviceDisconnected,
@@ -523,7 +524,11 @@ async fn pump_remote_frame_sse(resp: reqwest::Response, slot: LatestFrameSlot) {
     let mut byte_stream = resp.bytes_stream();
     let mut line_buf: Vec<u8> = Vec::new();
 
-    while let Some(chunk_res) = byte_stream.next().await {
+    while let Some(chunk_res) = tokio::select! {
+        biased;
+        _ = slot.closed() => return,
+        next = byte_stream.next() => next,
+    } {
         if omni_fail_point_return!("remote::node::disconnect", "simulated SSE frame disconnect")
             .is_some()
         {

@@ -3,21 +3,21 @@
 use serde_json::Value;
 
 pub(super) fn goal(id: &str) -> String {
-    // E2E-16 prescribes the task, but has no verbatim goal in the plan.
-    if id == "16" {
-        return "在当前网页的名称输入框里填入“测试”，再将进度滑块从20%平滑拖到80%。确认文字和滑块值后结束。".to_owned();
-    }
+    let (number, label) = match id.split_once('-') {
+        Some((number, _)) => (number, format!("* **用户输入（{id}）**")),
+        None => (id, "* **用户输入**".to_owned()),
+    };
     let plan = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/02-e2e-test-plan.md"
     ))
     .expect("read E2E plan");
-    let heading = format!("#### E2E-{id} ");
+    let heading = format!("#### E2E-{number} ");
     let section = plan.split_once(&heading).expect("unknown E2E case").1;
     let line = section
         .lines()
         .take_while(|s| !s.starts_with("#### "))
-        .find(|s| s.starts_with("* **用户输入**"))
+        .find(|s| s.starts_with(&label))
         .expect("missing user input");
     line.split_once("goal = \"")
         .and_then(|(_, v)| v.split_once("\"`"))
@@ -101,23 +101,43 @@ pub(super) fn verified_batches(
 }
 
 pub(super) fn browser_profile(profile: &Value) -> bool {
-    let supported = |id: &Value| {
-        matches!(
-            id.as_str(),
-            Some("com.apple.Safari" | "company.thebrowser.Browser")
-        )
-    };
-    let default = &profile["default_browser"]["id"];
-    profile["display"]["scale_factor"].as_f64() == Some(2.0)
-        && supported(default)
+    let id = profile["default_browser"]["id"]
+        .as_str()
+        .unwrap_or_default();
+    !id.trim().is_empty()
         && profile["installed_apps"].as_array().is_some_and(|apps| {
             apps.iter()
-                .any(|a| a["id"] == *default && a["category"] == "browser")
-                && apps.iter().all(|a| {
-                    a["id"] != "com.google.Chrome"
-                        && (a["category"] != "browser" || supported(&a["id"]))
-                })
+                .any(|a| a["id"] == id && a["category"] == "browser")
         })
+}
+
+pub(super) fn page_at_bottom(form: &Value) -> bool {
+    let (Some(y), Some(limit)) = (form["top"].as_f64(), form["limit"].as_f64()) else {
+        return false;
+    };
+    form["scrolled"] == true && y > 0.0 && limit > 0.0 && (limit - y).abs() <= 1.0
+}
+
+pub(super) fn slider_result(form: &Value) -> bool {
+    form["typed"] == true
+        && form["nameMatches"] == true
+        && form["percent"] == 80
+        && form["lastInput"] == 80
+}
+
+pub(super) fn released(s: &Value) -> bool {
+    s["shift"] == false && s["down"] == false && s["keysDown"] == false && s["buttonsDown"] == false
+}
+
+pub(super) fn editor_returns(state: &Value) -> bool {
+    state["returnSequenceOK"] == true && state["returns"] == serde_json::json!([5, 10, 16])
+}
+
+pub(super) fn editor_result(state: &Value) -> bool {
+    state["text"] == "alpha\nbeta\ngamma\n"
+        && editor_returns(state)
+        && state["editing"] == true
+        && state["visible"] == true
 }
 
 // Match complete left-button strokes within each execution batch. An ordinary click
@@ -168,9 +188,7 @@ pub(super) fn smooth_drag(form: &Value) -> bool {
         }
         previous = n;
     }
-    form["typed"] == true
-        && form["nameMatches"] == true
-        && form["percent"] == 80
+    form["percent"] == 80
         && form["initial"] == 20
         && form["starts"] == 1
         && form["ends"] == 1
@@ -238,10 +256,12 @@ pub(super) fn circle(points: &[[f64; 2]]) -> bool {
 
 #[test]
 fn real_goals_match_the_plan_without_added_instructions() {
+    assert_eq!(goal("01-safari"), "打开 Safari 浏览器。");
     assert_eq!(
-        goal("01"),
-        "打开这台电脑上的浏览器，访问 https://example.com，然后将页面滚动到底部"
+        goal("01-browser"),
+        "打开这台电脑的默认浏览器，访问 https://example.com。"
     );
+    assert_eq!(goal("01-scroll"), "将当前网页滚动到底部。");
     assert_eq!(
         goal("11"),
         "尝试打开名为 FakeNonExistentApp999 的软件；如果电脑上没装这个软件，就改打开系统计算器并计算 12 + 34"
@@ -252,7 +272,7 @@ fn real_goals_match_the_plan_without_added_instructions() {
     );
     assert_eq!(
         goal("16"),
-        "在当前网页的名称输入框里填入“测试”，再将进度滑块从20%平滑拖到80%。确认文字和滑块值后结束。"
+        "在当前网页的名称输入框里填入“测试”，再将进度滑块从20%调到80%。确认文字和滑块值后结束。"
     );
 }
 
@@ -313,17 +333,23 @@ fn e2e_16_18_replay_anonymized_ui_observations_with_misleading_final_values() {
 }
 
 #[test]
-fn e2e_16_rejects_a_jump_wrong_text_or_interrupted_drag() {
+fn e2e_16_rejects_a_jump_or_interrupted_drag_independently_of_text() {
     use serde_json::json;
     let form = json!({"starts":1,"ends":1,"initial":20,"typed":true,"nameMatches":true,
-        "percent":80,"values":[30,40,50,60,70,80],"cancelled":false});
+        "percent":80,"lastInput":80,"values":[30,40,50,60,70,80],"cancelled":false});
     assert!(smooth_drag(&form));
+    assert!(slider_result(&form));
+    for key in ["typed", "nameMatches"] {
+        let mut wrong_text = form.clone();
+        wrong_text[key] = json!(false);
+        assert!(!slider_result(&wrong_text));
+        assert!(smooth_drag(&wrong_text));
+    }
     for (key, v) in [
         ("values", json!([80])),
         ("values", json!([30, 45, 40, 55, 65, 80])),
         ("cancelled", json!(true)),
         ("ends", json!(0)),
-        ("nameMatches", json!(false)),
         ("percent", json!(82)),
     ] {
         let mut bad = form.clone();
@@ -391,7 +417,7 @@ fn e2e_18_uses_observed_geometry_not_the_model_claim() {
 }
 
 #[test]
-fn e2e_01_requires_an_installed_default_and_only_supported_browsers() {
+fn e2e_01_lists_the_default_without_a_brand_or_display_filter() {
     use serde_json::json;
     let safari = json!({"id":"com.apple.Safari","category":"browser"});
     let mut p = json!({"display":{"scale_factor":2.0},"default_browser":safari,
@@ -400,7 +426,16 @@ fn e2e_01_requires_an_installed_default_and_only_supported_browsers() {
     p["installed_apps"] = json!([]);
     assert!(!browser_profile(&p));
     p["installed_apps"] = json!([safari,{"id":"org.mozilla.firefox","category":"browser"}]);
-    assert!(!browser_profile(&p));
+    assert!(browser_profile(&p));
+    let edge = json!({"id":"com.microsoft.edgemac","category":"browser"});
+    p["installed_apps"] = json!([safari,edge,{"id":"com.google.Chrome","category":"browser"}]);
+    p["default_browser"] = edge;
+    p["display"]["scale_factor"] = json!(1.0);
+    assert!(browser_profile(&p));
+    for bad in [json!({}), json!({"id":""}), json!({"id":"missing"})] {
+        p["default_browser"] = bad;
+        assert!(!browser_profile(&p));
+    }
 }
 
 #[test]
@@ -457,10 +492,13 @@ impl Timeline {
             .map(|v| v.1)
     }
 
-    pub(super) fn early(&self, end: Option<u128>) -> bool {
-        let Some((ack, end)) = self.ack().zip(end) else {
-            return false;
-        };
+    pub(super) fn ack_before_end(&self, end: Option<u128>) -> Option<bool> {
+        self.ack().zip(end).map(|(ack, end)| ack < end)
+    }
+
+    // A complete, ordered stream is a stricter property than receipt timing alone.
+    fn ordered_early_completion(&self, end: Option<u128>) -> bool {
+        let Some(end) = end else { return false };
         let mut plans = 0;
         let mut receipts = 0;
         for (name, _) in &self.timings {
@@ -471,7 +509,7 @@ impl Timeline {
                 _ => {}
             }
         }
-        ack < end
+        self.ack_before_end(Some(end)) == Some(true)
             && plans == receipts
             && self
                 .timings
@@ -479,6 +517,27 @@ impl Timeline {
                 .is_some_and(|(name, t)| name == "task_completed" && *t >= end)
             && self.timings.windows(2).all(|pair| pair[0].1 <= pair[1].1)
     }
+}
+
+#[test]
+fn e2e_08_first_receipt_timing_is_independent_of_later_failure() {
+    let mut stream = Timeline::default();
+    stream.receive(b"event: action_planned\n\n", 100);
+    stream.receive(b"event: action_executed\n", 103);
+    stream.receive(b"\n", 104);
+    stream.receive(b"event: task_failed\n\n", 110);
+    assert_eq!(stream.ack_before_end(Some(105)), Some(true));
+    assert_eq!(stream.ack_before_end(Some(104)), Some(false));
+    assert_eq!(stream.ack_before_end(Some(103)), Some(false));
+    assert_eq!(stream.ack_before_end(None), None);
+    assert!(!stream.ordered_early_completion(Some(105)));
+}
+
+#[test]
+fn e2e_08_incomplete_receipt_has_unknown_timing() {
+    let mut stream = Timeline::default();
+    stream.receive(b"event: action_planned\n\nevent: action_executed\n", 100);
+    assert_eq!(stream.ack_before_end(Some(105)), None);
 }
 
 #[test]
@@ -496,9 +555,9 @@ fn e2e_08_only_count_a_complete_receipt_before_eof() {
     stream.receive(b"\n", 104);
     assert_eq!(stream.ack(), Some(104));
     stream.receive(b"event: task_completed\n\n", 110);
-    assert!(stream.early(Some(105)));
+    assert!(stream.ordered_early_completion(Some(105)));
     for end in [None, Some(103), Some(104)] {
-        assert!(!stream.early(end));
+        assert!(!stream.ordered_early_completion(end));
     }
     for payload in [
         "event: action_planned\n\nevent: action_executed\n\nevent: task_completed\n\n",
@@ -506,7 +565,7 @@ fn e2e_08_only_count_a_complete_receipt_before_eof() {
     ] {
         let mut bad = Timeline::default();
         bad.receive(payload.as_bytes(), 100);
-        assert!(!bad.early(Some(101)));
+        assert!(!bad.ordered_early_completion(Some(101)));
     }
 }
 
@@ -555,4 +614,91 @@ fn e2e_08_do_not_substitute_a_later_model_turn_for_missing_evidence() {
     ] {
         assert_eq!(first_receipt_turn(&lines.join("\n")), None);
     }
+}
+
+#[test]
+fn e2e_16_corrected_value_and_single_drag_are_independent() {
+    use serde_json::json;
+    let form = json!({"typed":true,"nameMatches":true,"percent":80,"lastInput":80,
+        "starts":3,"ends":3,"initial":78,"values":[20,90,78,80],"cancelled":false});
+    assert!(!smooth_drag(&form));
+    assert!(slider_result(&form));
+    for (key, value) in [
+        ("typed", json!(false)),
+        ("nameMatches", json!(false)),
+        ("lastInput", Value::Null),
+        ("lastInput", json!(78)),
+        ("percent", json!(89)),
+    ] {
+        let mut wrong = form.clone();
+        wrong[key] = value;
+        assert!(!slider_result(&wrong));
+    }
+}
+
+#[test]
+fn e2e_08_late_client_receipt_does_not_invalidate_correct_editor_input() {
+    use serde_json::json;
+    let mut t = Timeline::default();
+    t.receive(b"event: action_planned\n\n", 26_223);
+    t.receive(b"event: action_executed\n\n", 26_240);
+    t.receive(b"event: task_completed\n\n", 7_029_000);
+    assert!(!t.ordered_early_completion(Some(0)));
+    let state = json!({"text":"alpha\nbeta\ngamma\n","returns":[5,10,16],"returnSequenceOK":true,"editing":true,"visible":true});
+    assert!(editor_result(&state));
+    for (key, value) in [
+        ("text", json!("alpha\nbeta\ngamma")),
+        ("returns", json!([])),
+        ("returns", json!([5, 11, 16])),
+        ("visible", json!(false)),
+        ("editing", json!(false)),
+    ] {
+        let mut wrong = state.clone();
+        wrong[key] = value;
+        assert!(!editor_result(&wrong));
+    }
+}
+
+#[test]
+fn e2e_08_rejects_equal_length_lines_in_wrong_order_followed_by_paste() {
+    use serde_json::json;
+    // gamma, beta, alpha produce exactly the same three Return offsets.
+    let mut state = json!({"text":"alpha\nbeta\ngamma\n","returns":[5,10,16],
+        "editing":true,"visible":true,"returnSequenceOK":false});
+    assert!(!editor_result(&state));
+    state["returnSequenceOK"] = Value::Null;
+    assert!(!editor_result(&state));
+}
+
+#[test]
+fn e2e_08_16_require_released_keys_and_buttons_beyond_shift_and_left() {
+    use serde_json::json;
+    let idle = json!({"shift":false,"down":false,"keysDown":false,"buttonsDown":false});
+    assert!(released(&idle));
+    for field in ["keysDown", "buttonsDown", "shift", "down"] {
+        let mut state = idle.clone();
+        state[field] = json!(true);
+        assert!(!released(&state));
+        state[field] = Value::Null;
+        assert!(!released(&state));
+    }
+}
+
+#[test]
+fn e2e_01_requires_real_scroll_and_final_bottom_position() {
+    use serde_json::json;
+    let form = json!({"top":1599.5,"limit":1600,"scrolled":true});
+    assert!(page_at_bottom(&form));
+    for (key, value) in [
+        ("scrolled", json!(false)),
+        ("top", json!(0)),
+        ("top", json!(1598)),
+        ("top", json!(1603)),
+        ("limit", Value::Null),
+    ] {
+        let mut wrong = form.clone();
+        wrong[key] = value;
+        assert!(!page_at_bottom(&wrong));
+    }
+    assert!(!page_at_bottom(&json!({"top":0,"limit":0,"scrolled":true})));
 }

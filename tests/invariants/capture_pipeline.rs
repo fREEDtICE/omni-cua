@@ -557,3 +557,394 @@ async fn live_macos_screencapturekit_captures_valid_png_frame_and_stops_cleanly(
         .expect("timed out waiting for channel closure after stop");
     assert!(closed.is_err(), "stopping capture must close FrameReceiver");
 }
+
+#[tokio::test]
+async fn subscribed_threshold_controls_the_resident_reference() {
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 831, 1.0)),
+        Arc::new(omni_cua_harness_tests::NoopDriver),
+    );
+    let mut p = BgraFrameProcessor::for_slot(&slot, StreamConfig::default(), Default::default());
+    let mut pixels = vec![255; 5120 * 831];
+    let mut feed = |buf: &[u8], ts| p.process_bgra(buf, 1280, 831, 5120, ts).unwrap();
+    assert!(slot.publish_captured(feed(&pixels, 0).unwrap()));
+    let strict = StreamConfig {
+        diff_threshold: 0.05,
+        ..Default::default()
+    };
+    let rx = node.subscribe_frames(strict).await.unwrap();
+    assert!(rx.borrow().as_ref().unwrap().is_keyframe);
+    paint_bgra_rect(&mut pixels, 5120, 22..34, 22..34, [0; 3]);
+    for ts in 1..=2 {
+        assert!(feed(&pixels, ts).is_none());
+    }
+    paint_bgra_rect(&mut pixels, 5120, 0..1280, 82..124, [0; 3]);
+    let end = feed(&pixels, 3).unwrap();
+    assert_eq!(end.packet.changed_ratio, 129.0 / 2560.0);
+    assert!(slot.publish_captured(end));
+    assert_eq!(rx.borrow().as_ref().unwrap().frame_seq, 2);
+    drop(rx);
+    let next = node
+        .subscribe_frames(StreamConfig::default())
+        .await
+        .unwrap();
+    paint_bgra_rect(&mut pixels, 5120, 22..34, 22..34, [255; 3]);
+    assert!(feed(&pixels, 4).is_none());
+    assert!(slot.publish_captured(feed(&pixels, 5).unwrap()));
+    assert_eq!(next.borrow().as_ref().unwrap().frame_seq, 3);
+}
+
+#[tokio::test]
+async fn strict_task_can_start_from_a_preexisting_fine_image() {
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 831, 1.0)),
+        Arc::new(omni_cua_harness_tests::NoopDriver),
+    );
+    let mut p = BgraFrameProcessor::for_slot(&slot, StreamConfig::default(), Default::default());
+    let mut buf = vec![255; 5120 * 831];
+    assert!(slot.publish_captured(p.process_bgra(&buf, 1280, 831, 5120, 0).unwrap().unwrap()));
+    paint_bgra_rect(&mut buf, 5120, 22..34, 22..34, [0; 3]);
+    assert!(p.process_bgra(&buf, 1280, 831, 5120, 1).unwrap().is_none());
+    let fine = p.process_bgra(&buf, 1280, 831, 5120, 2).unwrap().unwrap();
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(&fine.image.as_ref().unwrap().bytes);
+    assert!(slot.publish_captured(fine));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat_completions))
+        .with_state(MockOpenAiState {
+            captured_requests: requests.clone(),
+            turn_counter: Arc::new(AtomicUsize::new(1)),
+        });
+    run_screen_task(node, app, 0.05).await;
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0]["messages"].to_string().contains(&encoded));
+}
+
+#[tokio::test]
+async fn invalid_ratios_cannot_wake_static_pixels() {
+    let (node, _slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(omni_cua_harness_tests::NoopDriver),
+    );
+    for invalid in [-1e-8, 1.1, f32::INFINITY, f32::NAN] {
+        for cfg in [
+            StreamConfig {
+                diff_threshold: invalid,
+                ..Default::default()
+            },
+            StreamConfig {
+                keyframe_ratio_threshold: invalid,
+                ..Default::default()
+            },
+        ] {
+            assert!(node.subscribe_frames(cfg).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn idle_capture_resumes_after_local_and_remote_subscription_drop() {
+    use omni_cua_harness_tests::{FixedDeviceFactory, NoopDriver, spawn_router};
+    use omni_cua_node_server::build_node_router;
+    use omni_cua_runtime::RemoteDeviceNode;
+    for remote in [false, true] {
+        let (node, slot) = LocalDeviceNode::new(
+            Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+            Arc::new(NoopDriver),
+        );
+        let local = Arc::new(node);
+        let (url, server) = spawn_router(build_node_router(Arc::new(FixedDeviceFactory {
+            device: local.clone(),
+        })))
+        .await
+        .unwrap();
+        let device: Arc<dyn DeviceNode> = if remote {
+            Arc::new(
+                RemoteDeviceNode::connect(&url, &DeviceEndpoint::LocalDesktop)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            local
+        };
+        let mut p =
+            BgraFrameProcessor::for_slot(&slot, StreamConfig::default(), Default::default());
+        let mut buf = vec![255; 5120 * 800];
+        assert!(slot.publish_captured(p.process_bgra(&buf, 1280, 800, 5120, 0).unwrap().unwrap()));
+        let mut strict = device
+            .subscribe_frames(StreamConfig {
+                diff_threshold: 0.05,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            strict.wait_for(Option::is_some),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone()
+        .unwrap();
+        assert_eq!(first.frame_seq, 1);
+        paint_bgra_rect(&mut buf, 5120, 0..160, 0..80, [0; 3]);
+        assert!(p.process_bgra(&buf, 1280, 800, 5120, 1).unwrap().is_none());
+        drop(strict);
+        for ts in 2..62 {
+            if let Some(image) = p.process_bgra(&buf, 1280, 800, 5120, ts).unwrap() {
+                assert!(slot.publish_captured(image));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(slot.latest().unwrap().frame_seq, 2, "remote={remote}");
+        let mut next = device
+            .subscribe_frames(StreamConfig::default())
+            .await
+            .unwrap();
+        let image = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            next.wait_for(Option::is_some),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone()
+        .unwrap();
+        assert_eq!(image.frame_seq, 2);
+        assert_eq!(image.changed_ratio, 32.0 / 2560.0);
+        assert!(device.latest_frame_image(2).await.is_some());
+        device.shutdown().await;
+        server.abort();
+    }
+}
+
+async fn run_screen_task(
+    node: impl DeviceNode + 'static,
+    app: Router,
+    diff_threshold: f32,
+) -> Vec<SseEvent> {
+    let (url, server) = omni_cua_harness_tests::spawn_router(app).await.unwrap();
+    let transport = OpenAiCompatibleTransport::new(ModelConfig {
+        provider: ModelProvider::OpenaiCompatible,
+        model: "mock-vlm".into(),
+        base_url: format!("{url}/v1"),
+        api_key_env: None,
+        coord_space: CoordSpace::Normalized1000,
+        image_max_long_edge: 1280,
+        stream: true,
+    })
+    .unwrap();
+    let brain = SessionBrain::new(
+        "strict",
+        DeployMode::Local,
+        Arc::new(node),
+        Arc::new(transport),
+    );
+    let (tx, mut events) = mpsc::channel(32);
+    let (_stop, cancel) = watch::channel(false);
+    brain
+        .run_task(
+            TaskRequest {
+                goal: "inspect screen".into(),
+                max_steps: 1,
+                timeout_ms: 1500,
+                dry_run: true,
+                max_stagnant_steps: 2,
+                stream_config: StreamConfig {
+                    diff_threshold,
+                    ..Default::default()
+                },
+                context_mode: Default::default(),
+            },
+            tx,
+            cancel,
+        )
+        .await;
+    server.abort();
+    let mut result = Vec::new();
+    while let Some(event) = events.recv().await {
+        result.push(event);
+    }
+    result
+}
+
+#[tokio::test]
+async fn zero_threshold_repeated_images_do_not_invalidate_a_decision() {
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(omni_cua_harness_tests::NoopDriver),
+    );
+    let mut p = BgraFrameProcessor::for_slot(&slot, StreamConfig::default(), Default::default());
+    let buf = vec![255; 5120 * 800];
+    assert!(slot.publish_captured(p.process_bgra(&buf, 1280, 800, 5120, 0).unwrap().unwrap()));
+    let started = Arc::new(Notify::new());
+    let reply = Arc::new(Notify::new());
+    let handler = {
+        let (start, ready) = (started.clone(), reply.clone());
+        move |body: Json<Value>| async move {
+            start.notify_one();
+            ready.notified().await;
+            mock_chat_completions(
+                State(MockOpenAiState {
+                    captured_requests: Default::default(),
+                    turn_counter: Arc::new(AtomicUsize::new(1)),
+                }),
+                body,
+            )
+            .await
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let run = tokio::spawn(run_screen_task(node, app, 0.0));
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    if let Some(sample) = p.process_bgra(&buf, 1280, 800, 5120, 1).unwrap() {
+        assert!(slot.publish_captured(sample));
+    }
+    reply.notify_one();
+    let events = run.await.unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(SseEvent::TaskCompleted { .. })
+    ));
+    assert_eq!(slot.latest().unwrap().frame_seq, 1);
+}
+
+#[tokio::test]
+async fn zero_threshold_preserves_unread_change_and_reversion() {
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(omni_cua_harness_tests::NoopDriver),
+    );
+    let mut p = BgraFrameProcessor::for_slot(&slot, StreamConfig::default(), Default::default());
+    let rx = node
+        .subscribe_frames(StreamConfig {
+            diff_threshold: 0.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let white = vec![255; 5120 * 800];
+    let mut digit = white.clone();
+    paint_bgra_rect(&mut digit, 5120, 22..34, 22..34, [0; 3]);
+    for (n, image) in [&white, &digit, &white].into_iter().enumerate() {
+        for ts in 0..4 {
+            if let Some(frame) = p
+                .process_bgra(image, 1280, 800, 5120, (4 * n + ts) as u64)
+                .unwrap()
+            {
+                assert!(slot.publish_captured(frame));
+            }
+        }
+        let last = rx.borrow().clone().unwrap();
+        assert_eq!(last.frame_seq, n as u64 + 1);
+        assert!(last.changed_ratio > 0.0);
+    }
+}
+
+#[tokio::test]
+async fn subscription_cannot_split_reference_commit_from_publication() {
+    use std::time::Duration;
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 831, 1.0)),
+        Arc::new(omni_cua_harness_tests::NoopDriver),
+    );
+    let mut p = BgraFrameProcessor::for_slot(&slot, StreamConfig::default(), Default::default());
+    let mut pixels = vec![255; 5120 * 831];
+    assert!(
+        slot.publish_captured(
+            p.process_bgra(&pixels, 1280, 831, 5120, 0)
+                .unwrap()
+                .unwrap()
+        )
+    );
+    paint_bgra_rect(&mut pixels, 5120, 22..34, 22..34, [0; 3]);
+    assert!(
+        p.process_bgra(&pixels, 1280, 831, 5120, 1)
+            .unwrap()
+            .is_none()
+    );
+    let (ready, staged) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let producer = tokio::task::spawn_blocking(move || {
+        slot.capture_and_publish(|| {
+            let b = p.process_bgra(&pixels, 1280, 831, 5120, 2)?;
+            assert!(b.is_some());
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(b)
+        })
+        .unwrap();
+        (p, slot, pixels)
+    });
+    staged.await.unwrap();
+    let sub = node.subscribe_frames(StreamConfig {
+        diff_threshold: 0.05,
+        ..Default::default()
+    });
+    tokio::pin!(sub);
+    let early = tokio::time::timeout(Duration::from_millis(15), &mut sub).await;
+    release.send(()).unwrap();
+    let (mut p, slot, mut pixels) = producer.await.unwrap();
+    assert!(early.is_err(), "subscription saw A while B was staged");
+    let rx = sub.await.unwrap();
+    assert_eq!(rx.borrow().as_ref().unwrap().frame_seq, 2);
+    assert!(node.latest_frame_image(2).await.is_some());
+    paint_bgra_rect(&mut pixels, 5120, 0..1280, 82..124, [0; 3]);
+    assert!(
+        p.process_bgra(&pixels, 1280, 831, 5120, 3)
+            .unwrap()
+            .is_none()
+    );
+    paint_bgra_rect(&mut pixels, 5120, 0..20, 124..146, [0; 3]);
+    assert!(
+        slot.publish_captured(
+            p.process_bgra(&pixels, 1280, 831, 5120, 4)
+                .unwrap()
+                .unwrap()
+        )
+    );
+    assert_eq!(rx.borrow().as_ref().unwrap().frame_seq, 3);
+}
+
+#[tokio::test]
+async fn e2e_14_bound_stream_samples_once_after_input_even_below_diff_threshold() {
+    let (node, slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(1280, 800, 1.0)),
+        Arc::new(omni_cua_harness_tests::NoopDriver),
+    );
+    let mut p = BgraFrameProcessor::for_slot(&slot, StreamConfig::default(), Default::default());
+    let mut pixels = vec![255; 5120 * 800];
+    let mut sample = |pixels: &[u8], t| p.process_bgra(pixels, 1280, 800, 5120, t).unwrap();
+    let _rx = node
+        .subscribe_frames(StreamConfig::default())
+        .await
+        .unwrap();
+    let first = sample(&pixels, 0).unwrap();
+    let first_bytes = first.image.as_ref().unwrap().bytes.clone();
+    assert!(slot.publish_captured(first));
+    assert!(sample(&pixels, 1).is_none());
+    for seq in 2..=3 {
+        node.execute_atoms(vec![AtomOp::TextInput { text: "a".into() }])
+            .await
+            .unwrap();
+        assert!(sample(&pixels, 2).is_none());
+        if seq == 3 {
+            pixels[0] = 0;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(105)).await;
+        let observation = sample(&pixels, seq * 200).expect("post-action sample");
+        assert!(!observation.packet.is_keyframe);
+        assert_eq!(observation.packet.frame_seq, seq);
+        assert_eq!(observation.packet.changed_ratio, 0.0);
+        assert!(slot.publish_captured(observation));
+        let image = node.latest_frame_image(seq).await.unwrap();
+        assert_eq!(image.bytes == first_bytes, seq == 2);
+        assert!(sample(&pixels, seq * 200 + 1).is_none());
+    }
+}

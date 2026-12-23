@@ -50,9 +50,11 @@ impl Group {
 }
 
 enum Operation {
+    Screen,
     Local(Value),
     Command(Plan),
     Complete(Claim),
+    Stagnated(String),
 }
 
 #[derive(Deserialize)]
@@ -77,12 +79,13 @@ fn prepare(
                 .ok_or("unknown skill")?;
             Ok(Operation::Local(json!({"skill":text})))
         }
-        "get_current_screen" if fields.is_empty() => {
-            let seq = image.ok_or("no delivered image")?;
-            Ok(Operation::Local(
-                json!({"frame_seq":seq,"display_id":rt.ctx.active_display_id,"reused":true,
-                "size":rt.ctx.completion.frame_size(&rt.ctx.active_display_id)}),
-            ))
+        "get_current_screen" if fields.is_empty() => Ok(Operation::Screen),
+        "report_stagnation" if fields.len() == 1 => {
+            let reason = args["reason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing stagnation reason")?;
+            Ok(Operation::Stagnated(reason.into()))
         }
         "propose_completion" => {
             let claim: Claim =
@@ -162,6 +165,13 @@ async fn read(rt: &mut TurnRuntime<'_, '_>, op: Operation) -> Result<Value, Turn
             }
         }
     };
+    query(rt, work).await
+}
+
+pub(crate) async fn query<T>(
+    rt: &mut TurnRuntime<'_, '_>,
+    work: impl Future<Output = Result<T, AtomErrorCode>>,
+) -> Result<T, TurnOutcome> {
     let (urgent, hub) = rt.steer.split_mut();
     tokio::select! {
         biased;
@@ -203,7 +213,9 @@ pub(crate) async fn dispatch(
                 && plans.iter().any(|p| {
                     matches!(
                         p,
-                        Operation::Complete(_) | Operation::Command(Plan::Batch { scan: None, .. })
+                        Operation::Stagnated(_)
+                            | Operation::Complete(_)
+                            | Operation::Command(Plan::Batch { scan: None, .. })
                     )
                 })
             {
@@ -232,9 +244,25 @@ pub(crate) async fn dispatch(
             return Ok(None);
         }
     };
+    let update = if operations.iter().any(|op| matches!(op, Operation::Screen)) {
+        rt.newer_screen(proposal.image).await?
+    } else {
+        None
+    };
+    let reused = update.as_ref().is_none_or(|(frame, img)| {
+        rt.ctx
+            .reusable_image(rt.mem.working_mut(), frame, img)
+            .is_some()
+    });
     let mut results = Vec::new();
     for op in operations {
         match op {
+            Operation::Stagnated(reason) => {
+                perf.done = true;
+                group.record(rt, vec![json!({"ok":true,"status":"stagnated"})]);
+                flags.stagnated = Some(reason);
+                return Ok(None);
+            }
             Operation::Complete(claim) => {
                 perf.done = true;
                 group.record(
@@ -279,7 +307,22 @@ pub(crate) async fn dispatch(
                     return Err(TurnOutcome::Terminated);
                 }
                 flags.actions_executed = true;
-                let result = read(rt, query).await?;
+                let result = if matches!(query, Operation::Screen) {
+                    let display = &rt.ctx.active_display_id;
+                    let screen = match &update {
+                        Some((frame, _)) => Some((frame.frame_seq, (frame.width, frame.height))),
+                        None => proposal.image.zip(rt.ctx.completion.frame_size(display)),
+                    };
+                    match screen {
+                        Some((seq, size)) => {
+                            json!({"ok":true,"data":{"frame_seq":seq,"display_id":display,
+                            "reused":reused,"size":size}})
+                        }
+                        None => json!({"ok":false,"error":"no delivered image"}),
+                    }
+                } else {
+                    read(rt, query).await?
+                };
                 if let Some(call) = group.calls.get(results.len()) {
                     rt.ctx.completion.evidence.queried(call, &result);
                 }
@@ -288,5 +331,8 @@ pub(crate) async fn dispatch(
         }
     }
     group.record(rt, results);
+    if let Some(screen) = update {
+        rt.deliver_screen(screen).await?;
+    }
     Ok(None)
 }

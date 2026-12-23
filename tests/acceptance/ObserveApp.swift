@@ -35,28 +35,39 @@ func calculator(before: Bool) -> Bool {
     return values.contains("12+34") && values.contains("46")
 }
 
-func browser() -> Bool {
-    guard let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier else { return false }
-    // A visible link alone does not prove scroll position. No changes to browser settings.
-    let js = """
-    (()=>{const e=document.scrollingElement;
-    return location.href==='https://example.com/' && document.title==='Example Domain' &&
-      document.readyState==='complete' && e.scrollTop>0 && e.scrollHeight>e.clientHeight &&
-      Math.abs(e.scrollHeight-e.clientHeight-e.scrollTop)<=1})()
-    """.replacingOccurrences(of: "\n", with: " ")
-    let command: String
-    switch id {
-    case "com.apple.Safari":
-        command = "do JavaScript \"\(js)\" in front document"
-    case "company.thebrowser.Browser":
-        command = "execute active tab of front window javascript \"\(js)\""
-    default:
-        return false
+// Inspect only the focused window and its rendered page, never a tab title or URL field.
+func examplePage(_ element: AXUIElement, depth: Int = 0) -> Bool {
+    guard depth < 32 else { return false }
+    if attribute(element, "AXRole") as? String == "AXWebArea" {
+        let url = attribute(element, "AXURL")
+        let address = (url as? URL)?.absoluteString ?? url as? String
+        let title = attribute(element, "AXTitle") as? String
+        return (address == "https://example.com/" || address == "https://example.com")
+            && title == "Example Domain" && (attribute(element, "AXLoaded") as? Bool) != false
+            && (attribute(element, "AXBusy") as? Bool) != true
     }
-    let script = NSAppleScript(source: "tell application id \"\(id)\" to \(command)")
-    var error: NSDictionary?
-    let result = script?.executeAndReturnError(&error)
-    return error == nil && result?.booleanValue == true && app.isActive
+    let children = attribute(element, "AXChildren") as? [AXUIElement] ?? []
+    return children.contains { examplePage($0, depth: depth + 1) }
+}
+
+func browser(safari: Bool) -> Bool {
+    let workspace = NSWorkspace.shared
+    guard AXIsProcessTrusted(), let app = workspace.frontmostApplication,
+          let id = app.bundleIdentifier, !app.isHidden else { return false }
+    if safari {
+        guard id == "com.apple.Safari" else { return false }
+    } else {
+        guard let site = URL(string: "https://example.com/"),
+              let handler = workspace.urlForApplication(toOpen: site),
+              Bundle(url: handler)?.bundleIdentifier == id else { return false }
+    }
+    let ax = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(ax, 1)
+    guard let focused = attribute(ax, "AXFocusedWindow") else { return false }
+    let window = focused as! AXUIElement
+    return attribute(window, "AXRole") as? String == "AXWindow"
+        && attribute(window, "AXMinimized") as? Bool == false
+        && (safari || examplePage(window)) && app.isActive
 }
 
 let check = CommandLine.arguments.last
@@ -64,7 +75,8 @@ let ok: Bool
 switch check {
 case "baseline": ok = AXIsProcessTrusted() && calculator(before: true)
 case "calculator": ok = AXIsProcessTrusted() && calculator(before: false)
-case "browser": ok = browser()
+case "safari": ok = browser(safari: true)
+case "browser": ok = browser(safari: false)
 default: ok = false
 }
 exit(ok ? 0 : 1)

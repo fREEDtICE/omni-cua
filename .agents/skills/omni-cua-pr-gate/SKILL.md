@@ -17,7 +17,7 @@ description: >-
 - **OS FFI / 平台驱动（`capture` / `action`）**：`unsafe` 仅限隔离的 `ffi` 子模块并逐块写明 `// SAFETY:`；权限缺失或 OS 报错结构化上报禁静默吞错/Panic；Android 严禁回退 `adb shell input`。
 - **坐标与几何（`CoordMapper` / `DisplayInfo`）**：覆盖 Retina 2x/3x、Windows `PER_MONITOR_AWARE_V2` 物理虚拟桌面 `0..65535`、副屏负坐标（`origin_x < 0`）、移动端 0/90/180/270° 正立方向一致性；防御 `NaN`/`Inf`/越界与零宽高。
 - **异步取消与防卡键（`ActiveState` / `emergency_stop`）**：跨 `.await` 持有的键位/指针/流/句柄在获取当行绑定 `Drop` 与急停清理；`tokio::select!` 保证 Cancellation Safety；`emergency_stop()` 在 `<50ms` 内按 `ActiveState` 补发全部 `KeyUp`/`PointerUp`；严禁跨 `.await` 持同步锁。
-- **L1/L2 增量视觉与停滞（`TileDiffGate` / `AppendOnlySession`）**：静态前缀禁含时间戳或实时窗口标题，严格 Append-Only；静止期零无效请求；连续 `max_stagnant_steps` 零变化必报 `task_stagnated`（禁误报 `task_completed`）。
+- **L1/L2 增量视觉与停滞（`TileDiffGate` / `AppendOnlySession`）**：静态前缀禁含时间戳或实时窗口标题，严格 Append-Only；空闲静止期零无效请求。按 E2E-14 核对动作后反馈，连续 `max_stagnant_steps` 轮画面重复只提醒一次。模型明确报告受阻时返回 `task_stagnated`，步数或时间超限返回 `task_failed`。
 - **流式终态、双模式等价与凭据（`ModelTransport` / `DeviceNode` / `runtime`）**：每条 SSE 流必发且仅发 1 条明确终态禁静默 EOF；`LocalDeviceNode` 与 `RemoteDeviceNode` 行为等价；API Key 仅读环境变量并在日志/SSE/错误文本中按前缀与 `api_key_env` 精确值双重脱敏。
 - **反假绿与反膨胀**：禁 `#[ignore]`、软跳过、绕入口伪造 E2E；遵守 `scripts/check-anti-bloat.py` 全部阈值与单轨替换纪律。
 
@@ -57,7 +57,7 @@ bash scripts/check-knowledge-layers.sh origin/main
 0. **知识层级倒挂（K0–K4）**：严禁为迁就 K3 削弱/倒改 K0–K2 契约或验收标准。
 1. **架构与依赖越界**：禁破坏 `DeviceNode` 窄边界、污染独立层（`protocol`/`action`/`capture`/`model`）或引入越界平台职责。
 2. **OS FFI / 坐标 / 急停安全**：禁缺/虚假 `// SAFETY:`、DPI/负坐标/旋转缺陷、跨 `.await` 取消卡键或资源泄漏、或回退 `adb shell input`。
-3. **L1/L2 与流式终态不变量**：禁破坏 Append-Only 前缀哈希、静止期漏发请求、停滞误报 `task_completed` 或 SSE 静默结束。
+3. **L1/L2 与流式终态不变量**：禁破坏 Append-Only 前缀哈希、空闲轮询模型、因画面重复跳过动作反馈或强制判停、仅凭回执判定完成或 SSE 静默结束。
 4. **凭据与默认路径诚实度**：禁 API Key 进日志/SSE/错误文本，或未连设备/未配模型返回假成功。
 5. **反假绿与真实端到端语义**：禁软跳过、弱化断言、绕入口造假对象，或仅测状态码忽略真实动作/画面/事件语义；**GC Wave** 调整/退役受保护测试缺《覆盖率等价证明单》即 `BLOCK`。
 6. **拆单纪律**：禁超单 Wave 范围顺手改动。

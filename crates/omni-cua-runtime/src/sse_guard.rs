@@ -112,6 +112,13 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
                             ttft_ms,
                         });
                     }
+                    ModelEvent::Stagnated { reason } => {
+                        emit(SseEvent::TaskStagnated {
+                            reason,
+                            total_steps: step,
+                            total_elapsed_ms: 0,
+                        });
+                    }
                     ModelEvent::Done { summary } => {
                         emit(SseEvent::TaskCompleted {
                             reason: "model reported completion".to_string(),

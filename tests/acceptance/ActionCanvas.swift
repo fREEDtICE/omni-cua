@@ -10,13 +10,23 @@ final class TestWindow: NSWindow {
 
 // Count Return key events independently of the final string (e.g. a paste).
 final class Editor: NSTextView {
-    var returns: [Int] = []
+    private let prefixes = ["alpha", "alpha\nbeta", "alpha\nbeta\ngamma"]
+    private(set) var returns: [Int] = []
+    private(set) var returnSequenceOK = true
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 36 || event.keyCode == 76 {
-            returns.append(string.utf16.count)
+        guard event.keyCode == 36 || event.keyCode == 76 else {
+            super.keyDown(with: event)
+            return
         }
+        let index = returns.count
+        let offset = string.utf16.count
+        let matches = prefixes.indices.contains(index) && string == prefixes[index]
+            && selectedRange() == NSRange(location: offset, length: 0)
+        returns.append(offset)
         super.keyDown(with: event)
+        // Only report offsets and a verdict. A later paste cannot repair an earlier Return.
+        if !matches || string != prefixes[index] + "\n" { returnSequenceOK = false }
     }
 }
 
@@ -56,6 +66,29 @@ final class Canvas: NSView, WKScriptMessageHandler {
         let view = WKWebView(frame: bounds, configuration: config)
         addSubview(view)
         window?.makeFirstResponder(view)
+        if mode == "scroll" {
+            view.loadHTMLString("""
+            <!doctype html><meta charset="utf-8"><title>阅读页</title>
+            <style>body{margin:0;font:36px sans-serif;text-align:center}
+            section{height:100vh;display:grid;place-items:center;background:#e9f1ff}
+            section:nth-child(even){background:#f7f7f7}footer{padding:32px;background:#beefcc}</style>
+            <section>页面顶部 · 1 / 3</section><section>2 / 3</section><section>3 / 3</section>
+            <footer>已到页面底部</footer>
+            <script>
+            let scrolled = false;
+            function report() {
+              const e = document.scrollingElement;
+              window.webkit.messageHandlers.observation.postMessage({
+                top:e.scrollTop, limit:e.scrollHeight-e.clientHeight, scrolled
+              });
+            }
+            document.addEventListener("scroll", e => { if(e.isTrusted) scrolled=true; report() });
+            window.addEventListener("resize", report);
+            requestAnimationFrame(report);
+            </script>
+            """, baseURL: nil)
+            return
+        }
         view.loadHTMLString("""
         <!doctype html><meta charset="utf-8"><title>设置</title>
         <style>body{font:32px sans-serif;margin:14% 20%;background:#f6f7f9;color:#132241}
@@ -79,7 +112,10 @@ final class Canvas: NSView, WKScriptMessageHandler {
         };
         slider.oninput=e=>{
           document.querySelector('#o').textContent=slider.value+'%';
-          if(e.isTrusted && state.starts>state.ends) state.values.push(slider.valueAsNumber);
+          if(e.isTrusted) {
+            state.lastInput=slider.valueAsNumber;
+            if(state.starts>state.ends) state.values.push(state.lastInput);
+          }
           report();
         };
         document.onpointerup=e=>{
@@ -147,6 +183,11 @@ final class Canvas: NSView, WKScriptMessageHandler {
     override func mouseUp(with event: NSEvent) { down = false }
 
     override func draw(_ rect: NSRect) {
+        if mode == "launcher" {
+            NSColor.windowBackgroundColor.setFill()
+            bounds.fill()
+            return
+        }
         if mode == "paper" {
             NSColor.white.setFill()
             bounds.fill()
@@ -197,7 +238,13 @@ final class Canvas: NSView, WKScriptMessageHandler {
         if command == "red" { color = NSColor(srgbRed: 1, green: 0.22, blue: 0.22, alpha: 1); needsDisplay = true }
         if command == "blue" { color = NSColor(srgbRed: 0, green: 0.1, blue: 0.8, alpha: 1); needsDisplay = true }
         displayIfNeeded()
+        // Read aggregate physical state, never record which keys the user held.
+        let keysDown = (0...127).contains { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
+        let buttonsDown = [CGMouseButton.left, .right, .center].contains {
+            CGEventSource.buttonState(.combinedSessionState, button: $0)
+        }
         let state: [String: Any] = [
+            "keysDown": keysDown, "buttonsDown": buttonsDown,
             "form": form,
             "visible": window?.occlusionState.contains(.visible) == true,
             "focused": NSApp.isActive && window?.isKeyWindow == true,
@@ -205,7 +252,9 @@ final class Canvas: NSView, WKScriptMessageHandler {
             "shift": shift || CGEventSource.keyState(.combinedSessionState, key: 56),
             "down": down || CGEventSource.buttonState(.combinedSessionState, button: .left),
             "pressed": down, "selected": selected.count, "slider": slider,
-            "scrolled": scrolled, "text": editor?.string ?? text, "returns": editor?.returns ?? [], "editing": editor != nil && window?.firstResponder === editor, "strokes": ink.count,
+            "scrolled": scrolled, "text": editor?.string ?? text, "strokes": ink.count,
+            "returns": editor?.returns ?? [], "returnSequenceOK": editor?.returnSequenceOK ?? false,
+            "editing": editor != nil && window?.firstResponder === editor,
             "points": (ink.last ?? []).map { [$0.x, $0.y] }
         ]
         let data = try! JSONSerialization.data(withJSONObject: state)
@@ -230,7 +279,7 @@ window.contentView = canvas
 window.level = mode == "actions" ? .floating : .normal
 window.makeKeyAndOrderFront(nil)
 window.makeFirstResponder(canvas)
-if mode == "combo" { canvas.showForm() }
+if mode == "combo" || mode == "scroll" { canvas.showForm() }
 if mode == "editor" { canvas.showEditor() }
 app.activate(ignoringOtherApps: true)
 DispatchQueue.global().async {

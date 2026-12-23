@@ -178,6 +178,9 @@ pub enum ModelEvent {
         reasoning_tokens: Option<u64>,
         ttft_ms: u64,
     },
+    Stagnated {
+        reason: String,
+    },
     Done {
         summary: Option<String>,
     },

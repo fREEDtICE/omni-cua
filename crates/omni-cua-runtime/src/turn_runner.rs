@@ -10,9 +10,10 @@ use crate::task_context::{
     TaskContext, TurnPerfAcc, append_scan_feedback, emit_dry_run_receipts, handle_batch_result,
     is_read_only_atom, prepare_turn_request,
 };
+use omni_cua_capture::EncodedFrameImage;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ModelEvent, ModelTransport};
-use omni_cua_protocol::{AtomErrorCode, AtomOp, OpenTarget, SseEvent};
+use omni_cua_protocol::{AtomErrorCode, AtomOp, FramePacket, OpenTarget, SseEvent};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -23,6 +24,7 @@ pub(crate) type StreamHandle =
 #[derive(Default)]
 pub(crate) struct TurnExecFlags {
     pub(crate) actions_executed: bool,
+    pub(crate) stagnated: Option<String>,
     pub(crate) has_os_open: bool,
     pub(crate) opened_app_id: Option<Option<String>>,
     pub(crate) has_mutating_op: bool,
@@ -61,6 +63,85 @@ pub(crate) struct TurnRuntime<'a, 'b> {
     pub(crate) ctx: &'a mut TaskContext<'b>,
 }
 
+impl TurnRuntime<'_, '_> {
+    // Pin the exact bytes before reporting a frame number. The device image
+    // ring may advance while other read-only calls in the group run.
+    pub(crate) async fn newer_screen(
+        &mut self,
+        delivered: Option<u64>,
+    ) -> Result<Option<(FramePacket, EncodedFrameImage)>, TurnOutcome> {
+        if self.frame_rx.has_changed().is_err() {
+            self.ctx
+                .fail_and_emit(
+                    AtomErrorCode::DeviceDisconnected,
+                    "device video frame stream closed",
+                )
+                .await;
+            return Err(TurnOutcome::Terminated);
+        }
+        let latest = self.frame_rx.borrow().clone();
+        let Some(frame) = latest.filter(|f| Some(f.frame_seq) > delivered) else {
+            return Ok(None);
+        };
+        let device = self.ctx.device;
+        let image = crate::tool_dispatch::query(self, async {
+            Ok(device.latest_frame_image(frame.frame_seq).await)
+        })
+        .await?;
+        let Some(image) = image.filter(|img| !img.bytes.is_empty()) else {
+            self.ctx
+                .fail_and_emit(AtomErrorCode::InternalError, "missing latest screen image")
+                .await;
+            return Err(TurnOutcome::Terminated);
+        };
+        Ok(Some((frame, image)))
+    }
+
+    pub(crate) async fn deliver_screen(
+        &mut self,
+        (frame, image): (FramePacket, EncodedFrameImage),
+    ) -> Result<(), TurnOutcome> {
+        let reused = self
+            .ctx
+            .reusable_image(self.mem.working_mut(), &frame, &image)
+            .is_some();
+        if !crate::task_context::emit_frame_with_image(
+            self.ctx,
+            self.mem.working_mut(),
+            &frame,
+            Some(image),
+            None,
+        )
+        .await
+        {
+            return Err(TurnOutcome::Terminated);
+        }
+        self.ctx.completion.observation_status = Some("screen_query");
+        if frame.frame_seq > self.ctx.last_frame_seq {
+            self.ctx.last_frame_seq = frame.frame_seq;
+            if !reused {
+                self.stagnation.reset();
+            }
+        }
+        self.mem.sync_status();
+        Ok(())
+    }
+}
+
+fn start_model_stream(
+    transport: Arc<dyn ModelTransport>,
+    request: omni_cua_model::ModelTurnRequest,
+    ctx: &TaskContext<'_>,
+) -> (StreamHandle, mpsc::Receiver<ModelEvent>) {
+    let (tx, rx) = mpsc::channel(32);
+    let dir = ctx.diagnostics.as_ref().map(|d| d.turn(ctx.turn_count));
+    let handle = tokio::spawn(omni_cua_model::diagnostics::TaskTrace::scope(
+        dir,
+        async move { transport.stream_turn(&request, tx).await },
+    ));
+    (handle, rx)
+}
+
 pub(crate) async fn run_single_turn(
     transport: &Arc<dyn ModelTransport>,
     rt: &mut TurnRuntime<'_, '_>,
@@ -78,19 +159,11 @@ pub(crate) async fn run_single_turn(
     };
 
     rt.ctx.turn_count = rt.ctx.turn_count.saturating_add(1);
-    let mut turn_perf = TurnPerfAcc::start(rt.ctx.turn_count);
-    let (ev_tx, mut ev_rx) = mpsc::channel::<ModelEvent>(32);
-    let transport_bg = Arc::clone(transport);
+    let turn = rt.ctx.turn_count;
+    let mut turn_perf = TurnPerfAcc::start(turn);
     let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
-    let directory = rt
-        .ctx
-        .diagnostics
-        .as_ref()
-        .map(|d| d.turn(rt.ctx.turn_count));
-    let mut stream_handle = tokio::spawn(omni_cua_model::diagnostics::TaskTrace::scope(
-        directory,
-        async move { transport_bg.stream_turn(&turn_req, ev_tx).await },
-    ));
+    let (mut stream_handle, mut ev_rx) =
+        start_model_stream(Arc::clone(transport), turn_req, rt.ctx);
 
     let mut flags = TurnExecFlags::default();
     let mut done_summary: Option<Option<String>> = None;
@@ -189,6 +262,10 @@ pub(crate) async fn run_single_turn(
                     turn_perf.flush(rt.ctx);
                     return TurnOutcome::Terminated;
                 }
+            }
+            ModelEvent::Stagnated { reason } => {
+                turn_perf.done = true;
+                flags.stagnated = Some(reason);
             }
             ModelEvent::Done { summary } => {
                 turn_perf.done = true;
@@ -341,18 +418,56 @@ async fn finalize_turn(
         }
     }
 
-    let must_settle = !rt.ctx.req.dry_run
-        && rt.stagnation.consecutive_stagnant().saturating_add(1)
-            >= rt.ctx.req.max_stagnant_steps.max(1);
-    let observe = flags.has_mutating_op && rt.ctx.completion.needs_observation(must_settle);
-    if let Some(mut summary) = done_summary {
-        if observe {
-            rt.ctx.trace(
-                "completion_deferred",
-                serde_json::json!({"goal_revision":proposal.revision,"step":rt.ctx.total_steps}),
-            );
-            return TurnOutcome::Continue(flags);
+    if (done_summary.is_some() || flags.stagnated.is_some())
+        && flags.has_mutating_op
+        && !rt.ctx.req.dry_run
+    {
+        rt.ctx.trace(
+            "completion_deferred",
+            serde_json::json!({"goal_revision":proposal.revision,"step":rt.ctx.total_steps}),
+        );
+        return TurnOutcome::Continue(flags);
+    }
+    if let Some(reason) = flags.stagnated {
+        {
+            let mut hub = rt.steer.hub().lock().unwrap_or_else(|p| p.into_inner());
+            if hub.has_urgent() {
+                return TurnOutcome::UrgentSteer {
+                    interrupted_atoms: false,
+                    stage: "stagnation",
+                };
+            }
+            hub.deactivate();
         }
+        if rt.ctx.is_cancelled() {
+            rt.ctx.cancel_and_emit().await;
+            return TurnOutcome::Terminated;
+        }
+        if rt.frame_rx.has_changed().is_err() {
+            rt.ctx
+                .fail_and_emit(
+                    AtomErrorCode::DeviceDisconnected,
+                    "device video frame stream closed",
+                )
+                .await;
+            return TurnOutcome::Terminated;
+        }
+        if tokio::time::Instant::now() >= rt.ctx.deadline {
+            rt.ctx
+                .fail_and_emit(AtomErrorCode::InternalError, "task exceeded timeout_ms")
+                .await;
+            return TurnOutcome::Terminated;
+        }
+        rt.ctx
+            .finish_terminal(SseEvent::TaskStagnated {
+                reason,
+                total_steps: rt.ctx.total_steps,
+                total_elapsed_ms: rt.ctx.elapsed_ms(),
+            })
+            .await;
+        return TurnOutcome::Terminated;
+    }
+    if let Some(mut summary) = done_summary {
         let verdict = if transport.native_tools()
             && !rt.ctx.req.dry_run
             && rt.ctx.completion.needs_visual_check()
@@ -363,6 +478,24 @@ async fn finalize_turn(
         } else {
             crate::completion::readback(rt.ctx, rt.steer).await
         };
+        if verdict == Err(crate::completion::STALE_OBSERVATION)
+            && rt.ctx.total_steps < rt.ctx.req.max_steps.max(1)
+        {
+            let update = match rt.newer_screen(proposal.image).await {
+                Ok(update) => update,
+                Err(outcome) => return outcome,
+            };
+            if let Some((frame, image)) = update
+                && rt.ctx.completion.reserve_refresh(&rt.ctx.active_display_id)
+            {
+                rt.mem.working_mut().append_turn("user",
+                    "completion_deferred: screen changed. Check the new image before deciding again.");
+                return match rt.deliver_screen((frame, image)).await {
+                    Ok(()) => TurnOutcome::RelayContinue,
+                    Err(outcome) => outcome,
+                };
+            }
+        }
         match resolve_done_or_relay(
             rt.steer.hub(),
             (proposal, verdict),
@@ -415,12 +548,7 @@ async fn execute_planned_batch(
         return BatchExecOutcome::Succeeded;
     }
 
-    if atoms.iter().any(|op| !is_read_only_atom(op)) {
-        snapshot_latest_frame_seq(rt.frame_rx, &mut ctx.last_frame_seq);
-    }
-    let ui_write = ctx
-        .completion
-        .begin_batch(&atoms, &ctx.active_display_id, ctx.last_frame_seq);
+    ctx.completion.begin_batch(&atoms);
     let exec_start = Instant::now();
     let (urgent_rx, steer_hub) = steer.split_mut();
     let exec_result = tokio::select! {
@@ -458,15 +586,18 @@ async fn execute_planned_batch(
     }
 
     let exec_ok = exec_result.is_ok();
-    let fence = if ui_write && exec_ok {
-        // The frame stream can advance while a remote write is waiting to execute.
-        // Only a frame received after this batch's acknowledgement may be considered.
-        let mut seq = ctx.last_frame_seq;
-        snapshot_latest_frame_seq(rt.frame_rx, &mut seq);
-        crate::completion::acknowledged_frame(ctx, steer, seq).await
-    } else {
-        None
-    };
+    if atoms.iter().any(|op| !is_read_only_atom(op)) {
+        // The acknowledgement is the start of the quiet window. An image that
+        // arrived during execution may already contain the final result.
+        snapshot_latest_frame_seq(rt.frame_rx, &mut ctx.last_frame_seq);
+        if exec_ok {
+            ctx.completion.record_visual_input(
+                &atoms,
+                ctx.last_frame_seq,
+                memory.tool_feedback.is_some(),
+            );
+        }
+    }
     let exec_elapsed = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     ctx.trace_action_batch(&atoms, exec_elapsed, exec_ok);
     if !handle_batch_result(
@@ -483,7 +614,7 @@ async fn execute_planned_batch(
         return BatchExecOutcome::Terminated;
     }
     if exec_ok {
-        ctx.completion.acknowledge(&atoms, fence);
+        ctx.completion.acknowledge(&atoms);
         if !append_scan_feedback(&atoms, memory, ctx).await {
             stream_handle.abort();
             return BatchExecOutcome::Terminated;

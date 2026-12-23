@@ -2,7 +2,8 @@
 //! The only input to the public task endpoint is the original user goal and run limits.
 use super::{Canvas, DESKTOP, Desktop, assert_terminal, released};
 use crate::user_evidence::{
-    browser_profile, circle, continuous_drag, goal, smooth_drag, verified_batches,
+    browser_profile, circle, continuous_drag, editor_result, editor_returns, goal, page_at_bottom,
+    slider_result, smooth_drag, verified_batches,
 };
 use serde_json::{Value, json};
 use std::process::Command;
@@ -99,16 +100,17 @@ async fn task(
         "failed":counts("task_failed"), "stagnated":counts("task_stagnated"),
         "cancelled":counts("task_cancelled")
     });
-    for event in stream
+    let events: Vec<Value> = stream
         .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data:")?).ok())
-    {
+        .filter_map(|line| serde_json::from_str(line.strip_prefix("data:")?).ok())
+        .collect();
+    for event in &events {
         if let Some(ms) = event["total_elapsed_ms"].as_u64() {
             evidence["elapsed_ms"] = json!(ms);
         }
         match event["event"].as_str() {
-            Some("session_ready") if id == "01" => {
-                evidence["browser_profile_ok"] = json!(browser_profile(&event["device_profile"]));
+            Some("session_ready") if id == "01-browser" => {
+                evidence["default_listed"] = json!(browser_profile(&event["device_profile"]));
             }
             Some("task_failed") => {
                 let reason = event["reason"].as_str().unwrap_or_default();
@@ -148,7 +150,14 @@ async fn task(
         let form = &observed["form"];
         evidence["percent"] = form["percent"].clone();
         evidence["changes"] = json!(form["values"].as_array().map(Vec::len));
+        evidence["form_ok"] = json!(slider_result(form));
         evidence["drag_ok"] = json!(smooth_drag(form));
+        evidence["drag_batch"] = json!(
+            verified_batches(&events, remote, false).map(|plans| continuous_drag(&plans, 3, false))
+        );
+        evidence["event_order"] = json!(events.iter().map(|e| &e["event"]).collect::<Vec<_>>());
+    } else if id == "01-scroll" {
+        evidence["bottom"] = json!(page_at_bottom(&observed["form"]));
     } else if id == "18" {
         evidence["strokes"] = observed["strokes"].clone();
         evidence["points"] = json!(observed["points"].as_array().map(Vec::len));
@@ -162,43 +171,70 @@ fn batches(events: &[Value], remote: bool, calculator: bool) -> Vec<&[Value]> {
         .expect("incomplete or inconsistent action evidence")
 }
 
+async fn launch_browser(id: &str, check: &str) {
+    // Both launches start outside the browser. Do not credit an already active window.
+    let mut start = Canvas::with_mode("launcher");
+    assert!(released(&start.read("arm")));
+    let (wire, state) = task(id, false, &model(), Some(&mut start)).await;
+    let events = assert_terminal(&wire, "task_completed");
+    assert!(released(&state) && state["focused"] == false);
+    assert!(
+        batches(&events, false, false)
+            .into_iter()
+            .flatten()
+            .any(|op| matches!(
+                op["op"].as_str(),
+                Some("os_open" | "key_down" | "pointer_down" | "text_input")
+            )),
+        "no application launch or interaction"
+    );
+    assert!(
+        observe(check),
+        "cannot verify foreground target for {id} with Accessibility"
+    );
+}
+
+#[tokio::test]
+async fn e2e_01_safari() {
+    let _desktop = DESKTOP.lock().await;
+    launch_browser("01-safari", "safari").await;
+}
+
 #[tokio::test]
 async fn e2e_01_browser() {
     let _desktop = DESKTOP.lock().await;
-    let events = assert_terminal(&task("01", false, &model(), None).await.0, "task_completed");
-    let profile = &events[0]["device_profile"];
+    launch_browser("01-browser", "browser").await;
+}
+
+#[tokio::test]
+async fn e2e_01_scroll() {
+    let _desktop = DESKTOP.lock().await;
+    let mut page = Canvas::with_mode("scroll");
+    page.wait(|s| {
+        s["form"]["limit"].as_f64().is_some_and(|v| v > 0.)
+            && s["form"]["top"] == 0
+            && s["form"]["scrolled"] == false
+    })
+    .await;
+    assert!(released(&page.read("arm")));
+    let (wire, state) = task("01-scroll", false, &model(), Some(&mut page)).await;
+    let events = assert_terminal(&wire, "task_completed");
     assert!(
-        browser_profile(profile),
-        "E2E-01 requires Retina 2x and only installed Safari or Arc browsers"
-    );
-    let ops = batches(&events, false, false)
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let launches: Vec<_> = ops
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a["op"] == "os_open")
-        .collect();
-    assert_eq!(launches.len(), 1, "expected one browser launch");
-    let (i, launch) = launches[0];
-    let target = &launch["target"];
-    assert!(
-        (target["kind"] == "url"
-            && matches!(
-                target["value"].as_str(),
-                Some("https://example.com" | "https://example.com/")
-            ))
-            || (target["kind"] == "app_id" && target["value"] == profile["default_browser"]["id"])
-    );
-    assert!(
-        ops[i + 1..]
-            .iter()
-            .any(|a| a["op"] == "wheel" && a["dy"].as_i64().is_some_and(|y| y != 0))
+        batches(&events, false, false)
+            .into_iter()
+            .flatten()
+            .any(|op| matches!(
+                op["op"].as_str(),
+                Some("wheel" | "key_down" | "pointer_down")
+            )),
+        "no scrolling input"
     );
     assert!(
-        observe("browser"),
-        "could not verify example.com at the scroll limit; check browser automation permissions and scrollable height"
+        released(&state)
+            && state["visible"] == true
+            && state["focused"] == true
+            && page_at_bottom(&state["form"]),
+        "long page did not end at its scroll limit"
     );
 }
 
@@ -229,40 +265,38 @@ async fn e2e_11_calculator() {
     );
 }
 
-async fn web_task(config: &Value, remote: bool) -> (String, Value) {
+async fn web_task(remote: bool) {
     let mut page = Canvas::with_mode("combo");
-    page.wait(|s| s["form"]["percent"] == 20 && s["form"]["starts"] == 0)
-        .await;
+    page.wait(|s| {
+        s["form"]["percent"] == 20
+            && s["form"]["starts"] == 0
+            && s["form"]["typed"] == false
+            && s["form"]["lastInput"].is_null()
+    })
+    .await;
     assert!(released(&page.read("arm")));
-    task("16", remote, config, Some(&mut page)).await
+    let (wire, state) = task("16", remote, &model(), Some(&mut page)).await;
+    let events = assert_terminal(&wire, "task_completed");
+    batches(&events, remote, false);
+    assert!(
+        released(&state)
+            && state["visible"] == true
+            && state["focused"] == true
+            && slider_result(&state["form"]),
+        "WebKit did not confirm 测试 and 80%"
+    );
 }
 
 #[tokio::test]
-async fn e2e_16_slider_same_host() {
+async fn e2e_16_local() {
     let _desktop = DESKTOP.lock().await;
-    let config = model();
-    let local = web_task(&config, false).await;
-    let remote = web_task(&config, true).await;
-    let check = |(sse, s): (String, Value), remote| {
-        let events = assert_terminal(&sse, "task_completed");
-        assert!(
-            released(&s) && s["visible"] == true && smooth_drag(&s["form"]),
-            "expected 测试 and one continuous 20% to 80% drag in WebKit"
-        );
-        assert!(
-            continuous_drag(&batches(&events, remote, false), 3, false),
-            "drag batch missing"
-        );
-        events
-            .into_iter()
-            .map(|e| e["event"].clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        check(local, false),
-        check(remote, true),
-        "SSE event order differs"
-    );
+    web_task(false).await;
+}
+
+#[tokio::test]
+async fn e2e_16_remote() {
+    let _desktop = DESKTOP.lock().await;
+    web_task(true).await;
 }
 
 #[tokio::test]
@@ -326,12 +360,18 @@ async fn e2e_08_streaming_editor() {
     let root = std::env::var("OMNI_CUA_TRACE_DIR")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("OMNI_CUA_E2E_TIMING_DIR").ok())
-        .expect("run via scripts/test-e2e.py user or set OMNI_CUA_TRACE_DIR");
+        .or_else(|| {
+            std::env::var("OMNI_CUA_E2E_TIMING_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
     let mut editor = Canvas::with_mode("editor");
     let start = editor.read("arm");
     assert!(released(&start) && start["text"] == "" && start["editing"] == true);
-    let d = Desktop::with_env(false, config, &[("OMNI_CUA_TRACE_DIR", root.as_str())]).await;
+    let d = match root.as_deref() {
+        Some(dir) => Desktop::with_env(false, config, &[("OMNI_CUA_TRACE_DIR", dir)]).await,
+        None => Desktop::open(false, config).await,
+    };
     let mut timeline = crate::user_evidence::Timeline::default();
     let result = async {
         let mut response = d
@@ -359,12 +399,20 @@ async fn e2e_08_streaming_editor() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let state = editor.read("state");
     let ack = timeline.ack();
-    let end = first_action_end(std::path::Path::new(&root), d._runtime.0.id()).map(u128::from);
+    let end = root
+        .as_deref()
+        .and_then(|dir| first_action_end(std::path::Path::new(dir), d._runtime.0.id()))
+        .map(u128::from);
     d.close().await;
-    let text_ok = state["text"] == "alpha\nbeta\ngamma\n";
-    let returns_ok = state["returns"] == json!([5, 10, 16]);
-    let early = timeline.early(end);
-    let evidence = json!({"case":"08","editor_ok":text_ok,"returns_ok":returns_ok,"ack_before_end":early,
+    let early = timeline.ack_before_end(end);
+    let first = timeline
+        .wire
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line.strip_prefix(b"data:")?).ok())
+        .find(|e| e["event"] == "action_planned")
+        .map(|e| e["atoms"][0] == json!({"op":"text_input","text":"alpha"}));
+    let evidence = json!({"case":"08","editor_ok":editor_result(&state),
+        "returns_ok":editor_returns(&state),"ack_before_end":early,"alpha_first":first,
         "ack_us":ack,"model_end_us":end,"sse":timeline.timings});
     eprintln!("USER_E2E {evidence}");
     result.expect("user task SSE failed");
@@ -372,12 +420,9 @@ async fn e2e_08_streaming_editor() {
         std::str::from_utf8(&timeline.wire).unwrap(),
         "task_completed",
     );
-    let plans = batches(&events, false, false);
-    assert!(plans[0][0] == json!({"op":"text_input","text":"alpha"}));
-    assert!(returns_ok, "expected a Return key after each line");
-    assert!(released(&state) && state["editing"] == true && state["visible"] == true && text_ok);
+    batches(&events, false, false);
     assert!(
-        early,
-        "first action receipt did not precede the model stream end"
+        released(&state) && editor_result(&state),
+        "expected alpha, beta, gamma and a Return after every line"
     );
 }

@@ -389,14 +389,15 @@ async fn non_cancel_exits_mid_stream_abort_and_stagnation_release_held_keys() {
     let stag_node = Arc::new(stag_node);
     let stag_model = Router::new().route(
         "/v1/chat/completions",
-        post(|| async move {
+        post(|axum::Json(body): axum::Json<Value>| async move {
             let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(Ok(delta_event("{\"op\":\"key_down\",\"key\":\"ctrl\"}\n")))
-                    .await;
-                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-            });
+            let line = if body.to_string().contains("post_action_observation:") {
+                r#"{"stagnated":"held control without progress"}"#
+            } else {
+                r#"{"op":"key_down","key":"ctrl"}"#
+            };
+            tx.send(Ok(delta_event(line))).await.unwrap();
+            tx.send(Ok(Event::default().data("[DONE]"))).await.unwrap();
             Sse::new(ReceiverStream::new(rx))
         }),
     );
@@ -427,7 +428,7 @@ async fn non_cancel_exits_mid_stream_abort_and_stagnation_release_held_keys() {
     let (_, stag_events) = collect_sse_raw_and_events(stag_resp).await;
     assert!(matches!(
         stag_events.last(),
-        Some(SseEvent::TaskStagnated { .. })
+        Some(SseEvent::TaskStagnated { total_steps:1, reason, .. }) if reason=="held control without progress"
     ));
     assert!(stag_node.is_action_state_clean().await);
     assert!(

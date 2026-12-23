@@ -574,8 +574,9 @@ async fn add_subgoal_is_non_disruptive_relays_after_done_and_survives_l2_compact
 {"done":true,"summary":"main step done"}"#,
                         400,
                     ),
-                    // Turns 2..8: generate enough history + high reported usage to trigger L2 compaction.
-                    2..=7 => {
+                    2 => (r#"{"done":true,"summary":"main step done"}"#,400),
+                    // Generate enough history and usage to trigger L2 compaction.
+                    3..=8 => {
                         slot.publish_captured(synthetic_frame(turn as u64, 0.5, turn as u8));
                         (r#"{"op":"pointer_move","x":400,"y":300}"#, 2600)
                     }
@@ -636,7 +637,7 @@ async fn add_subgoal_is_non_disruptive_relays_after_done_and_survives_l2_compact
         "AddSubgoal must NEVER interrupt in-flight atoms or trigger emergency_stop"
     );
 
-    // Release Turn 1's blocked atom so Turn 1 finishes cleanly and hands off to subgoal on Turn 2.
+    // Release Turn 1's blocked atom so the model can confirm the action before subgoal handoff.
     block_release.notify_waiters();
 
     let term = collect_terminal(sse_rx).await;
@@ -648,18 +649,19 @@ async fn add_subgoal_is_non_disruptive_relays_after_done_and_survives_l2_compact
     );
 
     let bodies = captured_bodies.lock().unwrap();
-    let t2_texts = all_message_texts(&bodies[1]);
+    assert!(bodies[1].to_string().contains("post_action_observation"));
+    let t2_texts = all_message_texts(&bodies[2]);
     assert!(
         t2_texts
             .iter()
             .any(|t| t.contains("subtask_completed: main step done")),
-        "Turn 2 should carry subtask_completed note"
+        "Turn 3 should carry subtask_completed note"
     );
     assert!(
         t2_texts
             .iter()
             .any(|t| t.contains("user_subgoal: Also check unread badge")),
-        "Turn 2 should carry user_subgoal"
+        "Turn 3 should carry user_subgoal"
     );
     // Final turn after L2 compaction must STILL keep pinned user_subgoal!
     let last_texts = all_message_texts(bodies.last().unwrap());

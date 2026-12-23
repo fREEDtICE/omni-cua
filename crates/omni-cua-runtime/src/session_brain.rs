@@ -413,10 +413,7 @@ impl SessionBrain {
         };
         mem.sync_status();
 
-        let mut stagnation = StagnationGuard::new(
-            ctx.req.max_stagnant_steps,
-            ctx.req.stream_config.diff_threshold,
-        );
+        let mut stagnation = StagnationGuard::new(ctx.req.max_stagnant_steps);
         let max_steps = ctx.req.max_steps.max(1);
         let mut need_initial_frame = true;
         let mut consecutive_empty_turns: u8 = 0;
@@ -535,7 +532,7 @@ impl SessionBrain {
                     }
                     // One final decision with a fresh image or a readable result. The action handler still rejects
                     // every model batch once the original step budget is exhausted.
-                    final_observation = last_write && ctx.completion.reserve_final_decision();
+                    final_observation = last_write && !ctx.req.dry_run;
                 }
             }
         }

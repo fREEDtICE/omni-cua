@@ -60,6 +60,7 @@ jobs:
         run: |
           python3 scripts/check-arch-deps.py
           python3 scripts/affected-crates.py --self-test
+          python3 scripts/test_e2e_attribution.py
           python3 scripts/check-anti-bloat.py --self-test
           python3 scripts/check-anti-bloat.py
 

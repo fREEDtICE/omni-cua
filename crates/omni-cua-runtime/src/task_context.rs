@@ -173,13 +173,45 @@ impl<'a> TaskContext<'a> {
         }
     }
 
-    pub(crate) fn append_observation(
+    // Use exactly the same reuse rule for get_current_screen and delivery.
+    pub(crate) fn reusable_image(
+        &self,
+        memory: &WorkingMemory,
+        frame: &FramePacket,
+        image: &omni_cua_capture::EncodedFrameImage,
+    ) -> Option<ModelImage> {
+        // The capture diff is relative to a device frame, which may never
+        // have reached the model. Compare with the last image in its context.
+        if image.bytes.is_empty()
+            || self.completion.frame_size(&self.active_display_id)
+                != Some((frame.width, frame.height))
+        {
+            return None;
+        }
+        let (_, prev) = memory.turn_images.iter().max_by_key(|(k, _)| *k)?;
+        (image.mime_type == prev.mime_type && image.bytes == prev.bytes).then(|| prev.clone())
+    }
+
+    fn append_observation(
         &mut self,
         memory: &mut WorkingMemory,
         frame: &FramePacket,
         text: String,
-        image: Option<ModelImage>,
+        image: Option<omni_cua_capture::EncodedFrameImage>,
     ) {
+        let reused = image
+            .as_ref()
+            .and_then(|im| self.reusable_image(memory, frame, im));
+        if let Some(prev) = reused {
+            memory.append_turn("user", format!("{text} (reuse previous image pixels)"));
+            self.completion
+                .observe(frame, &self.active_display_id, Some(prev));
+            return;
+        }
+        let image = image.map(|img| ModelImage {
+            mime_type: img.mime_type.to_string(),
+            bytes: img.bytes,
+        });
         let entry = memory.append_turn("user", text);
         if let Some(img) = &image {
             self.latest_image_bytes = img.bytes.len();
@@ -443,8 +475,18 @@ pub(crate) async fn emit_frame_delta(
     memory: &mut WorkingMemory,
     frame: &FramePacket,
 ) -> bool {
-    let serialized = serde_json::to_string(frame).unwrap_or_default();
     let image = ctx.device.latest_frame_image(frame.frame_seq).await;
+    emit_frame_with_image(ctx, memory, frame, image, None).await
+}
+
+pub(crate) async fn emit_frame_with_image(
+    ctx: &mut TaskContext<'_>,
+    memory: &mut WorkingMemory,
+    frame: &FramePacket,
+    image: Option<omni_cua_capture::EncodedFrameImage>,
+    observation: Option<String>,
+) -> bool {
+    let serialized = serde_json::to_string(frame).unwrap_or_default();
     if image.as_ref().is_none_or(|img| img.bytes.is_empty())
         && !memory.turn_images.is_empty()
         && ctx.completion.frame_size(&ctx.active_display_id) != Some((frame.width, frame.height))
@@ -461,11 +503,11 @@ pub(crate) async fn emit_frame_delta(
     ctx.append_observation(
         memory,
         frame,
-        format!("frame_delta: {serialized}"),
-        image.map(|img| ModelImage {
-            mime_type: img.mime_type.to_string(),
-            bytes: img.bytes,
-        }),
+        match observation {
+            Some(note) => format!("frame_delta: {serialized}\n{note}"),
+            None => format!("frame_delta: {serialized}"),
+        },
+        image,
     );
     let perf = if ctx.tracer.is_enabled() {
         ctx.device.latest_frame_perf(frame.frame_seq).await

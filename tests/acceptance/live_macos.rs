@@ -3,6 +3,7 @@
 use super::e2e_harness::{assert_terminal, image_count, message_texts};
 use super::safety_e2e::{Fault, Session, deadline};
 use super::{ChildKillGuard, spawn_listening_binary};
+use crate::user_evidence::released;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -189,10 +190,6 @@ fn shift(pressed: bool) -> Value {
 fn sleep(ms: u32) -> Value {
     json!({"op":"sleep","ms":ms})
 }
-fn released(s: &Value) -> bool {
-    s["shift"] == false && s["down"] == false
-}
-
 fn text_and_drag_atoms() -> Vec<Value> {
     let mut atoms = vec![
         point(0.5, 0.5),

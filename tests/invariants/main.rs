@@ -314,18 +314,17 @@ fn l2_prefix_rejects_volatile_markers_and_strips_live_foreground_title() {
 }
 
 #[test]
-fn stagnation_guard_emits_task_stagnated_and_never_task_completed() {
-    let mut guard = StagnationGuard::new(3, 0.0025);
-    assert!(guard.observe_step(0.0, 1, 100).is_none());
+fn quiet_threshold_emits_a_single_advisory_until_motion_resets_it() {
+    let mut guard = StagnationGuard::new(3);
+    assert!(!guard.observe_step(true));
     assert_eq!(guard.consecutive_stagnant(), 1);
-    assert!(guard.observe_step(0.001, 2, 200).is_none());
+    assert!(!guard.observe_step(true));
     assert_eq!(guard.consecutive_stagnant(), 2);
-    let tripped = guard.observe_step(0.0, 3, 300).unwrap();
-    assert!(matches!(
-        tripped,
-        SseEvent::TaskStagnated { total_steps: 3, .. }
-    ));
-    assert!(!matches!(tripped, SseEvent::TaskCompleted { .. }));
+    assert!(guard.observe_step(true));
+    assert!(!guard.observe_step(true));
+    assert_eq!(guard.consecutive_stagnant(), 4);
+    assert!(!guard.observe_step(false));
+    assert_eq!(guard.consecutive_stagnant(), 0);
 }
 
 #[test]

@@ -351,3 +351,16 @@ pub(crate) fn assert_terminal(stream: &str, expected: &str) -> Vec<Value> {
     assert_eq!(names.last().copied(), Some(expected));
     events
 }
+
+pub(crate) fn grayscale(pixels: &[u8]) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 640, 400);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(pixels)
+        .unwrap();
+    Some(STANDARD.encode(png))
+}

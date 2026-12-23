@@ -46,8 +46,9 @@ async fn e2e_14_coalescing_progress_cannot_erase_the_presented_frame() {
         tokio::time::sleep(Duration::from_millis(35)).await;
         assert_eq!(dev.publish_next_frame(), 3);
         let (input, reply) = session.turn().await;
-        assert!(input.to_string().contains(&frame(2).unwrap()));
-        assert!(!input.to_string().contains(&sequence(3).unwrap()));
+        assert!(!input.to_string().contains(&frame(2).unwrap()));
+        assert!(input.to_string().contains(&sequence(3).unwrap()));
+        assert_message(&input, "settled, frame_seq=3");
         assert_eq!(dev.publish_next_frame(), 4);
         tokio::time::sleep(Duration::from_millis(140)).await;
         reply.send(FINISH.to_string()).unwrap();
@@ -109,7 +110,7 @@ async fn e2e_14_no_change_feedback_expires_while_waiting_for_done() {
             let task = session.task(&format!("{goal}, then verify the screen stays white"), 4500);
             send(&mut session, op.to_string()).await;
             let (input, reply) = session.turn().await;
-            assert_message(&input, "post_action_observation: no_visual_change");
+            assert_message(&input, "post_action_observation: latest_available");
             assert!(input.to_string().contains(&frame(2).unwrap()));
             if changed {
                 assert_eq!(dev.publish_next_frame(), 2);
@@ -148,14 +149,17 @@ async fn e2e_14_wait_cannot_refresh_an_expired_no_change_report() {
     )
     .await;
     let (input, reply) = session.turn().await;
-    assert_message(&input, "no_visual_change");
+    assert_message(&input, "latest_available");
     assert_eq!(dev.publish_next_frame(), 2);
     tokio::time::sleep(Duration::from_millis(125)).await;
     reply
         .send(json!({"op":"sleep","ms":15}).to_string())
         .unwrap();
     let (last, done) = session.turn().await;
-    assert!(!last.to_string().contains(&frame(2).unwrap()));
+    assert!(last.to_string().contains(&frame(2).unwrap()));
+    assert_message(&last, "latest_available, frame_seq=2");
+    assert_eq!(dev.publish_next_frame(), 3);
+    tokio::time::sleep(Duration::from_millis(120)).await;
     done.send(FINISH.to_owned()).unwrap();
     assert_failure(task, "stale").await;
     assert_eq!(session.status().await["completed_tasks"], 0);
@@ -201,7 +205,7 @@ async fn e2e_14_a_second_write_cannot_relabel_an_unseen_frame() {
                 last.to_string().contains(&frame(2).unwrap()),
                 "changed screen never delivered"
             );
-            assert_message(&last, "pre_action_frame");
+            assert_message(&last, "latest_available");
         }
         if revert {
             assert_eq!(dev.publish_next_frame(), 3);
@@ -257,7 +261,7 @@ async fn e2e_08_pixel_center_uses_the_dimensions_of_the_delivered_image() {
             .send(json!({"op":"text_input","text":"a"}).to_string())
             .unwrap();
         let (input, reply) = session.turn().await;
-        assert_message(&input, "pre_action_frame");
+        assert_message(&input, "latest_available");
         assert!(input.to_string().contains(&portrait()));
         assert_eq!(image_count(&input), if limit.is_some() { 1 } else { 2 });
         reply
@@ -266,6 +270,7 @@ async fn e2e_08_pixel_center_uses_the_dimensions_of_the_delivered_image() {
                 json!({"op":"pointer_move","x":200,"y":320})
             ))
             .unwrap();
+        send(&mut session, FINISH.to_owned()).await;
         assert_terminal(&task.await.unwrap(), "task_completed");
         let atoms = dev.received.lock().unwrap();
         assert_eq!(atoms.len(), 2);
@@ -418,4 +423,266 @@ async fn e2e_14_compaction_cannot_pair_an_old_image_with_new_metadata() {
     assert_failure(task, "post-action").await;
     assert_message(&last, r#""frame_seq":2"#);
     assert_eq!(session.status().await["completed_tasks"], 0);
+}
+
+// Black-box submit page. The mouse target is inert. A complete Enter
+// keystroke replaces the button with a check mark. Shift is a negative control.
+fn submit_page(seq: u64) -> Option<String> {
+    let mut pixels = vec![255; 640 * 400];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let (x, y) = ((i % 640) as i32 - 320, (i / 640) as i32 - 200);
+        let button = x.abs() < 90 && y.abs() < 26;
+        let tick = (-55..=-17).contains(&x) && (y - x - 52).abs() < 6
+            || (-17..=56).contains(&x) && (y + x - 18).abs() < 6;
+        if (seq == 1 && button) || (seq != 1 && tick) {
+            *pixel = 0;
+        }
+    }
+    grayscale(&pixels)
+}
+
+async fn submit_on_enter(dev: &MockRemoteDevice) -> bool {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while dev.executed_ops.lock().unwrap().len() < 11 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let submitted = matches!(&dev.received.lock().unwrap()[9..], [down,up]
+        if down["op"]=="key_down" && down["key"]=="enter" && up["op"]=="key_up" && up["key"]=="enter");
+    if submitted {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(dev.publish_next_frame(), 2);
+    }
+    submitted
+}
+
+#[tokio::test]
+async fn e2e_14_new_strategy_after_three_quiet_rounds_can_complete_on_last_image() {
+    for (key, success) in [("enter", true), ("shift", false)] {
+        let (mut session, dev, task) = launch(submit_page, 4).await;
+        for _ in 0..3 {
+            send(&mut session, CLICK.into()).await;
+        }
+        let (request, reply) = session.turn().await;
+        assert_message(&request, "Several actions");
+        assert_eq!(image_count(&request), 1);
+        assert!(request.to_string().contains(&submit_page(1).unwrap()));
+        assert_eq!(
+            dev.executed_ops.lock().unwrap().as_slice(),
+            ["pointer_move", "pointer_down", "pointer_up"].repeat(3)
+        );
+        reply
+            .send(
+                json!({"atoms":[{"op":"key_down","key":key},{"op":"key_up","key":key}]})
+                    .to_string(),
+            )
+            .unwrap();
+        let submitted = submit_on_enter(&dev).await;
+        assert_eq!(submitted, success);
+        let (latest, decision) = session.turn().await;
+        let last_image = latest["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["content"].is_array())
+            .unwrap()
+            .to_string();
+        assert_eq!(last_image.contains(&submit_page(2).unwrap()), success);
+        assert_eq!(last_image.contains(&submit_page(1).unwrap()), !success);
+        let terminal = if submitted {
+            assert_message(&latest, "settled, frame_seq=2");
+            decision.send(FINISH.into()).unwrap();
+            "task_completed"
+        } else {
+            assert_message(&latest, "latest_available, frame_seq=1");
+            decision
+                .send(json!({"stagnated":"submit still visible"}).to_string())
+                .unwrap();
+            "task_stagnated"
+        };
+        let events = assert_terminal(&task.await.unwrap(), terminal);
+        assert_eq!(events.last().unwrap()["total_steps"], 4);
+        assert_eq!(dev.executed_ops.lock().unwrap().len(), 11);
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_continuous_motion_returns_one_latest_image_with_timeout_and_no_replay() {
+    let (mut session, dev, task) = launch(frame, 1).await;
+    send(&mut session, CLICK.into()).await;
+    publish_after_execution(&dev).await;
+    let mut seq = 2;
+    let (body, reply) = tokio::time::timeout(Duration::from_millis(900), async {
+        let result = session.turn();
+        tokio::pin!(result);
+        loop {
+            tokio::select! {
+                ready=&mut result=>break ready,
+                _=tokio::time::sleep(Duration::from_millis(40))=>{seq=dev.publish_next_frame();}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(seq >= 5);
+    assert_message(&body, "settle_timeout");
+    assert_eq!(image_count(&body), 2);
+    assert!(body.to_string().contains(&frame(2).unwrap()));
+    reply
+        .send(json!({"stagnated":"screen still moving"}).to_string())
+        .unwrap();
+    let events = assert_terminal(&task.await.unwrap(), "task_stagnated");
+    assert_eq!(events.last().unwrap()["total_steps"], 1);
+    assert_eq!(dev.executed_ops.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn e2e_11_keyboard_fallback_cannot_confirm_launch_with_the_input_screen() {
+    let mut session = missing_app_session().await;
+    let task = session.task("Open the calculator", 4400);
+    send(&mut session, OPEN.to_string()).await;
+    send(
+        &mut session,
+        r#"{"atoms":[{"op":"key_down","key":"shift"},{"op":"key_up","key":"shift"}]}"#.into(),
+    )
+    .await;
+    let (req, reply) = session.turn().await;
+    assert_message(&req, "latest_available");
+    reply.send(FINISH.into()).unwrap();
+    assert_failure(task, "post-action").await;
+    assert_eq!(session.status().await["completed_tasks"], 0);
+}
+
+#[tokio::test]
+async fn e2e_14_strategy_switch_needs_an_observation_after_the_last_input() {
+    let (mut session, dev, task) = launch(frame, 2).await;
+    send(&mut session, CLICK.into()).await;
+    publish_after_execution(&dev).await;
+    let (req, reply) = session.turn().await;
+    assert_message(&req, "settled, frame_seq=2");
+    reply
+        .send(r#"{"atoms":[{"op":"key_down","key":"enter"},{"op":"key_up","key":"enter"}]}"#.into())
+        .unwrap();
+    let (req, reply) = session.turn().await;
+    assert_message(&req, "latest_available, frame_seq=2");
+    reply.send(FINISH.into()).unwrap();
+    assert_failure(task, "post-action").await;
+}
+
+#[tokio::test]
+async fn e2e_14_stream_tail_delay_cannot_turn_new_final_images_into_a_quiet_streak() {
+    for delay in [220, 5] {
+        let mut dev = MockRemoteDevice::new();
+        dev.png_frame = Some(|n| grayscale(&vec![(n / 2 * 50) as u8; 640 * 400]));
+        dev.frame_ratio = |n| if n % 2 == 0 { 1.0 } else { 0.0 };
+        let request = three_clicks_with_two_frames(&dev, delay).await;
+        assert_eq!(image_count(&request), 4);
+        for n in [3, 5, 7] {
+            assert_message(&request, &format!("frame_seq={n}"));
+            assert!(
+                request
+                    .to_string()
+                    .contains(&dev.png_frame.unwrap()(n).unwrap())
+            );
+        }
+        assert!(
+            !request.to_string().contains("Several actions without"),
+            "delay={delay}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_reverted_screen_reuses_final_image_despite_motion_and_keyframes() {
+    for delay in [220, 5] {
+        let mut dev = MockRemoteDevice::new();
+        dev.png_frame = Some(|n| frame(if n % 2 == 0 { 2 } else { 1 }));
+        dev.frame_ratio = |_| 1.0;
+        dev.is_keyframe = |n| n == 1 || n == 5;
+        let request = three_clicks_with_two_frames(&dev, delay).await;
+        assert_eq!(image_count(&request), 1, "delay={delay}");
+        assert!(request.to_string().contains(&frame(1).unwrap()));
+        assert!(!request.to_string().contains(&frame(2).unwrap()));
+        for n in [3, 5, 7] {
+            assert_message(&request, &format!("frame_seq={n}"));
+        }
+        assert_message(&request, "Several actions without");
+    }
+}
+
+async fn three_clicks_with_two_frames(dev: &MockRemoteDevice, delay: u64) -> Value {
+    let mut session = Session::attach(
+        build_external_device_router(dev.clone()),
+        Fault {
+            model_tail_delay: Duration::from_millis(delay),
+            ..Fault::default()
+        },
+    )
+    .await;
+    let task = session.task("click submit", 5000);
+    for step in 1..=3 {
+        send(&mut session, CLICK.into()).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dev.executed_ops.lock().unwrap().len() < 3 * step {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        dev.publish_next_frame();
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        dev.publish_next_frame();
+    }
+    let (request, reply) = session.turn().await;
+    reply
+        .send(json!({"stagnated":"still blocked"}).to_string())
+        .unwrap();
+    assert_terminal(&task.await.unwrap(), "task_stagnated");
+    request
+}
+
+#[tokio::test]
+async fn e2e_14_duplicate_action_and_terminal_keys_are_rejected_before_dispatch() {
+    for raw in [
+        r#"{"done":false,"done":true}"#,
+        r#"{"stagnated":"a","stagnated":"b"}"#,
+        r#"{"op":"scan_device","op":"text_input","text":"x"}"#,
+        r#"{"atoms":[{"op":"scan_device","op":"text_input","text":"x"}]}"#,
+        r#"{"atoms":[],"atoms":[{"op":"text_input","text":"x"}]}"#,
+        r#"{"op":"text_input","text":"x","text":"y"}"#,
+    ] {
+        let (mut session, dev, task) = launch(frame, 1).await;
+        send(&mut session, raw.into()).await;
+        assert_failure(task, "malformed action").await;
+        assert!(dev.received.lock().unwrap().is_empty());
+        assert_eq!(session.status().await["completed_tasks"], 0);
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_mixed_action_and_terminal_fields_are_rejected_before_dispatch() {
+    let kinds = [
+        serde_json::from_str::<Value>(CLICK).unwrap(),
+        json!({"op":"text_input","text":"x"}),
+        json!({"done":true}),
+        json!({"stagnated":"stop"}),
+    ];
+    for (i, first) in kinds.iter().enumerate() {
+        for second in &kinds[i + 1..] {
+            let mut action = first.clone();
+            action
+                .as_object_mut()
+                .unwrap()
+                .extend(second.as_object().unwrap().clone());
+            let (mut session, dev, task) = launch(frame, 1).await;
+            send(&mut session, action.to_string()).await;
+            assert_failure(task, "malformed action").await;
+            assert!(dev.received.lock().unwrap().is_empty());
+            assert_eq!(session.status().await["completed_tasks"], 0);
+        }
+    }
 }

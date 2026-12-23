@@ -5,6 +5,9 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum WireActionLine {
+    Stagnated {
+        stagnated: String,
+    },
     Done {
         done: bool,
         #[serde(default)]
@@ -143,11 +146,35 @@ impl ActionStreamParser {
     }
 
     fn parse_object(&mut self, raw_obj: &str) -> Result<Option<ModelEvent>, ModelTransportError> {
-        let parsed: WireActionLine = serde_json::from_str(raw_obj.trim()).map_err(|err| {
+        let malformed = |err: serde_json::Error| {
             ModelTransportError::StreamAborted(format!("malformed action line from model: {err}"))
-        })?;
+        };
+        let value: serde_json::Value = serde_json::from_str(raw_obj).map_err(malformed)?;
+        // Untagged variants otherwise silently discard conflicting top-level fields.
+        if ["op", "atoms", "done", "stagnated"]
+            .iter()
+            .filter(|key| value.get(**key).is_some())
+            .count()
+            != 1
+        {
+            return Err(ModelTransportError::StreamAborted(
+                "malformed action line: expected exactly one action or decision".into(),
+            ));
+        }
+        // Decode the original object so serde can reject duplicate fields, including
+        // inside atoms. A Value would silently retain only the last occurrence.
+        let parsed: WireActionLine = serde_json::from_str(raw_obj).map_err(malformed)?;
 
         match parsed {
+            WireActionLine::Stagnated { stagnated } => {
+                if stagnated.trim().is_empty() {
+                    return Err(ModelTransportError::StreamAborted(
+                        "missing stagnation reason".into(),
+                    ));
+                }
+                self.saw_done = true;
+                Ok(Some(ModelEvent::Stagnated { reason: stagnated }))
+            }
             WireActionLine::Done {
                 done: true,
                 summary,

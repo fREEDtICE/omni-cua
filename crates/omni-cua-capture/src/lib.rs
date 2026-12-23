@@ -2,6 +2,7 @@
 //!
 //! Zero dependencies on `omni-cua-action` or `omni-cua-model`.
 
+mod fine_diff;
 pub mod latest_frame;
 pub mod macos;
 pub mod pipeline;

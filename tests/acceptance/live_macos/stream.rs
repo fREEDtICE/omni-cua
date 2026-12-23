@@ -105,6 +105,20 @@ impl Task {
         .expect("no live action receipt before end of model turn");
     }
 
+    async fn finish_after_input(mut self, model: &mut Model) {
+        // The UI and live SSE receipt were checked while this stream was open.
+        // Complete only on the follow-up request carrying post-action feedback.
+        for event in openai_sse_events("", 100) {
+            self.model.send(Ok(event)).unwrap();
+        }
+        drop(self.model);
+        self.model = timeout(Duration::from_secs(4), model.turns.recv())
+            .await
+            .expect("missing post-action turn")
+            .unwrap();
+        self.finish("task_completed").await;
+    }
+
     async fn finish(mut self, expected: &str) {
         if expected == "task_completed" {
             for event in openai_sse_events("{\"done\":true}", 100) {
@@ -166,21 +180,21 @@ async fn live_e2e_08_16_18_stream_before_done_and_draw_in_both_modes() {
             typed.push('\n');
             c.wait(|s| s["text"] == typed).await;
         }
-        task.finish("task_completed").await;
+        task.finish_after_input(&mut model).await;
         assert_eq!(c.read("reset")["text"], "");
         let mut task = model
             .start(&d, "滚动并输入四行中英文，选中三项并拖动滑块至 80%")
             .await;
         task.execute(&mut c, text_and_drag_atoms()).await;
         check_drag(&mut c).await;
-        task.finish("task_completed").await;
+        task.finish_after_input(&mut model).await;
         let path = circle_path(&mut c);
         let mut task = model
             .start(&d, "在当前画布上，用鼠标一笔连续画出一个闭合的圆")
             .await;
         task.execute(&mut c, path).await;
         check_circle(&mut c).await;
-        task.finish("task_completed").await;
+        task.finish_after_input(&mut model).await;
         d.close().await;
     }
 }

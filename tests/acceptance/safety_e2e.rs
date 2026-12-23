@@ -19,6 +19,7 @@ type Turn = (Value, oneshot::Sender<String>);
 
 #[derive(Clone)]
 pub(super) struct Fault {
+    pub(super) model_tail_delay: Duration,
     pub(super) delay: &'static str,
     pub(super) stop_error: Option<StatusCode>,
     pub(super) stopping: Arc<Notify>,
@@ -28,6 +29,7 @@ pub(super) struct Fault {
 impl Default for Fault {
     fn default() -> Self {
         Self {
+            model_tail_delay: Duration::ZERO,
             delay: "",
             stop_error: None,
             stopping: Arc::default(),
@@ -68,6 +70,7 @@ impl Session {
         coords: &str,
         options: Value,
     ) -> Self {
+        let tail = fault.model_tail_delay;
         let node_router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let fault = fault.clone();
             async move {
@@ -101,11 +104,15 @@ impl Session {
                     let (reply, rx) = oneshot::channel();
                     tx.send((body, reply)).unwrap();
                     let data = rx.await.unwrap_or_default();
-                    Sse::new(tokio_stream::iter(
-                        openai_sse_events(&data, 1000)
-                            .into_iter()
-                            .map(Ok::<_, Infallible>),
-                    ))
+                    use tokio_stream::StreamExt;
+                    let events =
+                        tokio_stream::iter(openai_sse_events(&data, 1000).into_iter().enumerate());
+                    Sse::new(events.then(move |(i, event)| async move {
+                        if i == 2 && !tail.is_zero() {
+                            tokio::time::sleep(tail).await;
+                        }
+                        Ok::<_, Infallible>(event)
+                    }))
                 }
             }),
         );
@@ -240,6 +247,9 @@ async fn e2e_08_sse_scrubs_actions_and_completion_without_changing_device_input(
     let batch = json!({"atoms":[{"op":"text_input","text":text}],"raw_macro":text});
     let summary = json!({"done":true,"summary":text});
     reply.send(format!("{batch}\n{summary}")).unwrap();
+    let (observed, decision) = session.turn().await;
+    assert!(observed.to_string().contains("post_action_observation"));
+    decision.send(summary.to_string()).unwrap();
     let stream = task.await.unwrap();
     assert_eq!(dev.executed_ops.lock().unwrap().as_slice(), ["text_input"]);
     assert_eq!(dev.received.lock().unwrap()[0]["text"], text);
@@ -523,17 +533,28 @@ async fn e2e_14_stop_error_keeps_stagnation_and_original_reason() {
         let texts = message_texts(&body);
         let observations: Vec<_> = texts
             .iter()
-            .filter(|s| s.starts_with("post_action_observation: no_visual_change"))
+            .filter(|s| s.starts_with("post_action_observation: latest_available"))
             .collect();
         assert_eq!(observations.len(), step);
         for observation in observations {
-            assert!(observation.contains("different route"));
-            assert!(observation.contains("do not repeat"));
+            assert!(observation.contains("may predate"));
+            assert!(observation.contains("frame_seq=1"));
         }
         reply
             .send(json!({"op":"text_input","text":"try"}).to_string())
             .unwrap();
     }
+    let (after, reply) = session.turn().await;
+    assert_eq!(
+        message_texts(&after)
+            .iter()
+            .filter(|s| s.starts_with("post_action_observation:"))
+            .count(),
+        3
+    );
+    reply
+        .send(json!({"stagnated":"unchanged submit screen"}).to_string())
+        .unwrap();
     let events = assert_terminal(&task.await.unwrap(), "task_stagnated");
     let end = events.last().unwrap();
     assert_eq!(end["total_steps"], 3);

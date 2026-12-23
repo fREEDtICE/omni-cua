@@ -39,6 +39,7 @@ pub struct TaskRequest {
     pub timeout_ms: u64,
     #[serde(default)]
     pub dry_run: bool,
+    /// Consecutive quiet observations before an advisory, never a task budget.
     #[serde(default = "default_max_stagnant_steps")]
     pub max_stagnant_steps: u32,
     #[serde(default)]

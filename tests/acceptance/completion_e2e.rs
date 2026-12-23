@@ -33,18 +33,6 @@ fn frame(seq: u64) -> Option<String> {
     grayscale(&vec![if seq == 1 { 0 } else { 255 }; 640 * 400])
 }
 
-fn grayscale(pixels: &[u8]) -> Option<String> {
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, 640, 400);
-    encoder.set_color(png::ColorType::Grayscale);
-    encoder
-        .write_header()
-        .unwrap()
-        .write_image_data(pixels)
-        .unwrap();
-    Some(STANDARD.encode(png))
-}
-
 async fn launch(
     image: fn(u64) -> Option<String>,
     max_steps: u32,
@@ -84,10 +72,16 @@ async fn e2e_14_same_turn_claim_cannot_bypass_post_click_observation() {
         result = &mut task => panic!("completed before observation: {:?}",result.unwrap().lines().filter(|s|s.starts_with("event:")).collect::<Vec<_>>()),
         next = session.turn()=> next,
     };
-    assert_message(&next, "no_visual_change");
+    assert_message(&next, "latest_available");
     reply.send(FINISH.to_string()).unwrap();
     let events = assert_terminal(&task.await.unwrap(), "task_failed");
     assert_eq!(events.last().unwrap()["total_steps"], 1);
+    assert!(
+        events.last().unwrap()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("post-action")
+    );
     assert_eq!(session.status().await["completed_tasks"], 0);
     assert_eq!(dev.executed_ops.lock().unwrap().len(), 3);
     assert_eq!(session.status().await["pending_queue_len"], 0);
@@ -102,8 +96,9 @@ async fn e2e_14_stale_frame_cannot_prove_success_after_read_only_turn() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     first.send(CLICK.to_owned()).unwrap();
     let (next, scan) = session.turn().await;
-    assert_eq!(image_count(&next), image_count(&before));
-    assert_message(&next, "no_visual_change");
+    assert_eq!(image_count(&next), image_count(&before) + 1);
+    assert!(next.to_string().contains(&frame(2).unwrap()));
+    assert_message(&next, "latest_available");
     scan.send(json!({"op":"scan_device"}).to_string()).unwrap();
     send(&mut session, FINISH.to_owned()).await;
     assert_failure(task, "post-action").await;
@@ -139,15 +134,25 @@ async fn e2e_08_click_needs_new_image_and_a_new_decision() {
 }
 
 #[tokio::test]
-async fn e2e_14_missing_or_duplicate_image_is_not_evidence() {
+async fn e2e_14_identical_new_sample_reaches_model_but_missing_pixels_do_not_confirm() {
     let sources: [fn(u64) -> Option<String>; 2] =
         [|_| frame(1), |seq| if seq == 1 { frame(1) } else { None }];
-    for source in sources {
+    for (index, source) in sources.into_iter().enumerate() {
         let (mut session, dev, task) = launch(source, 4).await;
         send(&mut session, CLICK.to_owned()).await;
         publish_after_execution(&dev).await;
-        send(&mut session, FINISH.to_owned()).await;
-        assert_failure(task, "post-action").await;
+        let (body, reply) = session.turn().await;
+        assert_message(&body, "settled, frame_seq=2");
+        if index == 0 {
+            assert!(body.to_string().contains(&frame(1).unwrap()));
+            reply
+                .send(json!({"stagnated":"no success page"}).to_string())
+                .unwrap();
+            assert_terminal(&task.await.unwrap(), "task_stagnated");
+        } else {
+            reply.send(FINISH.to_owned()).unwrap();
+            assert_failure(task, "post-action").await;
+        }
     }
 }
 
@@ -162,14 +167,36 @@ async fn e2e_14_last_chance_to_confirm_does_not_authorize_another_write() {
 }
 
 #[tokio::test]
-async fn e2e_14_third_stationary_click_wins_over_same_turn_done() {
+async fn e2e_14_third_stationary_click_allows_a_different_strategy() {
     let (mut session, dev, task) = launch(frame, 4).await;
     for _ in 0..3 {
         send(&mut session, format!("{CLICK}\n{FINISH}")).await;
     }
+    let (body, reply) = session.turn().await;
+    assert_eq!(
+        message_texts(&body)
+            .iter()
+            .filter(|s| s.starts_with("post_action_observation:"))
+            .count(),
+        3
+    );
+    reply
+        .send(json!({"op":"sleep","ms":20}).to_string())
+        .unwrap();
+    let (last, decision) = session.turn().await;
+    assert_eq!(
+        message_texts(&last)
+            .iter()
+            .filter(|s| s.starts_with("post_action_observation:"))
+            .count(),
+        4
+    );
+    decision
+        .send(json!({"stagnated":"no success page"}).to_string())
+        .unwrap();
     let events = assert_terminal(&task.await.unwrap(), "task_stagnated");
-    assert_eq!(events.last().unwrap()["total_steps"], 3);
-    assert_eq!(dev.executed_ops.lock().unwrap().len(), 9);
+    assert_eq!(events.last().unwrap()["total_steps"], 4);
+    assert_eq!(dev.executed_ops.lock().unwrap().len(), 10);
     assert_eq!(session.status().await["completed_tasks"], 0);
 }
 
@@ -188,6 +215,7 @@ async fn e2e_02_clipboard_completion_requires_exact_device_readback() {
         let task = session.task("将剪贴板设置为“测试”", 4000);
         let set = json!({"op":"clipboard_set","text":written});
         send(&mut session, format!("{set}\n{FINISH}")).await;
+        send(&mut session, FINISH.to_owned()).await;
         let raw = task.await.unwrap();
         assert_terminal(
             &raw,
@@ -219,6 +247,7 @@ async fn paused_verification() -> (Session, MockRemoteDevice, tokio::task::JoinH
     assert!(session.steer("enqueue", "queued D").await.is_success());
     let write = json!({"op":"clipboard_set","text":"C"});
     reply.send(format!("{write}\n{FINISH}")).unwrap();
+    send(&mut session, FINISH.to_owned()).await;
     tokio::time::timeout(Duration::from_secs(2), dev.atom_started.notified())
         .await
         .unwrap();
@@ -343,7 +372,7 @@ async fn e2e_11_key_release_cannot_clear_open_failure() {
         next=session.turn()=>next,
     };
     reply.send(FINISH.to_string()).unwrap();
-    assert_terminal(&task.await.unwrap(), "task_failed");
+    assert_failure(task, "APP_NOT_FOUND").await;
 }
 
 #[tokio::test]
@@ -389,8 +418,9 @@ async fn e2e_14_frame_arriving_before_remote_execution_is_ineligible() {
     dev.atom_release.notify_one();
     let (req, reply) = session.turn().await;
     reply.send(FINISH.to_owned()).unwrap();
-    assert_terminal(&task.await.unwrap(), "task_failed");
-    assert_eq!(image_count(&req), 1);
+    assert_failure(task, "post-action").await;
+    assert_eq!(image_count(&req), 2);
+    assert_message(&req, "latest_available");
     assert_eq!(session.status().await["completed_tasks"], 0);
 }
 
@@ -439,7 +469,15 @@ async fn e2e_22_subgoal_must_not_replace_an_unverified_primary_condition() {
     let (req, second) = session.turn().await;
     let set = json!({"op":"clipboard_set","text":"D"});
     second.send(format!("{set}\n{FINISH}")).unwrap();
-    assert_terminal(&task.await.unwrap(), "task_failed");
+    let (observation, decision) = session.turn().await;
+    assert_message(&observation, "post_action_observation");
+    assert!(!observation.to_string().contains("user_subgoal"));
+    decision.send(FINISH.into()).unwrap();
+    assert_failure(task, "required clipboard write was not confirmed").await;
+    assert_eq!(
+        dev.executed_ops.lock().unwrap().as_slice(),
+        ["scan_device", "clipboard_set"]
+    );
     assert!(!req.to_string().contains("user_subgoal"));
     assert_eq!(session.status().await["completed_tasks"], 0);
 }
@@ -470,7 +508,7 @@ async fn e2e_21_amend_while_click_ack_is_delayed_needs_new_evidence() {
     fault.resume.add_permits(1);
     assert!(req.to_string().contains("action_interrupted"));
     reply.send(FINISH.to_string()).unwrap();
-    assert_terminal(&task.await.unwrap(), "task_failed");
+    assert_failure(task, "unconfirmed").await;
     assert_eq!(session.status().await["completed_tasks"], 0);
 }
 
@@ -496,7 +534,7 @@ async fn e2e_14_22_reverted_frame_cannot_complete_or_start_relay() {
 }
 
 #[tokio::test]
-async fn e2e_14_duplicate_of_frame_seen_during_inference_does_not_confirm_click() {
+async fn e2e_14_repeated_pixels_sampled_after_click_are_shown_for_a_new_decision() {
     let (mut session, dev, task) = launch(frame, 4).await;
     let (_, first) = session.turn().await;
     assert_eq!(dev.publish_next_frame(), 2);
@@ -505,8 +543,11 @@ async fn e2e_14_duplicate_of_frame_seen_during_inference_does_not_confirm_click(
     publish_after_execution(&dev).await;
     let (next, reply) = session.turn().await;
     assert_eq!(image_count(&next), 2);
-    reply.send(FINISH.to_string()).unwrap();
-    assert_failure(task, "post-action").await;
+    assert_message(&next, "settled, frame_seq=3");
+    reply
+        .send(json!({"stagnated":"no success page"}).to_string())
+        .unwrap();
+    assert_terminal(&task.await.unwrap(), "task_stagnated");
     assert_eq!(session.status().await["completed_tasks"], 0);
 }
 
@@ -517,6 +558,11 @@ async fn e2e_14_final_text_batch_cannot_hide_stagnation_with_done() {
     send(&mut session, text.clone()).await;
     send(&mut session, text.clone()).await;
     send(&mut session, format!("{text}\n{FINISH}")).await;
+    let (last, decision) = session.turn().await;
+    assert_message(&last, "Several actions");
+    decision
+        .send(json!({"stagnated":"no success page"}).to_string())
+        .unwrap();
     assert_terminal(&task.await.unwrap(), "task_stagnated");
     assert_eq!(
         dev.executed_ops.lock().unwrap().as_slice(),
@@ -676,14 +722,12 @@ async fn e2e_21_confirmation_must_match_the_original_batch_and_values() {
         assert_message(&req, "action_interrupted");
         assert!(dev.executed_ops.lock().unwrap().is_empty());
         reply.send(format!("{retry}\n{FINISH}")).unwrap();
-        assert_terminal(
-            &task.await.unwrap(),
-            if success {
-                "task_completed"
-            } else {
-                "task_failed"
-            },
-        );
+        send(&mut session, FINISH.to_owned()).await;
+        if success {
+            assert_terminal(&task.await.unwrap(), "task_completed");
+        } else {
+            assert_failure(task, "unconfirmed").await;
+        }
         assert_eq!(
             session.status().await["completed_tasks"],
             u32::from(success)
@@ -724,7 +768,7 @@ async fn e2e_14_missing_initial_image_cannot_disable_observation_validation() {
         assert_eq!(dev.publish_next_frame(), 3);
         tokio::time::sleep(Duration::from_millis(100)).await;
         reply.send(FINISH.to_owned()).unwrap();
-        assert_terminal(&task.await.unwrap(), "task_failed");
+        assert_failure(task, "stale").await;
         assert_eq!(session.status().await["completed_tasks"], 0);
     }
 }
@@ -739,16 +783,13 @@ async fn e2e_14_receipt_turn_pins_the_image_even_without_a_baseline() {
         (false, true, r#"{"op":"pointer_move","x":0.1,"y":0.2}"#),
         (true, true, r#"{"op":"key_up","key":"shift"}"#),
     ] {
+        fn alternating(n: u64) -> Option<String> {
+            frame(if n % 2 == 0 { 2 } else { 1 })
+        }
         let png: fn(u64) -> Option<String> = if missing {
-            |n| {
-                if n == 1 {
-                    None
-                } else {
-                    frame(if n == 2 { 2 } else { 1 })
-                }
-            }
+            |n| if n == 1 { None } else { alternating(n) }
         } else {
-            |n| frame(if n == 2 { 2 } else { 1 })
+            alternating
         };
         let (mut session, dev, task) = launch(png, 4).await;
         let ops = ["a", "b", "c"].map(|s| json!({"op":"text_input","text":s}));
@@ -761,14 +802,29 @@ async fn e2e_14_receipt_turn_pins_the_image_even_without_a_baseline() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         reply.send(format!("{next}\n{FINISH}")).unwrap();
-        assert_terminal(
-            &task.await.unwrap(),
-            if revert {
-                "task_failed"
-            } else {
-                "task_completed"
-            },
-        );
+        if !next.is_empty() {
+            // The extra write invalidates its same-turn completion. Make the
+            // next decision stale too, after confirming which image it saw.
+            let (observed, decision) = session.turn().await;
+            assert_message(&observed, "latest_available, frame_seq=3");
+            let last_image = observed["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["content"].is_array())
+                .unwrap();
+            assert!(last_image.to_string().contains(&frame(1).unwrap()));
+            assert_eq!(dev.executed_ops.lock().unwrap().len(), 4);
+            assert_eq!(dev.publish_next_frame(), 4);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            decision.send(FINISH.into()).unwrap();
+        }
+        if revert {
+            assert_failure(task, "stale").await;
+        } else {
+            assert_terminal(&task.await.unwrap(), "task_completed");
+        }
         assert_eq!(
             session.status().await["completed_tasks"],
             u32::from(!revert)
