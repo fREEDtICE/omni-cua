@@ -24,10 +24,15 @@ pub(crate) type StreamHandle =
 #[derive(Default)]
 pub(crate) struct TurnExecFlags {
     pub(crate) actions_executed: bool,
-    pub(crate) stagnated: Option<String>,
+    pub(crate) decision: Option<TurnDecision>,
     pub(crate) has_os_open: bool,
     pub(crate) opened_app_id: Option<Option<String>>,
     pub(crate) has_mutating_op: bool,
+}
+
+pub(crate) enum TurnDecision {
+    Complete(Option<String>),
+    Stagnated(String),
 }
 
 pub(crate) enum TurnOutcome {
@@ -166,7 +171,6 @@ pub(crate) async fn run_single_turn(
         start_model_stream(Arc::clone(transport), turn_req, rt.ctx);
 
     let mut flags = TurnExecFlags::default();
-    let mut done_summary: Option<Option<String>> = None;
 
     loop {
         let ev = match recv_model_event(&mut ev_rx, rt.steer, rt.ctx, &mut stream_handle).await {
@@ -184,6 +188,13 @@ pub(crate) async fn run_single_turn(
                 return TurnOutcome::Terminated;
             }
         };
+        // The first decision seals this turn. Drain usage and transport errors,
+        // but never plan another operation or replace the decision.
+        if flags.decision.is_some() && !matches!(ev, ModelEvent::Usage { .. }) {
+            rt.ctx
+                .trace("ignored_after_decision", serde_json::json!({"turn":turn}));
+            continue;
+        }
         match ev {
             ModelEvent::ActionBatch { atoms, raw_macro } => {
                 turn_perf.note_action_batch();
@@ -211,7 +222,7 @@ pub(crate) async fn run_single_turn(
                     content,
                     reasoning,
                 };
-                match crate::tool_dispatch::dispatch(
+                if let Err(outcome) = crate::tool_dispatch::dispatch(
                     group,
                     max_steps,
                     &mut flags,
@@ -222,12 +233,9 @@ pub(crate) async fn run_single_turn(
                 )
                 .await
                 {
-                    Ok(summary) => done_summary = summary,
-                    Err(outcome) => {
-                        stream_handle.abort();
-                        turn_perf.flush(rt.ctx);
-                        return outcome;
-                    }
+                    stream_handle.abort();
+                    turn_perf.flush(rt.ctx);
+                    return outcome;
                 }
             }
             ModelEvent::Usage {
@@ -264,29 +272,20 @@ pub(crate) async fn run_single_turn(
                 }
             }
             ModelEvent::Stagnated { reason } => {
-                turn_perf.done = true;
-                flags.stagnated = Some(reason);
+                flags.decision = Some(TurnDecision::Stagnated(reason));
             }
             ModelEvent::Done { summary } => {
-                turn_perf.done = true;
-                done_summary = Some(summary);
+                flags.decision = Some(TurnDecision::Complete(summary));
             }
         }
+        turn_perf.done = flags.decision.is_some();
     }
 
     turn_perf.flush(rt.ctx);
     if rt.ctx.terminated {
         return TurnOutcome::Terminated;
     }
-    finalize_turn(
-        stream_handle,
-        done_summary,
-        flags,
-        proposal,
-        rt,
-        transport.as_ref(),
-    )
-    .await
+    finalize_turn(stream_handle, flags, proposal, rt, transport.as_ref()).await
 }
 
 pub(crate) async fn handle_action_batch_event(
@@ -393,8 +392,7 @@ async fn recv_model_event(
 
 async fn finalize_turn(
     stream_handle: StreamHandle,
-    done_summary: Option<Option<String>>,
-    flags: TurnExecFlags,
+    mut flags: TurnExecFlags,
     proposal: crate::completion::Proposal,
     rt: &mut TurnRuntime<'_, '_>,
     transport: &dyn ModelTransport,
@@ -418,17 +416,15 @@ async fn finalize_turn(
         }
     }
 
-    if (done_summary.is_some() || flags.stagnated.is_some())
-        && flags.has_mutating_op
-        && !rt.ctx.req.dry_run
-    {
+    let decision = flags.decision.take();
+    if decision.is_some() && flags.has_mutating_op && !rt.ctx.req.dry_run {
         rt.ctx.trace(
             "completion_deferred",
             serde_json::json!({"goal_revision":proposal.revision,"step":rt.ctx.total_steps}),
         );
         return TurnOutcome::Continue(flags);
     }
-    if let Some(reason) = flags.stagnated {
+    if let Some(TurnDecision::Stagnated(reason)) = decision {
         {
             let mut hub = rt.steer.hub().lock().unwrap_or_else(|p| p.into_inner());
             if hub.has_urgent() {
@@ -467,7 +463,7 @@ async fn finalize_turn(
             .await;
         return TurnOutcome::Terminated;
     }
-    if let Some(mut summary) = done_summary {
+    if let Some(TurnDecision::Complete(mut summary)) = decision {
         let verdict = if transport.native_tools()
             && !rt.ctx.req.dry_run
             && rt.ctx.completion.needs_visual_check()

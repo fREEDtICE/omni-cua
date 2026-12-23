@@ -1,6 +1,75 @@
 use super::*;
 
 #[tokio::test]
+async fn e2e_14_decision_seals_actions_and_preserves_usage_across_deltas() {
+    const STOP: &str = r#"{"stagnated":"no response"}"#;
+    const WRITE: &str = r#"{"op":"text_input","text":"late"}"#;
+    for (first, extra, terminal) in [
+        (STOP, WRITE, "task_stagnated"),
+        (FINISH, CLICK, "task_completed"),
+        (STOP, FINISH, "task_stagnated"),
+        (FINISH, STOP, "task_completed"),
+    ] {
+        for split in [false, true] {
+            let mut dev = MockRemoteDevice::new();
+            dev.png_frame = Some(frame);
+            let fault = Fault {
+                extra_delta: split.then_some(extra),
+                ..Fault::default()
+            };
+            let mut session =
+                Session::attach(build_external_device_router(dev.clone()), fault).await;
+            let mut task = session.task("inspect the screen", 4500);
+            let response = if split {
+                first.into()
+            } else {
+                format!("{first}\n{extra}")
+            };
+            send(&mut session, response).await;
+            let out = tokio::select! {
+                result = &mut task => result.unwrap(),
+                _ = session.turn() => panic!("unexpected next turn, device received {:?}", dev.received.lock().unwrap()),
+            };
+            assert!(dev.received.lock().unwrap().is_empty());
+            let events = assert_terminal(&out, terminal);
+            assert!(!events.iter().any(|e| e["event"] == "action_planned"));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["event"] == "usage_update" && e["prompt_tokens"] == 1000)
+            );
+            let last = events.last().unwrap();
+            assert_eq!(last["total_steps"], 0);
+            if first == STOP {
+                assert_eq!(last["reason"], "no response");
+            } else {
+                assert_eq!(last["summary"], "success page visible");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_decision_seals_only_its_turn_after_a_real_input() {
+    let (mut session, dev, task) = launch(frame, 2).await;
+    let input = r#"{"op":"text_input","text":"first"}"#;
+    send(
+        &mut session,
+        format!("{input}\n{{\"stagnated\":\"early\"}}\n{CLICK}"),
+    )
+    .await;
+    let (next, reply) = session.turn().await;
+    assert_message(&next, "post_action_observation");
+    assert_eq!(dev.executed_ops.lock().unwrap().as_slice(), ["text_input"]);
+    reply
+        .send(r#"{"stagnated":"after feedback"}"#.into())
+        .unwrap();
+    let events = assert_terminal(&task.await.unwrap(), "task_stagnated");
+    assert_eq!(events.last().unwrap()["reason"], "after feedback");
+    assert_eq!(events.last().unwrap()["total_steps"], 1);
+}
+
+#[tokio::test]
 async fn e2e_14_coalescing_progress_cannot_erase_the_presented_frame() {
     fn sequence(n: u64) -> Option<String> {
         match n {
