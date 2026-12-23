@@ -576,8 +576,10 @@ async fn refresh_frame_after_steer(
     require_current_frame: bool,
 ) -> bool {
     let latest = frame_rx.borrow_and_update().clone();
+    // Settling can advance the capture cursor before the model receives the
+    // image. An urgent interruption must still deliver that pending frame.
     if let Some(frame) = latest
-        && (require_current_frame || frame.frame_seq > ctx.last_frame_seq)
+        && (require_current_frame || Some(frame.frame_seq) > ctx.completion.presented_seq())
     {
         ctx.last_frame_seq = ctx.last_frame_seq.max(frame.frame_seq);
         return emit_frame_delta(ctx, mem.working_mut(), &frame).await;
