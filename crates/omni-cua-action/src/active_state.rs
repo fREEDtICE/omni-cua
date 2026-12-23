@@ -23,6 +23,11 @@ pub enum ActionExecError {
 /// Narrow OS driver trait implementing ONLY the 13 orthogonal `AtomOp` primitives.
 #[async_trait]
 pub trait ActionDriver: Send + Sync {
+    /// Reject unsupported inputs synchronously, before a Down creates a release obligation.
+    fn validate_down(&self, _op: &AtomOp) -> Result<(), ActionExecError> {
+        Ok(())
+    }
+
     async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError>;
 }
 
@@ -162,10 +167,23 @@ fn spawn_non_cancellable_release<D: ActionDriver + 'static>(
     };
 
     let driver = Arc::clone(driver);
+    let active_state = Arc::clone(active_state);
     handle.spawn(async move {
         let _guard = counter_guard;
         for op in &release_ops {
-            let _ = driver.execute_atom(op).await;
+            if driver.execute_atom(op).await.is_err() {
+                // Preserve unconfirmed releases for the next stop. Keep trying the remaining inputs.
+                let mut state = lock_active(&active_state);
+                match op {
+                    AtomOp::PointerUp { pointer_id, button } => {
+                        state.held_pointers.insert((*pointer_id, *button));
+                    }
+                    AtomOp::KeyUp { key } => {
+                        state.held_keys.insert(key.clone());
+                    }
+                    _ => {}
+                }
+            }
         }
     });
 }
@@ -334,8 +352,15 @@ impl<D: ActionDriver + 'static> BatchRunner<D> {
                 continue;
             }
 
-            // Record Down intent BEFORE awaiting driver to eliminate TOCTOU stuck-key windows.
-            lock_active(&self.active_state).record_down_intent(op);
+            if matches!(op, AtomOp::KeyDown { .. } | AtomOp::PointerDown { .. }) {
+                if let Err(err) = self.driver.validate_down(op) {
+                    self.handoff_and_disarm(&mut guard);
+                    self.drain_pending_cleanups().await;
+                    return Err(err);
+                }
+                // Once execution can reach the OS, cancellation must compensate even mid-await.
+                lock_active(&self.active_state).record_down_intent(op);
+            }
 
             let notified = self.stop_notify.notified();
             tokio::pin!(notified);

@@ -10,8 +10,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::e2e_harness::{
-    MockRemoteDevice, build_external_device_router, image_count, message_texts, openai_sse_events,
-    spawn_http_router, spawn_omni_cua_serve,
+    MockRemoteDevice, assert_terminal, build_external_device_router, image_count, message_texts,
+    openai_sse_events, spawn_http_router, spawn_omni_cua_serve,
 };
 
 async fn create_remote_session(
@@ -70,7 +70,7 @@ fn spawn_task_sse(
     })
 }
 
-/// User-facing black-box E2E #1 (`Wave 7B`, real `omni-cua serve` binary):
+/// User-facing black-box E2E-21 (`Wave 7B`, real `omni-cua serve` binary):
 /// Mid-task urgent steering over HTTP:
 /// 1) `POST /v1/sessions/{id}/steer` (`steer_amend`) aborts Turn 1 mid-stream, fires remote
 ///    `emergency_stop`, preserves prior history & `SealedPrefix`, and redacts secrets in `/status`;
@@ -164,6 +164,7 @@ async fn blackbox_e2e_mid_task_steer_amend_and_preempt_reset() {
     tokio::time::timeout(Duration::from_secs(5), turn2_entered.notified())
         .await
         .expect("Turn 2 should start after SteerAmend");
+    assert_eq!(dev.stop_calls.load(Ordering::SeqCst), 1);
     let live_status: Value = client
         .get(format!("{serve_url}/v1/sessions/{sid}/status"))
         .send()
@@ -194,6 +195,7 @@ async fn blackbox_e2e_mid_task_steer_amend_and_preempt_reset() {
     assert_eq!(preempt_resp["mode"], "preempt_reset");
 
     let sse_text = sse_handle.await.unwrap();
+    assert_terminal(&sse_text, "task_completed");
     assert!(
         sse_text.contains("event: task_completed"),
         "expected explicit task_completed SSE terminal event, got:\n{sse_text}"
@@ -252,7 +254,7 @@ async fn blackbox_e2e_mid_task_steer_amend_and_preempt_reset() {
     node_srv.abort();
 }
 
-/// User-facing black-box E2E #2 (`Wave 7B`, real `omni-cua serve` binary):
+/// User-facing black-box E2E-22 (`Wave 7B`, real `omni-cua serve` binary):
 /// Non-disruptive `add_subgoal` + `enqueue` over HTTP during an active remote atom batch:
 /// - Verifies active atom batch is NOT interrupted (0 `/stop` calls during active execution);
 /// - Verifies `GET /v1/sessions/{id}/status` tracks `pending_queue_len == 1`;
@@ -362,6 +364,7 @@ async fn blackbox_e2e_non_disruptive_add_subgoal_and_enqueue_relay() {
     dev.atom_release.notify_waiters();
 
     let sse_text = sse_handle.await.unwrap();
+    assert_terminal(&sse_text, "task_completed");
     assert!(
         sse_text.contains("event: task_completed"),
         "expected task_completed after subgoal + enqueue relay, got:\n{sse_text}"
@@ -386,6 +389,11 @@ async fn blackbox_e2e_non_disruptive_add_subgoal_and_enqueue_relay() {
         "expected 3 turns: primary, subgoal, queued"
     );
     let t2_texts = message_texts(&bodies[1]);
+    assert!(
+        t2_texts
+            .iter()
+            .any(|t| t.contains("subtask_completed: task A primary done"))
+    );
     assert!(
         t2_texts
             .iter()

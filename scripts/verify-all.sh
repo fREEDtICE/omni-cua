@@ -20,6 +20,7 @@ cargo clippy --workspace --lib --bins --features failpoints -- -D warnings "${PR
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p omni-cua-harness-tests --features failpoints --all-targets -- -D warnings
 cargo clippy -p omni-cua-harness-tests --features live-device --tests -- -D warnings
+cargo clippy -p omni-cua-harness-tests --features live-device,live-model --tests -- -D warnings
 cargo clippy -p omni-cua-harness-tests --features live-model --tests -- -D warnings
 
 echo "=== [3/11] Architectural dependency boundaries, affected-crates & unified anti-bloat guard ==="

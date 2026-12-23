@@ -420,6 +420,16 @@ impl DeviceNode for RemoteDeviceNode {
         if !status.is_success() {
             return Err(parse_node_error(status, resp).await);
         }
+        let ack = resp
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|err| disconnected_err("emergency_stop acknowledgment", &err))?;
+        if ack["stopped"] != true {
+            return Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: "remote emergency_stop was not acknowledged".into(),
+            });
+        }
         Ok(())
     }
 

@@ -5,6 +5,9 @@
 //! or out-of-tree `#[path = ...]` / `include!(`. Always spawns real compiled workspace binaries.
 
 mod e2e_harness;
+#[cfg(all(target_os = "macos", feature = "live-device"))]
+mod live_macos;
+mod safety_e2e;
 mod session_e2e;
 mod steer_e2e;
 

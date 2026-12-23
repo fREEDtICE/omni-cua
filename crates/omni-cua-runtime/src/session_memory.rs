@@ -197,14 +197,15 @@ impl WorkingMemory {
         if outcome == "completed" {
             self.completed_tasks = self.completed_tasks.saturating_add(1);
         }
-        let clean_detail = truncate_chars(detail.trim(), MAX_LEDGER_ITEM_CHARS);
-        let entry = format!("task_outcome({outcome}): {clean_detail}");
+        // The already redacted conclusion belongs to the model history. Only the
+        // public ledger should use the lossy preview below.
+        let entry = format!("task_outcome({outcome}): {detail}");
         self.append_turn("user", entry.clone());
         self.push_ledger_note(entry);
     }
 
     pub(crate) fn push_ledger_note(&mut self, note: impl AsRef<str>) {
-        let compact = truncate_chars(note.as_ref().trim(), MAX_LEDGER_ITEM_CHARS);
+        let compact = status_text(note.as_ref());
         if compact.is_empty() {
             return;
         }
@@ -564,7 +565,7 @@ impl WorkingMemoryGuard {
         let working = if let Ok(mut guard) = slot.lock() {
             if guard.status.phase != SessionPhase::Closed {
                 guard.status.phase = SessionPhase::Running;
-                let trimmed = truncate_chars(goal.trim(), MAX_LEDGER_ITEM_CHARS);
+                let trimmed = status_text(goal);
                 guard.status.active_goal = (!trimmed.is_empty()).then_some(trimmed);
                 guard.status.pending_queue_len = 0;
             }
@@ -586,7 +587,7 @@ impl WorkingMemoryGuard {
         if let Ok(mut guard) = self.slot.lock()
             && guard.status.phase != SessionPhase::Closed
         {
-            let trimmed = truncate_chars(redacted_goal.trim(), MAX_LEDGER_ITEM_CHARS);
+            let trimmed = status_text(redacted_goal);
             guard.status.active_goal = (!trimmed.is_empty()).then_some(trimmed);
         }
     }
@@ -627,6 +628,75 @@ fn bytes_to_tokens(len: usize) -> u64 {
     } else {
         (len as u64).div_ceil(3)
     }
+}
+
+// Inspect a fixed-size decoded prefix across Base64 line wraps, including short images
+// that fit in an ordinary word. Never decode or store an entire image for a preview.
+fn encoded_image_header(text: &str) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut data = text.bytes().filter(|b| !b.is_ascii_whitespace());
+    let mut quartet = [0; 4];
+    for byte in &mut quartet {
+        *byte = match data.next() {
+            Some(b'-') => b'+',
+            Some(b'_') => b'/',
+            Some(b) => b,
+            None => return false,
+        };
+    }
+    let mut raw = [0; 3];
+    matches!(STANDARD.decode_slice(quartet, &mut raw), Ok(3))
+        && matches!(
+            &raw,
+            b"\x89PN"
+                | b"\xff\xd8\xff"
+                | b"GIF"
+                | b"RIF"
+                | b"II*"
+                | b"MM\0"
+                | b"<sv"
+                | b"<?x"
+                | b"qoi"
+                | [b'B', b'M', _]
+                | [0, 0, 0..=2]
+                | [b'P', b'1'..=b'7', b' ' | b'\t' | b'\r' | b'\n' | b'#']
+        )
+}
+
+/// Mask before truncation. Only the public preview is lossy.
+fn status_text(text: &str) -> String {
+    let mut preview = String::new();
+    let mut continuation = false;
+    let encoded = |c: char| c.is_ascii_alphanumeric() || "+/=_-".contains(c);
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        let lower = word.to_ascii_lowercase();
+        let hidden = (continuation && word.starts_with(encoded))
+            || lower.contains("data:image/")
+            || lower.contains("image_base64")
+            || word.split(|c| !encoded(c)).any(|run| run.len() >= 24)
+            || word
+                .char_indices()
+                .any(|(i, c)| encoded(c) && encoded_image_header(&rest[i..]));
+        if hidden {
+            if !continuation {
+                preview.push_str("[image]");
+            }
+            continuation = !word.ends_with('=');
+        } else {
+            preview.push_str(word);
+            continuation = false;
+        }
+        let tail = &rest[end..];
+        rest = tail.trim_start();
+        preview.push_str(&tail[..tail.len() - rest.len()]);
+        if preview.len() > MAX_LEDGER_ITEM_CHARS * 4 {
+            break;
+        }
+    }
+    truncate_chars(&preview, MAX_LEDGER_ITEM_CHARS)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

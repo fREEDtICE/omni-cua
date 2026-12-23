@@ -144,12 +144,7 @@ impl MacosActionDriver {
         Ok(None)
     }
 
-    fn handle_pointer_button(
-        &self,
-        button: PointerButton,
-        pointer_id: u8,
-        is_down: bool,
-    ) -> Result<Option<String>, ActionExecError> {
+    fn validate_button(button: PointerButton, pointer_id: u8) -> Result<(), ActionExecError> {
         Self::ensure_desktop_pointer(pointer_id)?;
         if button == PointerButton::Touch {
             return Err(ActionExecError::Driver {
@@ -157,6 +152,16 @@ impl MacosActionDriver {
                 message: "PointerButton::Touch is not supported on macOS desktop".to_string(),
             });
         }
+        Ok(())
+    }
+
+    fn handle_pointer_button(
+        &self,
+        button: PointerButton,
+        pointer_id: u8,
+        is_down: bool,
+    ) -> Result<Option<String>, ActionExecError> {
+        Self::validate_button(button, pointer_id)?;
         Self::require_accessibility()?;
 
         let mut st = self.lock_state();
@@ -356,6 +361,19 @@ impl MacosActionDriver {
 
 #[async_trait]
 impl ActionDriver for MacosActionDriver {
+    fn validate_down(&self, op: &AtomOp) -> Result<(), ActionExecError> {
+        match op {
+            AtomOp::PointerDown { button, pointer_id } => {
+                Self::validate_button(*button, *pointer_id)?
+            }
+            AtomOp::KeyDown { key } => {
+                keycode_to_macos(key)?;
+            }
+            _ => return Ok(()),
+        }
+        Self::require_accessibility()
+    }
+
     async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError> {
         match op {
             AtomOp::PointerMove { x, y, pointer_id } => {

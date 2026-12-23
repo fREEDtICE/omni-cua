@@ -62,14 +62,15 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
         .filter(|name| !name.is_empty())
         .and_then(|name| std::env::var(name).ok())
         .filter(|val| !val.trim().is_empty());
-    let exact_secrets: Vec<&str> = configured_secret.as_deref().into_iter().collect();
+    let exact_secrets: Vec<String> = configured_secret.into_iter().collect();
 
+    let mut emit = |event| terminus.push(redact_event(event, &exact_secrets));
     if let Some(reason) = omni_fail_point_return!(
         "runtime::session::model_stream_mid_abort",
         "simulated mid-stream model disconnect"
     ) {
-        terminus.push(SseEvent::TaskFailed {
-            reason: redact_secrets(&reason, &exact_secrets),
+        emit(SseEvent::TaskFailed {
+            reason: reason.to_string(),
             error_code: Some(AtomErrorCode::InternalError),
             total_steps: step,
             total_elapsed_ms: 0,
@@ -83,7 +84,7 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
                 match ev {
                     ModelEvent::ActionBatch { atoms, raw_macro } => {
                         step = step.saturating_add(1);
-                        terminus.push(SseEvent::ActionPlanned {
+                        emit(SseEvent::ActionPlanned {
                             step,
                             atoms,
                             raw_macro,
@@ -96,7 +97,7 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
                         reasoning_tokens: _,
                         ttft_ms,
                     } => {
-                        terminus.push(SseEvent::UsageUpdate {
+                        emit(SseEvent::UsageUpdate {
                             prompt_tokens,
                             prompt_cache_hit_tokens,
                             completion_tokens,
@@ -104,7 +105,7 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
                         });
                     }
                     ModelEvent::Done { summary } => {
-                        terminus.push(SseEvent::TaskCompleted {
+                        emit(SseEvent::TaskCompleted {
                             reason: "model reported completion".to_string(),
                             summary,
                             total_steps: step,
@@ -115,8 +116,8 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
             }
         }
         Err(err) => {
-            terminus.push(SseEvent::TaskFailed {
-                reason: redact_secrets(&err.to_string(), &exact_secrets),
+            emit(SseEvent::TaskFailed {
+                reason: err.to_string(),
                 error_code: Some(AtomErrorCode::InternalError),
                 total_steps: step,
                 total_elapsed_ms: 0,
@@ -125,4 +126,77 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
     }
 
     terminus.finish(step, 0)
+}
+
+/// Sanitize only the outgoing event. Device execution must see the original atoms.
+pub(crate) fn redact_event(mut event: SseEvent, secrets: &[String]) -> SseEvent {
+    use omni_cua_protocol::{AtomOp, OpenTarget};
+    let refs: Vec<_> = secrets.iter().map(String::as_str).collect();
+    let clean = |s: &mut String| *s = redact_secrets(s, &refs);
+    let optional = |s: &mut Option<String>| {
+        if let Some(text) = s {
+            clean(text);
+        }
+    };
+    match &mut event {
+        SseEvent::SessionReady {
+            device_profile: profile,
+            session_id,
+            ..
+        } => {
+            clean(session_id);
+            optional(&mut profile.display.id);
+            if let Some(fg) = &mut profile.foreground {
+                clean(&mut fg.app_id);
+                clean(&mut fg.title);
+            }
+            for app in profile
+                .installed_apps
+                .iter_mut()
+                .chain(profile.default_browser.iter_mut())
+            {
+                clean(&mut app.id);
+                clean(&mut app.name);
+                optional(&mut app.category);
+            }
+        }
+        SseEvent::ActionPlanned {
+            atoms, raw_macro, ..
+        } => {
+            optional(raw_macro);
+            for atom in atoms {
+                match atom {
+                    AtomOp::TextInput { text } | AtomOp::ClipboardSet { text } => clean(text),
+                    AtomOp::ScanApps { query } => optional(query),
+                    AtomOp::OsOpen {
+                        target: OpenTarget::AppId(s) | OpenTarget::Url(s),
+                    } => clean(s),
+                    _ => {}
+                }
+            }
+        }
+        SseEvent::ActionExecuted {
+            receipts,
+            foreground_app,
+            ..
+        } => {
+            optional(foreground_app);
+            for receipt in receipts {
+                clean(&mut receipt.op);
+                optional(&mut receipt.error_message);
+                optional(&mut receipt.clipboard_text);
+            }
+        }
+        SseEvent::TaskCompleted {
+            summary, reason, ..
+        } => {
+            clean(reason);
+            optional(summary);
+        }
+        SseEvent::TaskFailed { reason, .. }
+        | SseEvent::TaskCancelled { reason, .. }
+        | SseEvent::TaskStagnated { reason, .. } => clean(reason),
+        SseEvent::FrameDelta { .. } | SseEvent::UsageUpdate { .. } => {}
+    }
+    event
 }

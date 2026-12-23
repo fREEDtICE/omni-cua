@@ -318,7 +318,15 @@ pub(crate) async fn apply_urgent_steers(
 
     // Belt-and-suspenders `<50ms` emergency stop before replanning so held keys never leak across
     // urgent steer or preempt transitions.
-    let _ = ctx.device.emergency_stop().await;
+    if let Err(err) = ctx.device.emergency_stop().await {
+        let (code, reason) = crate::task_context::map_device_error(&err);
+        ctx.fail_and_emit(
+            code,
+            format!("emergency_stop failed during steer: {reason}"),
+        )
+        .await;
+        return false;
+    }
 
     // If any command in the coalesced batch is `PreemptReset`, discard everything before the
     // last `PreemptReset` and apply from that reset forward.
