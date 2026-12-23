@@ -42,6 +42,32 @@ pub(crate) async fn wait_cancelled(
     }
 }
 
+/// Observe producer loss without advancing the frame cursor used for settling.
+/// A quiet but connected capture stream may legitimately never publish again.
+pub async fn wait_disconnected(frames: &FrameReceiver) {
+    let mut observer = frames.clone();
+    while observer.has_changed().is_ok() && observer.changed().await.is_ok() {}
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn video_loss_is_ready_even_with_an_unseen_frame_and_preserves_the_cursor() {
+    let (tx, frames) = watch::channel(None);
+    tx.send_replace(None);
+    tokio::select! {
+        biased;
+        _ = wait_disconnected(&frames) => panic!("connected stream marked disconnected"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(frames.has_changed().unwrap());
+    drop(tx);
+    tokio::select! {
+        biased;
+        _ = wait_disconnected(&frames) => {}
+        _ = std::future::ready(()) => panic!("an input could win over a closed stream"),
+    }
+}
+
 /// Advances `last_seq` to the latest frame already sitting in `frame_rx` so stale frames
 /// published during model inference are never mistaken for post-action visual changes.
 pub(crate) fn snapshot_latest_frame_seq(frame_rx: &mut FrameReceiver, last_seq: &mut u64) {
@@ -86,6 +112,7 @@ pub(crate) async fn wait_for_l1_changed_frame(
                 let image = tokio::select! {
                     biased;
                     _ = wait_cancelled(cancel_rx, sdk_cancel_rx) => return FrameWaitOutcome::Cancelled,
+                    _ = wait_disconnected(frame_rx) => return FrameWaitOutcome::Disconnected,
                     _ = tokio::time::sleep_until(deadline) => return FrameWaitOutcome::TimedOut,
                     image = device.latest_frame_image(frame.frame_seq) => image,
                 };
@@ -97,7 +124,10 @@ pub(crate) async fn wait_for_l1_changed_frame(
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel_rx, sdk_cancel_rx) => return FrameWaitOutcome::Cancelled,
-            _ = tokio::time::sleep_until(deadline) => return FrameWaitOutcome::TimedOut,
+            _ = tokio::time::sleep_until(deadline) => return match frame_rx.has_changed() {
+                Err(_) => FrameWaitOutcome::Disconnected,
+                Ok(_) => FrameWaitOutcome::TimedOut,
+            },
             res = frame_rx.changed() => {
                 if res.is_err() {
                     return FrameWaitOutcome::Disconnected;

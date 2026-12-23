@@ -1,11 +1,10 @@
-use crate::device_node::{DeviceNode, DeviceNodeError};
-use crate::frame_wait::wait_cancelled;
+use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
+use crate::frame_wait::{wait_cancelled, wait_disconnected};
 use crate::perf_trace::PerfTracer;
 use crate::session_brain::TaskRequest;
 use crate::session_memory::{CompactionReport, SentTurnSnapshot, WorkingMemory};
 use crate::steer::{SteerHub, deactivate_steer_hub};
 use omni_cua_action::ActionExecError;
-use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ContextConfig, ModelImage, ModelTurnRequest, redact_secrets};
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, SseEvent,
@@ -96,6 +95,8 @@ impl TurnPerfAcc {
 }
 
 pub(crate) struct TaskContext<'a> {
+    pub(crate) video: Option<FrameReceiver>,
+    pub(crate) model_abort: Option<tokio::task::AbortHandle>,
     pub(crate) session_id: &'a str,
     pub(crate) tracer: &'a PerfTracer,
     pub(crate) req: &'a TaskRequest,
@@ -146,6 +147,8 @@ impl<'a> TaskContext<'a> {
         let mut completion = crate::completion::Completion::default();
         completion.replace_goal(&init.req.goal);
         Self {
+            video: None,
+            model_abort: None,
             session_id: init.session_id,
             tracer: init.tracer,
             req: init.req,
@@ -306,30 +309,14 @@ impl<'a> TaskContext<'a> {
         redact_secrets(raw, &refs)
     }
 
-    pub(crate) async fn emit(&mut self, event: SseEvent) -> bool {
-        if self.terminated {
-            return false;
-        }
-        if let Some(reason) = omni_fail_point_return!(
-            "runtime::session::sse_emit_error",
-            "simulated SSE emit channel failure"
-        ) {
-            self.fail_and_emit(AtomErrorCode::InternalError, reason)
-                .await;
-            return false;
-        }
-        let event = crate::sse_guard::redact_event(event, &self.exact_secrets);
-        if let Some(trace) = &self.diagnostics {
-            trace.record(self.turn_count, &event, &self.exact_secrets);
-        }
-        self.sse_tx.send(event).await.is_ok()
-    }
-
     pub(crate) async fn finish_terminal(&mut self, mut event: SseEvent) {
         if self.terminated {
             return;
         }
         deactivate_steer_hub(self.steer_hub);
+        if let Some(model) = self.model_abort.take() {
+            model.abort();
+        }
         if let Err(err) = self.device.emergency_stop().await {
             let (code, reason) = map_device_error(&err);
             let failure = format!("emergency_stop failed: {reason}");
@@ -391,6 +378,38 @@ impl<'a> TaskContext<'a> {
         .await;
     }
 
+    /// Guard a wait after video subscription, including delays between device requests.
+    /// Terminal delivery is deliberately outside this guard so cleanup happens first.
+    pub(crate) async fn while_connected<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        operation: &str,
+    ) -> Option<T> {
+        let Some(video) = &self.video else {
+            self.video_disconnected().await;
+            return None;
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(self.cancel_rx, self.sdk_cancel_rx) => self.cancel_and_emit().await,
+            _ = wait_disconnected(video) => self.video_disconnected().await,
+            _ = tokio::time::sleep_until(self.deadline) => {
+                self.fail_and_emit(AtomErrorCode::InternalError,
+                    format!("task exceeded timeout_ms during {operation}")).await;
+            }
+            value = work => return Some(value),
+        }
+        None
+    }
+
+    pub(crate) async fn video_disconnected(&mut self) {
+        self.fail_and_emit(
+            AtomErrorCode::DeviceDisconnected,
+            "device video frame stream closed",
+        )
+        .await;
+    }
+
     pub(crate) async fn cancel_and_emit(&mut self) {
         self.finish_terminal(SseEvent::TaskCancelled {
             reason: "emergency_stop".to_string(),
@@ -431,21 +450,11 @@ pub(crate) async fn append_scan_feedback(
             ),
             _ => continue,
         };
-        let scan_res = tokio::select! {
-            biased;
-            _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-                ctx.cancel_and_emit().await;
-                return false;
-            }
-            _ = tokio::time::sleep_until(ctx.deadline) => {
-                ctx.fail_and_emit(
-                    AtomErrorCode::InternalError,
-                    "task exceeded timeout_ms during scan feedback",
-                )
-                .await;
-                return false;
-            }
-            res = ctx.device.scan(req) => res,
+        let Some(scan_res) = ctx
+            .while_connected(ctx.device.scan(req), "scan feedback")
+            .await
+        else {
+            return false;
         };
         match scan_res {
             Ok(res) => match label {
@@ -475,7 +484,10 @@ pub(crate) async fn emit_frame_delta(
     memory: &mut WorkingMemory,
     frame: &FramePacket,
 ) -> bool {
-    let image = ctx.device.latest_frame_image(frame.frame_seq).await;
+    let lookup = ctx.device.latest_frame_image(frame.frame_seq);
+    let Some(image) = ctx.while_connected(lookup, "frame lookup").await else {
+        return false;
+    };
     emit_frame_with_image(ctx, memory, frame, image, None).await
 }
 
@@ -510,7 +522,11 @@ pub(crate) async fn emit_frame_with_image(
         image,
     );
     let perf = if ctx.tracer.is_enabled() {
-        ctx.device.latest_frame_perf(frame.frame_seq).await
+        let lookup = ctx.device.latest_frame_perf(frame.frame_seq);
+        let Some(perf) = ctx.while_connected(lookup, "frame metrics").await else {
+            return false;
+        };
+        perf
     } else {
         None
     };

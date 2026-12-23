@@ -1,7 +1,7 @@
 //! Managed commands have no address or session arguments. All writes go through
 //! the existing turn runner. A call and all its replies occupy one memory entry.
 use crate::commands::{self, Observation, Plan};
-use crate::frame_wait::wait_cancelled;
+use crate::frame_wait::{wait_cancelled, wait_disconnected};
 use crate::steer::wait_urgent_steer;
 use crate::task_context::TurnPerfAcc;
 use crate::turn_runner::{
@@ -177,6 +177,9 @@ pub(crate) async fn query<T>(
         biased;
         _=wait_cancelled(rt.ctx.cancel_rx,rt.ctx.sdk_cancel_rx)=>{
             rt.ctx.cancel_and_emit().await; Err(TurnOutcome::Terminated)
+        }
+        _=wait_disconnected(rt.frame_rx)=>{
+            rt.ctx.video_disconnected().await; Err(TurnOutcome::Terminated)
         }
         _=tokio::time::sleep_until(rt.ctx.deadline)=>{
             rt.ctx.fail_and_emit(AtomErrorCode::InternalError,"task exceeded timeout_ms during query").await;

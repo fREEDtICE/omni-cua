@@ -281,6 +281,16 @@ impl<D: ActionDriver + 'static> BatchRunner<D> {
         &self,
         batch: &[AtomOp],
     ) -> Result<Vec<AtomReceipt>, ActionExecError> {
+        self.execute_until(batch, std::future::pending).await
+    }
+
+    /// Re-arm an external stop source before every atom, including synchronous drivers.
+    /// The caller supplies a cancellation-safe wait that is ready while stopped.
+    pub async fn execute_until<F: Future<Output = ()>>(
+        &self,
+        batch: &[AtomOp],
+        interrupted: impl Fn() -> F,
+    ) -> Result<Vec<AtomReceipt>, ActionExecError> {
         let my_epoch = self.stop_epoch.load(Ordering::SeqCst);
         let mut guard = BatchDropGuard {
             driver: Arc::clone(&self.driver),
@@ -293,19 +303,7 @@ impl<D: ActionDriver + 'static> BatchRunner<D> {
         let mut receipts = Vec::with_capacity(batch.len());
 
         for (index, op) in batch.iter().enumerate() {
-            if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
-                self.handoff_and_disarm(&mut guard);
-                self.drain_pending_cleanups().await;
-                return Err(ActionExecError::EmergencyStopped);
-            }
-
             omni_fail_point!("action::batch::mid_drag_pause");
-
-            if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
-                self.handoff_and_disarm(&mut guard);
-                self.drain_pending_cleanups().await;
-                return Err(ActionExecError::EmergencyStopped);
-            }
 
             if let Some(reason) =
                 omni_fail_point_return!("action::batch::mid_batch_error", "injected driver failure")
@@ -320,73 +318,41 @@ impl<D: ActionDriver + 'static> BatchRunner<D> {
 
             let started = Instant::now();
 
-            // Interruptible timing atom: aborts immediately on emergency_stop().
-            if let AtomOp::Sleep { ms } = op {
-                let notified = self.stop_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
-                    self.handoff_and_disarm(&mut guard);
-                    self.drain_pending_cleanups().await;
-                    return Err(ActionExecError::EmergencyStopped);
-                }
-                tokio::select! {
-                    biased;
-                    () = &mut notified => {
-                        self.handoff_and_disarm(&mut guard);
-                        self.drain_pending_cleanups().await;
-                        return Err(ActionExecError::EmergencyStopped);
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(u64::from(*ms))) => {}
-                }
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-                receipts.push(AtomReceipt {
-                    index,
-                    op: op.op_name().to_string(),
-                    ok: true,
-                    elapsed_ms,
-                    error_code: None,
-                    error_message: None,
-                    clipboard_text: None,
-                });
-                continue;
-            }
-
-            if matches!(op, AtomOp::KeyDown { .. } | AtomOp::PointerDown { .. }) {
-                if let Err(err) = self.driver.validate_down(op) {
-                    self.handoff_and_disarm(&mut guard);
-                    self.drain_pending_cleanups().await;
-                    return Err(err);
-                }
-                // Once execution can reach the OS, cancellation must compensate even mid-await.
-                lock_active(&self.active_state).record_down_intent(op);
-            }
-
             let notified = self.stop_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
-                self.handoff_and_disarm(&mut guard);
-                self.drain_pending_cleanups().await;
-                return Err(ActionExecError::EmergencyStopped);
-            }
-
-            let exec_res = tokio::select! {
+            let mut down_started = false;
+            let mut exec_res = tokio::select! {
                 biased;
-                () = &mut notified => {
-                    lock_active(&self.active_state).record_down_intent(op);
-                    self.handoff_and_disarm(&mut guard);
-                    self.drain_pending_cleanups().await;
-                    return Err(ActionExecError::EmergencyStopped);
-                }
-                res = self.driver.execute_atom(op) => res,
+                () = interrupted() => Err(ActionExecError::EmergencyStopped),
+                () = &mut notified => Err(ActionExecError::EmergencyStopped),
+                res = async {
+                    if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
+                        return Err(ActionExecError::EmergencyStopped);
+                    }
+                    if let AtomOp::Sleep { ms } = op {
+                        tokio::time::sleep(Duration::from_millis(u64::from(*ms))).await;
+                        return Ok(None);
+                    }
+                    if matches!(op, AtomOp::KeyDown { .. } | AtomOp::PointerDown { .. }) {
+                        self.driver.validate_down(op)?;
+                        // Once execution can reach the OS, cancellation must compensate even mid-await.
+                        lock_active(&self.active_state).record_down_intent(op);
+                        down_started = true;
+                        if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
+                            return Err(ActionExecError::EmergencyStopped);
+                        }
+                    }
+                    self.driver.execute_atom(op).await
+                } => res,
             };
 
             if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
-                lock_active(&self.active_state).record_down_intent(op);
-                self.handoff_and_disarm(&mut guard);
-                self.drain_pending_cleanups().await;
-                return Err(ActionExecError::EmergencyStopped);
+                // A concurrent stop may have drained the intent before the driver finished.
+                if down_started {
+                    lock_active(&self.active_state).record_down_intent(op);
+                }
+                exec_res = Err(ActionExecError::EmergencyStopped);
             }
 
             match exec_res {

@@ -1,6 +1,7 @@
 //! Completion is a claim about one goal and one observation sent to the model.
 //! The model judges the outcome. Runtime checks goal, display and image identity.
-use crate::frame_wait::wait_cancelled;
+use crate::device_node::FrameReceiver;
+use crate::frame_wait::{wait_cancelled, wait_disconnected};
 use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
 use crate::task_context::TaskContext;
 use omni_cua_model::{ModelImage, ModelMessage};
@@ -330,7 +331,11 @@ pub(crate) fn valid_receipts(atoms: &[AtomOp], receipts: &[AtomReceipt]) -> bool
 
 /// Runs at most one private, read-only probe on an explicit literal write goal. The
 /// value is compared in memory and never appended to history, traces or public SSE.
-pub(crate) async fn readback(ctx: &mut TaskContext<'_>, steer: &mut ActiveSteerGuard) -> Verdict {
+pub(crate) async fn readback(
+    ctx: &mut TaskContext<'_>,
+    steer: &mut ActiveSteerGuard,
+    frame_rx: &FrameReceiver,
+) -> Verdict {
     if ctx.req.dry_run {
         return Ok(());
     }
@@ -348,6 +353,7 @@ pub(crate) async fn readback(ctx: &mut TaskContext<'_>, steer: &mut ActiveSteerG
     let read = tokio::select! {
         biased;
         _ = wait_cancelled(ctx.cancel_rx,ctx.sdk_cancel_rx) => return Err("verification cancelled"),
+        _ = wait_disconnected(frame_rx) => return Err("device video frame stream closed"),
         _ = tokio::time::sleep_until(ctx.deadline) => return Err("verification timed out"),
         _ = wait_urgent_steer(urgent,hub) => return Err("goal changed during verification"),
         result = ctx.device.execute_atoms(vec![AtomOp::ClipboardGet]) => result,

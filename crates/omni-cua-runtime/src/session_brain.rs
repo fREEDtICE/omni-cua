@@ -676,6 +676,7 @@ impl SessionBrain {
                 return None;
             }
         };
+        ctx.video = Some(frame_rx.clone());
         ctx.trace_init(scan_ms, subscribe_ms, &scan);
 
         if !ctx

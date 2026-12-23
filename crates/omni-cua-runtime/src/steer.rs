@@ -509,11 +509,7 @@ pub(crate) async fn resolve_done_or_relay(
             DoneRelayOutcome::Terminated
         }
         DoneMailboxAction::Disconnected => {
-            ctx.fail_and_emit(
-                omni_cua_protocol::AtomErrorCode::DeviceDisconnected,
-                "device video frame stream closed",
-            )
-            .await;
+            ctx.video_disconnected().await;
             DoneRelayOutcome::Terminated
         }
         DoneMailboxAction::Rejected(reason) => {

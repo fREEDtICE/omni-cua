@@ -1,3 +1,4 @@
+use crate::frame_wait::wait_disconnected;
 use async_trait::async_trait;
 use omni_cua_action::{ActionDriver, ActionExecError, BatchRunner, SystemScanner};
 use omni_cua_capture::{
@@ -220,7 +221,23 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
 
     async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let _read = self.display_rw.read().await;
-        let receipts = self.runner.execute_batch(&batch).await?;
+        let subscribed = self.subscription.has_subscribed();
+        let result = if subscribed {
+            self.runner
+                .execute_until(&batch, || wait_disconnected(&self.frame_rx))
+                .await
+        } else {
+            self.runner.execute_batch(&batch).await
+        };
+        // A synchronous final atom can itself coincide with loss of capture.
+        if subscribed && self.frame_rx.has_changed().is_err() {
+            self.runner.emergency_stop().await;
+            return Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: "video stream disconnected during atom execution".into(),
+            });
+        }
+        let receipts = result?;
         if batch
             .iter()
             .any(|op| !crate::task_context::is_read_only_atom(op))
