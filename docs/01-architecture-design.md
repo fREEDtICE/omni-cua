@@ -70,7 +70,7 @@ authority: architecture
   │   │ • 严格 Append-Only 上下文（最大化命中 L2 Prefix KV Cache）         │  │
   │   │ • AtomComposer（将高频复合宏确定性展开为纯原子批次 Vec<AtomOp>）   │  │
   │   │ • SSE 统一流式下行（边吐边执行 + 实时对外观测反馈）                │  │
-  │   │ • 毫秒级 emergency_stop() + 停滞熔断保护                          │  │
+  │   │ • 毫秒级 emergency_stop() + 模型判停与预算保护                    │  │
   │   └───────────────────────────────┬──────────────────────────────────┘  │
   │                                   │ 极薄统一抽象：ModelTransport         │
   │                                   ▼                                     │
@@ -129,7 +129,8 @@ pub trait DeviceNode: Send + Sync {
    * **静止门控**：变化比例低于阈值（如 `0.25%`）时直接跳过，静止画面期间向模型发送的无效请求为 **0**；
    * **脏矩形连通域提取（`dirty_rects[]`）**：用连通域合并所有变化的相邻瓦片，得到精确的归一化变化包围盒列表；
    * **关键帧（`is_keyframe`）与局部裁剪（Dirty Crop）**：全屏大变（如切换应用，`changed > 35%`）标记 `is_keyframe = true` 推送整帧（统一缩放长边至 `1280px`）；局部小变（如弹窗/输入框变化，`changed < 30%`）在支持裁剪的模式下仅推送局部清晰 Crop + 坐标偏移，进一步削减视觉 Token；
-   * **UI 稳定判定（`ui_settled`）**：动作注入后，检测到画面发生变化并随后连续 2 帧趋于静止即立刻触发下一轮取帧，替代传统低效的固定 `sleep`。
+   * **动作后观测**：一轮输入全部执行并取得回执后，等待界面稳定，即使画面没有变化也向模型反馈最新观测和回执。相同图片可复用。达到等待上限时说明画面可能仍在变化，未取得新样本时说明画面可能早于操作。空闲时继续用 Diff 过滤静止帧。
+   * **进展与终态**：模型根据反馈决定继续、换策略、报告受阻或申请完成。连续 `max_stagnant_steps` 轮画面重复时仅提醒一次，有新画面后重新计数。Runtime 校验回执和观测时效，执行急停、步数和时间限制。模型明确报告受阻时返回 `task_stagnated` 并保留原因。最后一个允许的动作仍可交给模型判断结果，继续请求超预算的动作或任务超时返回 `task_failed`。
 
 ### 3.2 L2 层：Prefix KV Cache 复用（一期必做，全模型通用）
 * **底层原理（Key 与 Value 的本质）**：
@@ -305,7 +306,7 @@ stream = true
 ### 8.1 两种调用模式
 1. **托管任务闭环（Task Mode）**：
    * `POST /v1/sessions`（绑定 `DeviceEndpoint` 或远端 `DeviceNode` 地址 + `ModelConfig`）→ 返回 `session_id`
-   * `POST /v1/sessions/{id}/tasks`（入参：`goal`、`max_steps`、`timeout_ms`、`dry_run?`）→ 返回 **`text/event-stream` (SSE)**
+   * `POST /v1/sessions/{id}/tasks`（入参：`goal`、`max_steps`、`max_stagnant_steps?`、`timeout_ms`、`dry_run?`）→ 返回 **`text/event-stream` (SSE)**
    * `POST /v1/sessions/{id}/stop` → 立即触发 `emergency_stop()`
 2. **原子直调模式（Atom Mode，供外部 Agent 自行编排时直调）**：
    * `GET /v1/sessions/{id}/scan` → 触发 `ScanDevice` / `ScanApps` 返回 `DeviceProfile`
@@ -316,7 +317,7 @@ stream = true
 | `event` 类型 | 触发时机 | 关键载荷字段 |
 | :--- | :--- | :--- |
 | `session_ready` | 会话初始化与首次扫描完成 | `session_id`, `device_profile`, `deploy_mode (local\|remote)` |
-| `frame_delta` | L1 捕获有效变化帧 | `frame_seq`, `ts_ms`, `is_keyframe`, `changed_ratio`, `dirty_rects[]` |
+| `frame_delta` | 交付新采样帧，动作后采样的变化率可以为 0 | `frame_seq`, `ts_ms`, `is_keyframe`, `changed_ratio`, `dirty_rects[]` |
 | `action_planned` | 模型流式解析出一条完整动作或原子批次 | `step`, `atoms[]`, `raw_macro?` |
 | `action_executed` | `DeviceNode` 返回原子批次执行回执 | `step`, `receipts[]`, `elapsed_ms`, `foreground_app` |
 | `usage_update` | 每轮模型推理结束 | `prompt_tokens`, `prompt_cache_hit_tokens`, `completion_tokens`, `ttft_ms` |

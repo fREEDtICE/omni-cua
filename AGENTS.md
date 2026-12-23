@@ -28,7 +28,7 @@
    - 生产代码禁止 `.unwrap()` / `.expect()` / `panic!` / 跨 `.await` 持同步锁 / 私加 `#[allow|expect(clippy::...)]`；
    - `protocol`/`model`/`runtime`/`node-server` 永久 `unsafe_code = "forbid"`；OS FFI 仅允许隔离在 `capture`/`action` 专用 `ffi` 模块内并逐块写明 `// SAFETY:`（`clippy::undocumented_unsafe_blocks = "deny"`）。
 3. **领域核心硬不变量**：
-   - **L1 静止门控与停滞熔断**：静止期无效模型请求为 `0`；连续 `max_stagnant_steps` 零变化必返回 `task_stagnated`，严禁误报 `task_completed`；
+   - **L1 静止门控与模型判停**：空闲静止期无效模型请求为 `0`。动作执行后等待画面稳定，将观测和回执交给模型判断进展。连续 `max_stagnant_steps` 轮画面重复只提醒一次。模型明确报告受阻时返回 `task_stagnated`，步数或时间超限返回 `task_failed`。严禁仅凭回执或画面变化率判定完成。
    - **L2 Prefix KV Cache Append-Only 铁律**：静态前缀 `[System Prompt + AtomOp 语法 + 初始 DeviceProfile]` 永久不可变、严禁写入动态时间戳或实时窗口标题；新帧/事件/回执只能追加到末尾；
    - **13 原语正交性与防卡键急停**：底层五端 Driver 只实现 13 个 `AtomOp`，复合动作一律经公共 `AtomComposer` 确定性展开；任何报错、异步取消或 `emergency_stop()` 路径必须在 `<50ms` 内按 `ActiveState` 补发全部 `KeyUp`/`PointerUp`，绝对 0 卡键；
    - **归一化坐标与多屏/DPI/旋转精度**：上层统一 `[0.0, 1.0]` 归一化坐标，经 `CoordMapper` 精确处理 Retina 2x/3x、Windows 虚拟桌面 `0..65535` 与 DPI、负坐标副屏及移动端旋转；
