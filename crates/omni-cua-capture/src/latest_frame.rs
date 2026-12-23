@@ -63,6 +63,12 @@ pub struct FrameSubscription {
 }
 
 impl FrameSubscription {
+    /// An atom-only node may never start capture. Once configured, losing
+    /// the producer is terminal even if the remote subscriber saw EOF first.
+    pub fn has_subscribed(&self) -> bool {
+        self.config.borrow().is_some()
+    }
+
     /// Ask the resident capture stream for one observation after the batch.
     /// No timer or background polling when there is no input.
     pub fn request_observation(&self) {

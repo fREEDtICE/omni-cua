@@ -11,7 +11,7 @@ use crate::frame_wait::{
 use crate::session_memory::WorkingMemory;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
-use crate::task_context::{TaskContext, emit_frame_delta, map_device_error};
+use crate::task_context::{TaskContext, emit_frame_delta};
 use omni_cua_protocol::AtomErrorCode;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -78,11 +78,7 @@ pub(crate) async fn await_initial_changed_frame(
             FrameLoopOutcome::Terminated
         }
         FrameWaitOutcome::Disconnected => {
-            ctx.fail_and_emit(
-                AtomErrorCode::DeviceDisconnected,
-                "device video frame stream closed",
-            )
-            .await;
+            ctx.video_disconnected().await;
             FrameLoopOutcome::Terminated
         }
     }
@@ -150,11 +146,7 @@ pub(crate) async fn observe_post_turn_delta(
         }
         FrameWaitOutcome::Disconnected => {
             ctx.trace_settle(settle_ms, "disconnected", None);
-            ctx.fail_and_emit(
-                AtomErrorCode::DeviceDisconnected,
-                "device video frame stream closed",
-            )
-            .await;
+            ctx.video_disconnected().await;
             return FrameLoopOutcome::Terminated;
         }
         _ => {}
@@ -198,7 +190,11 @@ pub(crate) async fn observe_post_turn_delta(
     let image = if delivered {
         None
     } else {
-        ctx.device.latest_frame_image(frame.frame_seq).await
+        let lookup = ctx.device.latest_frame_image(frame.frame_seq);
+        let Some(image) = ctx.while_connected(lookup, "frame lookup").await else {
+            return FrameLoopOutcome::Terminated;
+        };
+        image
     };
     let repeated = delivered
         || match &image {
@@ -256,24 +252,29 @@ pub(crate) async fn maybe_auto_follow_display(
     opened_app_id: Option<&str>,
     allow_retry_delay: bool,
 ) -> AutoFollowOutcome {
-    let located = match locate_with_cancel(ctx, opened_app_id).await {
-        LocateStep::Found(id) => Some(id),
-        LocateStep::None if allow_retry_delay => {
-            if !sleep_cancellable(ctx, AUTO_FOLLOW_RETRY_DELAY).await {
-                return AutoFollowOutcome::Terminated;
-            }
-            match locate_with_cancel(ctx, opened_app_id).await {
-                LocateStep::Found(id) => Some(id),
-                LocateStep::None => None,
-                LocateStep::Terminated => return AutoFollowOutcome::Terminated,
-            }
+    let device = ctx.device;
+    // Keep the retry timer and both lookups inside a single disconnect guard.
+    let locate = async {
+        let first = device.locate_app_display(opened_app_id).await;
+        if !allow_retry_delay
+            || matches!(
+                first,
+                Ok(Some(_)) | Err(DeviceNodeError::Disconnected { .. })
+            )
+        {
+            return first;
         }
-        LocateStep::None => None,
-        LocateStep::Terminated => return AutoFollowOutcome::Terminated,
+        tokio::time::sleep(AUTO_FOLLOW_RETRY_DELAY).await;
+        device.locate_app_display(opened_app_id).await
     };
-
-    let Some(target_id) = located else {
-        return AutoFollowOutcome::NoSwitch;
+    let target_id = match ctx.while_connected(locate, "display location lookup").await {
+        Some(Ok(Some(id))) => id,
+        Some(Err(DeviceNodeError::Disconnected { code, message })) => {
+            ctx.fail_and_emit(code, message).await;
+            return AutoFollowOutcome::Terminated;
+        }
+        None => return AutoFollowOutcome::Terminated,
+        _ => return AutoFollowOutcome::NoSwitch,
     };
     if ctx.active_display_id.as_deref() == Some(target_id.as_str()) {
         return AutoFollowOutcome::NoSwitch;
@@ -281,21 +282,12 @@ pub(crate) async fn maybe_auto_follow_display(
 
     snapshot_latest_frame_seq(frame_rx, &mut ctx.last_frame_seq);
     let switch_start = Instant::now();
-    let switch_res = tokio::select! {
-        biased;
-        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-            ctx.cancel_and_emit().await;
-            return AutoFollowOutcome::Terminated;
-        }
-        _ = tokio::time::sleep_until(ctx.deadline) => {
-            ctx.fail_and_emit(
-                AtomErrorCode::InternalError,
-                "task exceeded timeout_ms during auto-follow display switch",
-            )
-            .await;
-            return AutoFollowOutcome::Terminated;
-        }
-        res = ctx.device.select_display(&target_id) => res,
+    let switch = device.select_display(&target_id);
+    let Some(switch_res) = ctx
+        .while_connected(switch, "auto-follow display switch")
+        .await
+    else {
+        return AutoFollowOutcome::Terminated;
     };
 
     let new_display = match switch_res {
@@ -398,69 +390,16 @@ async fn wait_for_switch_keyframe(
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel_rx, sdk_cancel_rx) => return FrameWaitOutcome::Cancelled,
-            _ = tokio::time::sleep_until(deadline) => return FrameWaitOutcome::TimedOut,
+            _ = tokio::time::sleep_until(deadline) => return match frame_rx.has_changed() {
+                Err(_) => FrameWaitOutcome::Disconnected,
+                Ok(_) => FrameWaitOutcome::TimedOut,
+            },
             res = frame_rx.changed() => {
                 if res.is_err() {
                     return FrameWaitOutcome::Disconnected;
                 }
             }
         }
-    }
-}
-
-enum LocateStep {
-    Found(String),
-    None,
-    Terminated,
-}
-
-async fn locate_with_cancel(ctx: &mut TaskContext<'_>, app_id: Option<&str>) -> LocateStep {
-    let res = tokio::select! {
-        biased;
-        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-            ctx.cancel_and_emit().await;
-            return LocateStep::Terminated;
-        }
-        _ = tokio::time::sleep_until(ctx.deadline) => {
-            ctx.fail_and_emit(
-                AtomErrorCode::InternalError,
-                "task exceeded timeout_ms during display location lookup",
-            )
-            .await;
-            return LocateStep::Terminated;
-        }
-        res = ctx.device.locate_app_display(app_id) => res,
-    };
-    match res {
-        Ok(Some(id)) => LocateStep::Found(id),
-        Ok(None) => LocateStep::None,
-        Err(DeviceNodeError::Disconnected { code, message }) => {
-            let (mapped_code, mapped_msg) =
-                map_device_error(&DeviceNodeError::Disconnected { code, message });
-            ctx.fail_and_emit(mapped_code, mapped_msg).await;
-            LocateStep::Terminated
-        }
-        Err(_) => LocateStep::None,
-    }
-}
-
-async fn sleep_cancellable(ctx: &mut TaskContext<'_>, dur: Duration) -> bool {
-    let wake = (tokio::time::Instant::now() + dur).min(ctx.deadline);
-    tokio::select! {
-        biased;
-        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-            ctx.cancel_and_emit().await;
-            false
-        }
-        _ = tokio::time::sleep_until(ctx.deadline) => {
-            ctx.fail_and_emit(
-                AtomErrorCode::InternalError,
-                "task exceeded timeout_ms waiting for app window on secondary display",
-            )
-            .await;
-            false
-        }
-        _ = tokio::time::sleep_until(wake) => true,
     }
 }
 

@@ -192,6 +192,7 @@ pub(crate) async fn verify(
     let (result, events) = tokio::select! {
         biased;
         _=wait_cancelled(ctx.cancel_rx,ctx.sdk_cancel_rx)=>return Err("verification cancelled"),
+        _=crate::frame_wait::wait_disconnected(rt.frame_rx)=>return Err("device video frame stream closed"),
         _=tokio::time::sleep_until(ctx.deadline)=>return Err("verification timed out"),
         _=wait_urgent_steer(urgent,hub)=>return Err("goal changed during verification"),
         pair=async{

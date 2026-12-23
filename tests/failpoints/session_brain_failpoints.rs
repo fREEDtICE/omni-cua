@@ -4,16 +4,20 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::routing::post;
 use omni_cua_action::{ActionDriver, ActionExecError};
+use omni_cua_capture::LatestFrameSlot;
 use omni_cua_harness_tests::{
     FixedDeviceFactory as SingleDeviceFactory, StaticScanner, keyframe_packet, read_sse_events,
     spawn_router as spawn_router_with_handle,
 };
 use omni_cua_model::{ModelTransport, OpenAiCompatibleTransport};
 use omni_cua_protocol::{
-    AtomOp, CoordSpace, DeployMode, DeviceEndpoint, FramePacket, KeyCode, ModelConfig,
+    AtomOp, CoordSpace, DeployMode, DeviceEndpoint, DisplayInfo, FramePacket, KeyCode, ModelConfig,
     ModelProvider, PointerButton, SseEvent,
 };
-use omni_cua_runtime::{DeviceNode, LocalDeviceNode, SessionBrain, TaskRequest, build_router};
+use omni_cua_runtime::{
+    DeviceNode, DeviceNodeError, LocalDeviceNode, RemoteDeviceNode, SessionBrain, TaskRequest,
+    build_router,
+};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -24,6 +28,9 @@ use tokio_stream::wrappers::ReceiverStream;
 #[derive(Debug, Default)]
 struct HoldTrackingDriver {
     log: Mutex<Vec<AtomOp>>,
+    last_release: Mutex<Option<Instant>>,
+    close_on_down: Mutex<Option<LatestFrameSlot>>,
+    released: Notify,
     entered_pointer_down: Arc<Notify>,
 }
 
@@ -31,7 +38,12 @@ struct HoldTrackingDriver {
 impl ActionDriver for HoldTrackingDriver {
     async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError> {
         self.log.lock().unwrap().push(op.clone());
+        if matches!(op, AtomOp::KeyUp { .. } | AtomOp::PointerUp { .. }) {
+            *self.last_release.lock().unwrap() = Some(Instant::now());
+            self.released.notify_one();
+        }
         if matches!(op, AtomOp::PointerDown { .. } | AtomOp::KeyDown { .. }) {
+            drop(self.close_on_down.lock().unwrap().take());
             // `notify_one` stores a permit so callers awaiting `notified()` after `send().await`
             // never miss the wakeup under CI thread scheduling.
             self.entered_pointer_down.notify_one();
@@ -73,26 +85,333 @@ fn delta_event(content: &str) -> Event {
     Event::default().data(json!({"choices": [{"delta": {"content": content}}]}).to_string())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_13_http_stop_interrupts_in_flight_drag_and_releases_all_held_keys() {
+type TrackingNode = LocalDeviceNode<StaticScanner, HoldTrackingDriver>;
+const DOWN: AtomOp = AtomOp::KeyDown {
+    key: KeyCode::Shift,
+};
+const UP: AtomOp = AtomOp::KeyUp {
+    key: KeyCode::Shift,
+};
+const LIMIT: Duration = Duration::from_secs(2);
+
+fn tracking_device() -> (Arc<HoldTrackingDriver>, Arc<TrackingNode>, LatestFrameSlot) {
     let driver = Arc::new(HoldTrackingDriver::default());
     let (node, slot) = LocalDeviceNode::new(
         Arc::new(StaticScanner::macos(1512, 982, 2.0)),
-        Arc::clone(&driver),
+        driver.clone(),
     );
     slot.publish(keyframe());
-    let node = Arc::new(node);
+    (driver, Arc::new(node), slot)
+}
 
-    let batch_json = serde_json::to_string(&json!({
-        "atoms": [
-            { "op": "key_down", "key": "shift" },
-            { "op": "pointer_down", "button": "left", "pointer_id": 0 },
-            { "op": "sleep", "ms": 60000 },
-            { "op": "pointer_up", "button": "left", "pointer_id": 0 },
-            { "op": "key_up", "key": "shift" }
-        ]
-    }))
+impl HoldTrackingDriver {
+    fn assert_prompt_release(&self, at: Instant) {
+        let released = self.last_release.lock().unwrap().unwrap();
+        assert!(
+            released >= at && released.duration_since(at) < Duration::from_millis(50),
+            "release at {released:?}, lost at {at:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_15_video_loss_releases_held_key_and_pointer_under_50ms() {
+    let (driver, node, slot) = tracking_device();
+    let request = json!({"goal":"hold shift and drag","timeout_ms":4500});
+    let (_, stream) = start_drag(node.clone(), request).await;
+    tokio::time::timeout(LIMIT, async {
+        while driver.log.lock().unwrap().len() < 2 {
+            driver.entered_pointer_down.notified().await;
+        }
+    })
+    .await
     .unwrap();
+    assert_eq!(driver.log.lock().unwrap().len(), 2);
+    let at = Instant::now();
+    drop(slot);
+    let (_, events) = tokio::time::timeout(LIMIT, stream).await.unwrap().unwrap();
+    assert_disconnected(events.last());
+    assert!(node.is_action_state_clean().await);
+    driver.assert_prompt_release(at);
+    let log = driver.log.lock().unwrap();
+    assert!(log.contains(&AtomOp::PointerUp {
+        button: PointerButton::Left,
+        pointer_id: 0
+    }));
+    assert!(log.contains(&UP));
+}
+
+fn assert_disconnected(event: Option<&SseEvent>) {
+    assert!(matches!(
+        event,
+        Some(SseEvent::TaskFailed {
+            error_code: Some(omni_cua_protocol::AtomErrorCode::DeviceDisconnected),
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn e2e_15_video_race_full_sdk_queue_must_not_delay_release_or_model_abort() {
+    sdk_video_race(false, DeployMode::Local).await;
+}
+
+#[tokio::test]
+async fn e2e_15_video_race_between_synchronous_atoms_skips_input_but_releases_key() {
+    sdk_video_race(true, DeployMode::Local).await;
+}
+
+#[tokio::test]
+async fn e2e_15_video_remote_task_stops_between_synchronous_atoms() {
+    sdk_video_race(true, DeployMode::Remote).await;
+}
+
+async fn remote_device(device: Arc<dyn DeviceNode>) -> RemoteDeviceNode {
+    let url = spawn_router(omni_cua_node_server::build_node_router(Arc::new(
+        SingleDeviceFactory { device },
+    )))
+    .await;
+    RemoteDeviceNode::connect(&url, &DeviceEndpoint::LocalDesktop)
+        .await
+        .unwrap()
+}
+
+async fn subscribe_remote(
+    node: Arc<TrackingNode>,
+) -> (RemoteDeviceNode, omni_cua_runtime::FrameReceiver) {
+    let remote = remote_device(node).await;
+    let mut frames = remote.subscribe_frames(Default::default()).await.unwrap();
+    tokio::time::timeout(LIMIT, frames.wait_for(Option::is_some))
+        .await
+        .unwrap()
+        .unwrap();
+    (remote, frames)
+}
+
+#[tokio::test]
+async fn e2e_15_video_remote_node_stops_without_a_client_stop_round_trip() {
+    let (driver, node, slot) = tracking_device();
+    let (remote, _frames) = subscribe_remote(node.clone()).await;
+    *driver.close_on_down.lock().unwrap() = Some(slot);
+    let late = AtomOp::TextInput {
+        text: "late".into(),
+    };
+    for batch in [vec![DOWN, late.clone(), UP], vec![late]] {
+        let result = remote.execute_atoms(batch).await;
+        assert_eq!(*driver.log.lock().unwrap(), [DOWN, UP]);
+        assert!(matches!(
+            result,
+            Err(DeviceNodeError::Disconnected {
+                code: omni_cua_protocol::AtomErrorCode::DeviceDisconnected,
+                ..
+            })
+        ));
+        assert!(node.is_action_state_clean().await);
+    }
+}
+
+#[tokio::test]
+async fn e2e_15_video_remote_loss_releases_held_input_before_client_stop() {
+    for in_flight in [false, true] {
+        let (driver, node, slot) = tracking_device();
+        let (remote, _frames) = subscribe_remote(node.clone()).await;
+        let disconnect = async {
+            driver.entered_pointer_down.notified().await;
+            let at = Instant::now();
+            drop(slot);
+            driver.released.notified().await;
+            driver.assert_prompt_release(at);
+        };
+        tokio::time::timeout(LIMIT, async {
+            if in_flight {
+                let batch = vec![DOWN, AtomOp::Sleep { ms: 60000 }];
+                let (result, ()) = tokio::join!(remote.execute_atoms(batch), disconnect);
+                assert!(matches!(result, Err(DeviceNodeError::Disconnected { .. })));
+            } else {
+                remote.execute_atoms(vec![DOWN]).await.unwrap();
+                disconnect.await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*driver.log.lock().unwrap(), [DOWN, UP]);
+        assert!(node.is_action_state_clean().await);
+    }
+}
+
+#[tokio::test]
+async fn e2e_15_video_not_required_for_standalone_atoms() {
+    let (driver, node, slot) = tracking_device();
+    drop(slot);
+    node.execute_atoms(vec![DOWN, UP]).await.unwrap();
+    assert_eq!(*driver.log.lock().unwrap(), [DOWN, UP]);
+    assert!(node.is_action_state_clean().await);
+}
+
+async fn sdk_video_race(mid_batch: bool, mode: DeployMode) {
+    let (driver, node, slot) = tracking_device();
+    let mut slot = Some(slot);
+    if mid_batch {
+        *driver.close_on_down.lock().unwrap() = slot.take();
+    }
+    let closed = Arc::new(Notify::new());
+    let notify = closed.clone();
+    let model = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let notify = notify.clone();
+            async move {
+                let down = json!({"op":"key_down","key":"shift"});
+                let action = if mid_batch {
+                    json!({"atoms":[down, {"op":"text_input","text":"late"}, {"op":"key_up","key":"shift"}]})
+                } else {
+                    down
+                };
+                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1);
+                tx.send(Ok(delta_event(&action.to_string()))).await.unwrap();
+                tokio::spawn(async move {
+                    tx.closed().await;
+                    notify.notify_one();
+                });
+                Sse::new(ReceiverStream::new(rx))
+            }
+        }),
+    )).await;
+    let transport = OpenAiCompatibleTransport::new(test_model(&model)).unwrap();
+    let device: Arc<dyn DeviceNode> = match mode {
+        DeployMode::Local => node.clone(),
+        DeployMode::Remote => Arc::new(remote_device(node.clone()).await),
+    };
+    let brain = SessionBrain::new("race", mode, device, Arc::new(transport));
+    let (tx, mut events) = mpsc::channel(if mid_batch { 8 } else { 1 });
+    let (_cancel, cancel) = tokio::sync::watch::channel(false);
+    let req = serde_json::from_value(json!({"goal":"hold shift","timeout_ms":4500})).unwrap();
+    let task = tokio::spawn(async move { brain.run_task(req, tx, cancel).await });
+    assert!(matches!(
+        events.recv().await,
+        Some(SseEvent::SessionReady { .. })
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Some(SseEvent::FrameDelta { .. })
+    ));
+    tokio::time::timeout(LIMIT, driver.entered_pointer_down.notified())
+        .await
+        .unwrap();
+    if !mid_batch {
+        assert_eq!(events.capacity(), 0, "ActionPlanned must fill the queue");
+    }
+    let at = Instant::now();
+    drop(slot);
+    tokio::time::timeout(LIMIT, driver.released.notified())
+        .await
+        .expect("Shift remained held");
+    assert_eq!(*driver.log.lock().unwrap(), [DOWN, UP]);
+    if !mid_batch {
+        driver.assert_prompt_release(at);
+    }
+    tokio::time::timeout(LIMIT, closed.notified())
+        .await
+        .expect("model still streaming");
+    assert!(node.is_action_state_clean().await);
+    assert!(matches!(
+        events.recv().await,
+        Some(SseEvent::ActionPlanned { .. })
+    ));
+    assert_disconnected(events.recv().await.as_ref());
+    task.await.unwrap();
+    assert!(events.recv().await.is_none());
+}
+
+fn test_model(url: &str) -> ModelConfig {
+    ModelConfig {
+        provider: ModelProvider::Deepseek,
+        model: "deepseek-flash".into(),
+        base_url: format!("{url}/v1"),
+        api_key_env: None,
+        coord_space: CoordSpace::Normalized1000,
+        image_max_long_edge: 1280,
+        stream: true,
+    }
+}
+
+async fn start_drag(
+    node: Arc<TrackingNode>,
+    request: Value,
+) -> (String, tokio::task::JoinHandle<(String, Vec<SseEvent>)>) {
+    let batch = json!({"atoms":[DOWN,
+        {"op":"pointer_down","button":"left","pointer_id":0},
+        {"op":"sleep","ms":60000},
+        {"op":"pointer_up","button":"left","pointer_id":0}, UP]});
+    start_batch(node, request, batch).await
+}
+
+struct RetryDisplay(Notify);
+
+#[async_trait]
+impl omni_cua_runtime::LocalDisplayController for RetryDisplay {
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError> {
+        Ok(vec![self.active_display()])
+    }
+
+    fn active_display(&self) -> DisplayInfo {
+        StaticScanner::macos(1512, 982, 2.0).profile.display
+    }
+
+    async fn switch_display(&self, _: &str) -> Result<DisplayInfo, DeviceNodeError> {
+        panic!("no new display was located")
+    }
+
+    async fn locate_app_display(&self, _: Option<&str>) -> Result<Option<String>, DeviceNodeError> {
+        self.0.notify_one();
+        Ok(None)
+    }
+
+    async fn shutdown(&self) {}
+}
+
+#[tokio::test]
+async fn e2e_15_video_loss_interrupts_display_retry_while_shift_is_held() {
+    let (driver, node, slot) = tracking_device();
+    let display = Arc::new(RetryDisplay(Notify::new()));
+    node.attach_display_controller(display.clone());
+    let batch = json!({"atoms":[DOWN,{"op":"os_open","target":{"kind":"app_id","value":"app"}}]});
+    let (_, stream) = start_batch(
+        node.clone(),
+        json!({"goal":"open app","timeout_ms":4500}),
+        batch,
+    )
+    .await;
+    tokio::time::timeout(LIMIT, driver.entered_pointer_down.notified())
+        .await
+        .unwrap();
+    assert!(matches!(
+        driver.log.lock().unwrap().last(),
+        Some(AtomOp::OsOpen { .. })
+    ));
+    slot.publish(FramePacket {
+        frame_seq: 2,
+        changed_ratio: 0.01,
+        is_keyframe: false,
+        ..keyframe()
+    });
+    tokio::time::timeout(LIMIT, display.0.notified())
+        .await
+        .unwrap();
+    let at = Instant::now();
+    drop(slot);
+    let (_, events) = tokio::time::timeout(LIMIT, stream).await.unwrap().unwrap();
+    assert_disconnected(events.last());
+    assert_eq!(driver.log.lock().unwrap().last(), Some(&UP));
+    driver.assert_prompt_release(at);
+    assert!(node.is_action_state_clean().await);
+}
+
+async fn start_batch(
+    node: Arc<TrackingNode>,
+    request: Value,
+    batch_json: Value,
+) -> (String, tokio::task::JoinHandle<(String, Vec<SseEvent>)>) {
     let mock_model = Router::new().route(
         "/v1/chat/completions",
         post(move || {
@@ -109,46 +428,36 @@ async fn e2e_13_http_stop_interrupts_in_flight_drag_and_releases_all_held_keys()
     );
 
     let model_url = spawn_router(mock_model).await;
-    let api_url = spawn_router(build_router(Arc::new(SingleDeviceFactory {
-        device: Arc::clone(&node) as Arc<dyn DeviceNode>,
-    })))
-    .await;
-    let session_id = create_session(
-        &api_url,
-        ModelConfig {
-            provider: ModelProvider::Deepseek,
-            model: "deepseek-flash".to_string(),
-            base_url: format!("{model_url}/v1"),
-            api_key_env: None,
-            coord_space: CoordSpace::Normalized1000,
-            image_max_long_edge: 1280,
-            stream: true,
-        },
-    )
-    .await;
-
-    let entered = Arc::clone(&driver.entered_pointer_down);
-    let client = reqwest::Client::new();
-    let task_url = format!("{api_url}/v1/sessions/{session_id}/tasks");
-    let task_client = client.clone();
-    let sse_handle = tokio::spawn(async move {
-        let resp = task_client
+    let api_url = spawn_router(build_router(Arc::new(SingleDeviceFactory { device: node }))).await;
+    let session_id = create_session(&api_url, test_model(&model_url)).await;
+    let url = format!("{api_url}/v1/sessions/{session_id}");
+    let task_url = format!("{url}/tasks");
+    let stream = tokio::spawn(async move {
+        let resp = reqwest::Client::new()
             .post(task_url)
-            .json(&json!({ "goal": "hold shift and drag" }))
+            .json(&request)
             .send()
             .await
             .unwrap();
         collect_sse_raw_and_events(resp).await
     });
+    (url, stream)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_13_http_stop_interrupts_in_flight_drag_and_releases_all_held_keys() {
+    let (driver, node, _slot) = tracking_device();
+    let (url, sse_handle) =
+        start_drag(node.clone(), json!({ "goal": "hold shift and drag" })).await;
+    let entered = Arc::clone(&driver.entered_pointer_down);
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let stop_started = Instant::now();
-    let stop_resp = client
-        .post(format!("{api_url}/v1/sessions/{session_id}/stop"))
+    let stop_resp = reqwest::Client::new()
+        .post(format!("{url}/stop"))
         .send()
         .await
         .unwrap();

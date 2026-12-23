@@ -30,6 +30,65 @@ fn stationary_device() -> MockRemoteDevice {
 }
 
 #[tokio::test]
+async fn e2e_15_video_loss_prevents_late_native_click() {
+    interrupt_native_request(false).await;
+}
+
+#[tokio::test]
+async fn e2e_15_video_loss_interrupts_isolated_verifier() {
+    interrupt_native_request(true).await;
+}
+
+async fn interrupt_native_request(verifying: bool) {
+    let dev = stationary_device();
+    let device = dev.clone();
+    let (tx, mut loss) = tokio::sync::mpsc::unbounded_channel();
+    let (out, requests) = run_script(
+        build_external_device_router(dev.clone()),
+        "inspect the screen",
+        true,
+        "deepseek",
+        move |index| {
+            let dev = device.clone();
+            let tx = tx.clone();
+            async move {
+                if verifying && index == 0 {
+                    reply(done()).into_bytes()
+                } else {
+                    tx.send(std::time::Instant::now()).unwrap();
+                    dev.end_stream.notify_one();
+                    let late = if verifying {
+                        verified(1)
+                    } else {
+                        call("late", "click", json!({"x":0.5,"y":0.5}))
+                    };
+                    tokio::time::sleep(Duration::from_millis(if verifying { 2500 } else { 200 }))
+                        .await;
+                    reply(late).into_bytes()
+                }
+            }
+        },
+    )
+    .await;
+    let elapsed = loss.try_recv().unwrap().elapsed();
+    assert!(
+        dev.received.lock().unwrap().is_empty(),
+        "late input reached the device"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(2),
+        "detection took {elapsed:?}"
+    );
+    let events = assert_terminal(&out, "task_failed");
+    assert_eq!(events.last().unwrap()["error_code"], "DEVICE_DISCONNECTED");
+    assert_eq!(dev.stop_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1 + usize::from(verifying));
+    if verifying {
+        check_review(&requests[1], 1);
+    }
+}
+
+#[tokio::test]
 async fn e2e_14_late_samples_allow_model_to_continue_regardless_of_delta() {
     for (dev, query, expected) in [
         (MockRemoteDevice::new(), claim(1), "task_completed"),

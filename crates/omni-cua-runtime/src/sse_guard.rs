@@ -1,6 +1,37 @@
+use crate::task_context::TaskContext;
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ModelEvent, ModelTransport, redact_secrets};
 use omni_cua_protocol::{AtomErrorCode, SseEvent};
+
+impl TaskContext<'_> {
+    pub(crate) async fn emit(&mut self, event: SseEvent) -> bool {
+        if self.terminated {
+            return false;
+        }
+        if let Some(reason) = omni_fail_point_return!(
+            "runtime::session::sse_emit_error",
+            "simulated SSE emit channel failure"
+        ) {
+            self.fail_and_emit(AtomErrorCode::InternalError, reason)
+                .await;
+            return false;
+        }
+        // Never gate input release on a slow SSE consumer. Reserve space
+        // before recording delivery; terminal events are sent after cleanup.
+        let Some(Ok(permit)) = self
+            .while_connected(self.sse_tx.reserve(), "event delivery")
+            .await
+        else {
+            return false;
+        };
+        let event = redact_event(event, &self.exact_secrets);
+        if let Some(trace) = &self.diagnostics {
+            trace.record(self.turn_count, &event, &self.exact_secrets);
+        }
+        permit.send(event);
+        true
+    }
+}
 
 /// Enforces the SSE explicit-terminus invariant (`docs/01-architecture-design.md` §8.2):
 /// every task stream MUST emit at least one and at most one terminal event

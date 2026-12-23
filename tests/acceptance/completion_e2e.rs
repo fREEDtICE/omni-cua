@@ -673,15 +673,71 @@ async fn e2e_21_interrupted_writes_need_receipts_even_without_a_visual_condition
 }
 
 #[tokio::test]
+async fn e2e_15_video_loss_interrupts_pending_model_before_any_input() {
+    let (mut session, dev, task) = launch(frame, 4).await;
+    let (_, pending) = session.turn().await;
+    let events = disconnect_during(&dev, task).await;
+    assert_eq!(events.last().unwrap()["total_steps"], 0);
+    assert!(dev.received.lock().unwrap().is_empty());
+    assert!(!events.iter().any(|e| e["event"] == "action_planned"));
+    drop(pending);
+}
+
+async fn disconnect_during(
+    dev: &MockRemoteDevice,
+    task: tokio::task::JoinHandle<String>,
+) -> Vec<Value> {
+    dev.end_stream.notify_one();
+    let out = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("E2E-15 must terminate within 2s of closing the frame stream")
+        .unwrap();
+    let events = assert_terminal(&out, "task_failed");
+    assert_eq!(events.last().unwrap()["error_code"], "DEVICE_DISCONNECTED");
+    assert_eq!(dev.stop_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    events
+}
+
+#[tokio::test]
+async fn e2e_15_video_loss_interrupts_blocked_input_and_stops_once() {
+    let dev = MockRemoteDevice::with_block_atoms(true);
+    let mut session =
+        Session::attach(build_external_device_router(dev.clone()), Fault::default()).await;
+    let task = session.task("click submit", 4500);
+    send(&mut session, format!("{CLICK}\n{CLICK}")).await;
+    tokio::time::timeout(Duration::from_secs(2), dev.atom_started.notified())
+        .await
+        .unwrap();
+    let events = disconnect_during(&dev, task).await;
+    assert_eq!(dev.received.lock().unwrap().len(), 3);
+    assert!(!events.iter().any(|e| e["event"] == "action_executed"));
+    dev.atom_release.notify_one();
+}
+
+#[tokio::test]
+async fn e2e_15_video_loss_interrupts_private_readback_without_relay() {
+    let (session, dev, task) = paused_verification().await;
+    disconnect_during(&dev, task).await;
+    assert_eq!(dev.received.lock().unwrap().len(), 2);
+    let status = session.status().await;
+    assert_eq!(status["completed_tasks"], 0);
+    assert_eq!(status["pending_queue_len"], 0);
+    dev.atom_release.notify_one();
+}
+
+#[tokio::test]
 async fn e2e_15_stream_closed_after_observation_cannot_complete_or_relay() {
     let (mut session, dev, task) = launch(frame, 4).await;
     send(&mut session, CLICK.to_owned()).await;
     publish_after_execution(&dev).await;
-    let (req, reply) = session.turn().await;
+    let (req, mut reply) = session.turn().await;
     assert_eq!(image_count(&req), 2);
     dev.end_stream.notify_one();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    reply.send(FINISH.to_owned()).unwrap();
+    // The in-flight model request must be cancelled without waiting for FINISH.
+    tokio::time::timeout(Duration::from_secs(2), reply.closed())
+        .await
+        .expect("model request survived video loss");
+    assert_eq!(reply.send(FINISH.to_owned()).unwrap_err(), FINISH);
     let events = assert_terminal(&task.await.unwrap(), "task_failed");
     assert_eq!(events.last().unwrap()["error_code"], "DEVICE_DISCONNECTED");
     assert_eq!(session.status().await["completed_tasks"], 0);

@@ -2,7 +2,7 @@
 //! steer/subgoal/queue turn finalization helpers extracted from `SessionBrain`.
 
 use crate::device_node::FrameReceiver;
-use crate::frame_wait::{snapshot_latest_frame_seq, wait_cancelled};
+use crate::frame_wait::{snapshot_latest_frame_seq, wait_cancelled, wait_disconnected};
 use crate::session_memory::WorkingMemoryGuard;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, DoneRelayOutcome, resolve_done_or_relay, wait_urgent_steer};
@@ -76,12 +76,7 @@ impl TurnRuntime<'_, '_> {
         delivered: Option<u64>,
     ) -> Result<Option<(FramePacket, EncodedFrameImage)>, TurnOutcome> {
         if self.frame_rx.has_changed().is_err() {
-            self.ctx
-                .fail_and_emit(
-                    AtomErrorCode::DeviceDisconnected,
-                    "device video frame stream closed",
-                )
-                .await;
+            self.ctx.video_disconnected().await;
             return Err(TurnOutcome::Terminated);
         }
         let latest = self.frame_rx.borrow().clone();
@@ -152,6 +147,10 @@ pub(crate) async fn run_single_turn(
     rt: &mut TurnRuntime<'_, '_>,
     max_steps: u32,
 ) -> TurnOutcome {
+    if rt.frame_rx.has_changed().is_err() {
+        rt.ctx.video_disconnected().await;
+        return TurnOutcome::Terminated;
+    }
     let Some((turn_req, sent_snapshot)) = prepare_turn_request(
         rt.mem,
         rt.ctx,
@@ -169,11 +168,12 @@ pub(crate) async fn run_single_turn(
     let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
     let (mut stream_handle, mut ev_rx) =
         start_model_stream(Arc::clone(transport), turn_req, rt.ctx);
+    rt.ctx.model_abort = Some(stream_handle.abort_handle());
 
     let mut flags = TurnExecFlags::default();
 
     loop {
-        let ev = match recv_model_event(&mut ev_rx, rt.steer, rt.ctx, &mut stream_handle).await {
+        let ev = match recv_model_event(&mut ev_rx, rt, &mut stream_handle).await {
             ModelRecvOutcome::Event(ev) => ev,
             ModelRecvOutcome::StreamClosed => break,
             ModelRecvOutcome::UrgentSteer => {
@@ -285,7 +285,7 @@ pub(crate) async fn run_single_turn(
     if rt.ctx.terminated {
         return TurnOutcome::Terminated;
     }
-    finalize_turn(stream_handle, flags, proposal, rt, transport.as_ref()).await
+    finalize_turn(flags, proposal, rt, transport.as_ref()).await
 }
 
 pub(crate) async fn handle_action_batch_event(
@@ -296,6 +296,11 @@ pub(crate) async fn handle_action_batch_event(
     rt: &mut TurnRuntime<'_, '_>,
     stream_handle: &mut StreamHandle,
 ) -> Option<TurnOutcome> {
+    if rt.frame_rx.has_changed().is_err() {
+        stream_handle.abort();
+        rt.ctx.video_disconnected().await;
+        return Some(TurnOutcome::Terminated);
+    }
     if rt.ctx.total_steps >= max_steps {
         stream_handle.abort();
         rt.ctx
@@ -358,16 +363,33 @@ pub(crate) async fn handle_action_batch_event(
 
 async fn recv_model_event(
     ev_rx: &mut mpsc::Receiver<ModelEvent>,
-    steer: &mut ActiveSteerGuard,
-    ctx: &mut TaskContext<'_>,
+    rt: &mut TurnRuntime<'_, '_>,
     stream_handle: &mut StreamHandle,
 ) -> ModelRecvOutcome {
-    let (urgent_rx, steer_hub) = steer.split_mut();
+    let ctx = &mut *rt.ctx;
+    let (urgent_rx, steer_hub) = rt.steer.split_mut();
+    // Dropping the last event sender does not guarantee the transport has
+    // returned. Keep the join under the same cancellation and video guards.
+    let next = async {
+        if let Some(event) = ev_rx.recv().await {
+            return Ok(ModelRecvOutcome::Event(event));
+        }
+        match (&mut *stream_handle).await {
+            Ok(Ok(())) => Ok(ModelRecvOutcome::StreamClosed),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(err) => Err(format!("model stream task failed: {err}")),
+        }
+    };
     tokio::select! {
         biased;
         _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
             stream_handle.abort();
             ctx.cancel_and_emit().await;
+            ModelRecvOutcome::Terminated
+        }
+        _ = wait_disconnected(rt.frame_rx) => {
+            stream_handle.abort();
+            ctx.video_disconnected().await;
             ModelRecvOutcome::Terminated
         }
         _ = tokio::time::sleep_until(ctx.deadline) => {
@@ -383,39 +405,22 @@ async fn recv_model_event(
             stream_handle.abort();
             ModelRecvOutcome::UrgentSteer
         }
-        maybe_ev = ev_rx.recv() => match maybe_ev {
-            Some(ev) => ModelRecvOutcome::Event(ev),
-            None => ModelRecvOutcome::StreamClosed,
+        outcome = next => match outcome {
+            Ok(event) => event,
+            Err(reason) => {
+                ctx.fail_and_emit(AtomErrorCode::InternalError, reason).await;
+                ModelRecvOutcome::Terminated
+            }
         },
     }
 }
 
 async fn finalize_turn(
-    stream_handle: StreamHandle,
     mut flags: TurnExecFlags,
     proposal: crate::completion::Proposal,
     rt: &mut TurnRuntime<'_, '_>,
     transport: &dyn ModelTransport,
 ) -> TurnOutcome {
-    match stream_handle.await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            rt.ctx
-                .fail_and_emit(AtomErrorCode::InternalError, err.to_string())
-                .await;
-            return TurnOutcome::Terminated;
-        }
-        Err(join_err) => {
-            rt.ctx
-                .fail_and_emit(
-                    AtomErrorCode::InternalError,
-                    format!("model stream task failed: {join_err}"),
-                )
-                .await;
-            return TurnOutcome::Terminated;
-        }
-    }
-
     let decision = flags.decision.take();
     if decision.is_some() && flags.has_mutating_op && !rt.ctx.req.dry_run {
         rt.ctx.trace(
@@ -440,12 +445,7 @@ async fn finalize_turn(
             return TurnOutcome::Terminated;
         }
         if rt.frame_rx.has_changed().is_err() {
-            rt.ctx
-                .fail_and_emit(
-                    AtomErrorCode::DeviceDisconnected,
-                    "device video frame stream closed",
-                )
-                .await;
+            rt.ctx.video_disconnected().await;
             return TurnOutcome::Terminated;
         }
         if tokio::time::Instant::now() >= rt.ctx.deadline {
@@ -472,7 +472,7 @@ async fn finalize_turn(
                 .await
                 .map(|answer| summary = Some(answer))
         } else {
-            crate::completion::readback(rt.ctx, rt.steer).await
+            crate::completion::readback(rt.ctx, rt.steer, rt.frame_rx).await
         };
         if verdict == Err(crate::completion::STALE_OBSERVATION)
             && rt.ctx.total_steps < rt.ctx.req.max_steps.max(1)
@@ -552,6 +552,11 @@ async fn execute_planned_batch(
         _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
             stream_handle.abort();
             ctx.cancel_and_emit().await;
+            return BatchExecOutcome::Terminated;
+        }
+        _ = wait_disconnected(rt.frame_rx) => {
+            stream_handle.abort();
+            ctx.video_disconnected().await;
             return BatchExecOutcome::Terminated;
         }
         _ = tokio::time::sleep_until(ctx.deadline) => {

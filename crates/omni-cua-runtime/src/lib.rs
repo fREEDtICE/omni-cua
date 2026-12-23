@@ -34,6 +34,7 @@ pub use config::parse_model_config_toml;
 pub use device_node::{
     DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode, LocalDisplayController,
 };
+pub use frame_wait::wait_disconnected;
 pub use http_server::{
     DeviceFactory, DeviceFactoryError, NativeDesktopDeviceFactory, build_router,
     validate_atoms_batch,
