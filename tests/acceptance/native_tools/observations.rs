@@ -7,6 +7,10 @@ fn picture(seq: u64) -> Option<String> {
 }
 
 fn encode(gray: u8, seq: u64) -> Option<String> {
+    encode_pixels(&vec![gray; 640 * 400], seq)
+}
+
+fn encode_pixels(pixels: &[u8], seq: u64) -> Option<String> {
     use base64::Engine as _;
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, 640, 400);
@@ -16,7 +20,7 @@ fn encode(gray: u8, seq: u64) -> Option<String> {
     encoder
         .write_header()
         .unwrap()
-        .write_image_data(&vec![gray; 640 * 400])
+        .write_image_data(pixels)
         .unwrap();
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
@@ -478,6 +482,95 @@ async fn e2e_14_third_quiet_result_reaches_model_before_it_reports_stagnation() 
             .count(),
         3
     );
+}
+
+#[tokio::test]
+async fn e2e_14_reencoded_pixels_count_once_and_restart_on_one_changed_pixel() {
+    let mut dev = stationary_device();
+    dev.png_frame = Some(|seq| {
+        let mut pixels = vec![1; 640 * 400];
+        if seq >= 6 {
+            pixels[640 * 400 - 1] = 2;
+        }
+        encode_pixels(&pixels, seq)
+    });
+    let mut calls: Vec<_> = (1..=8)
+        .map(|i| call(&format!("wait-{i}"), "sleep", json!({"ms":15})))
+        .collect();
+    calls.push(call(
+        "stop",
+        "report_stagnation",
+        json!({"reason":"still waiting"}),
+    ));
+    let (result, ()) = tokio::join!(play(&dev, "observe", calls, &[]), async {
+        for step in 1..=8 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while dev.executed_ops.lock().unwrap().len() < step {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            dev.publish_next_frame();
+        }
+    });
+    let (output, requests) = result;
+    let events = assert_terminal(&output, "task_stagnated");
+    assert_eq!(events.last().unwrap()["total_steps"], 8);
+    assert_eq!(requests.len(), 9);
+    for (index, request) in requests.iter().enumerate().skip(1) {
+        let seq = index as u64 + 1;
+        let text = message_texts(request);
+        let note = text
+            .iter()
+            .rev()
+            .find(|s| s.contains("post_action_observation:"))
+            .unwrap_or_else(|| panic!("missing feedback for {seq}: {text:?}"));
+        assert!(
+            note.contains(&format!("settled, frame_seq={seq}")),
+            "{note}"
+        );
+        assert_eq!(
+            note.contains("Several actions without"),
+            matches!(seq, 4 | 9),
+            "{note}"
+        );
+        assert!(
+            request
+                .to_string()
+                .contains(&dev.png_frame.unwrap()(seq).unwrap())
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_reencoded_query_preserves_streak_without_claiming_image_reuse() {
+    let dev = stationary_device();
+    let wait = |id| call(id, "sleep", json!({"ms":15}));
+    let calls = vec![
+        wait("first"),
+        wait("second"),
+        call("read", "get_current_screen", json!({})),
+        wait("third"),
+        call("end", "report_stagnation", json!({"reason":"no response"})),
+    ];
+    let (out, requests) = play(&dev, "observe", calls, &[2]).await;
+    assert_terminal(&out, "task_stagnated");
+    assert_eq!(requests.len(), 5);
+    let message = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["data"]["frame_seq"], 2);
+    assert_eq!(result["data"]["reused"], false);
+    assert!(requests[3].to_string().contains(&encode(1, 2).unwrap()));
+    assert!(!requests[3].to_string().contains("Several actions without"));
+    assert!(requests[4].to_string().contains("Several actions without"));
 }
 
 #[tokio::test]

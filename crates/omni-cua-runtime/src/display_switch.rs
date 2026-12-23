@@ -11,7 +11,7 @@ use crate::frame_wait::{
 use crate::session_memory::WorkingMemory;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
-use crate::task_context::{TaskContext, emit_frame_delta};
+use crate::task_context::{PixelInterrupt, TaskContext, emit_frame_delta};
 use omni_cua_protocol::AtomErrorCode;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -198,7 +198,11 @@ pub(crate) async fn observe_post_turn_delta(
     };
     let repeated = delivered
         || match &image {
-            Some(img) => ctx.reusable_image(memory, &frame, img).is_some(),
+            Some(img) => match ctx.repeated_pixels(steer, memory, &frame, img).await {
+                Ok(same) => same,
+                Err(PixelInterrupt::UrgentSteer) => return FrameLoopOutcome::UrgentSteer,
+                Err(PixelInterrupt::Terminated) => return FrameLoopOutcome::Terminated,
+            },
             None => !frame_has_visual_change(&frame, ctx.req.stream_config.diff_threshold),
         };
     ctx.completion.observation_status = Some(status);

@@ -1,3 +1,6 @@
+mod pixels;
+pub(crate) use pixels::PixelInterrupt;
+
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::frame_wait::{wait_cancelled, wait_disconnected};
 use crate::perf_trace::PerfTracer;
@@ -109,6 +112,7 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) total_steps: u32,
     pub(crate) completion: crate::completion::Completion,
+    pixel_cache: Option<pixels::Sample>,
     pub(crate) tools: crate::tool_dispatch::Limits,
     pub(crate) diagnostics: Option<omni_cua_model::diagnostics::TaskTrace>,
     pub(crate) turn_count: u32,
@@ -161,6 +165,7 @@ impl<'a> TaskContext<'a> {
             deadline,
             total_steps: 0,
             completion,
+            pixel_cache: None,
             tools: Default::default(),
             diagnostics: omni_cua_model::diagnostics::TaskTrace::from_env(),
             turn_count: 0,
@@ -176,6 +181,21 @@ impl<'a> TaskContext<'a> {
         }
     }
 
+    fn previous_image<'mem>(
+        &self,
+        memory: &'mem WorkingMemory,
+        frame: &FramePacket,
+    ) -> Option<&'mem ModelImage> {
+        // The capture diff is relative to a device frame, which may never
+        // have reached the model. Compare with the last image in its context.
+        if self.completion.frame_size(&self.active_display_id) != Some((frame.width, frame.height))
+        {
+            return None;
+        }
+        let (_, prev) = memory.turn_images.iter().max_by_key(|(k, _)| *k)?;
+        (!prev.bytes.is_empty()).then_some(prev)
+    }
+
     // Use exactly the same reuse rule for get_current_screen and delivery.
     pub(crate) fn reusable_image(
         &self,
@@ -183,15 +203,7 @@ impl<'a> TaskContext<'a> {
         frame: &FramePacket,
         image: &omni_cua_capture::EncodedFrameImage,
     ) -> Option<ModelImage> {
-        // The capture diff is relative to a device frame, which may never
-        // have reached the model. Compare with the last image in its context.
-        if image.bytes.is_empty()
-            || self.completion.frame_size(&self.active_display_id)
-                != Some((frame.width, frame.height))
-        {
-            return None;
-        }
-        let (_, prev) = memory.turn_images.iter().max_by_key(|(k, _)| *k)?;
+        let prev = self.previous_image(memory, frame)?;
         (image.mime_type == prev.mime_type && image.bytes == prev.bytes).then(|| prev.clone())
     }
 

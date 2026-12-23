@@ -7,8 +7,8 @@ use crate::session_memory::WorkingMemoryGuard;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, DoneRelayOutcome, resolve_done_or_relay, wait_urgent_steer};
 use crate::task_context::{
-    TaskContext, TurnPerfAcc, append_scan_feedback, emit_dry_run_receipts, handle_batch_result,
-    is_read_only_atom, prepare_turn_request,
+    PixelInterrupt, TaskContext, TurnPerfAcc, append_scan_feedback, emit_dry_run_receipts,
+    handle_batch_result, is_read_only_atom, prepare_turn_request,
 };
 use omni_cua_capture::EncodedFrameImage;
 use omni_cua_failpoints::omni_fail_point_return;
@@ -101,10 +101,18 @@ impl TurnRuntime<'_, '_> {
         &mut self,
         (frame, image): (FramePacket, EncodedFrameImage),
     ) -> Result<(), TurnOutcome> {
-        let reused = self
-            .ctx
-            .reusable_image(self.mem.working_mut(), &frame, &image)
-            .is_some();
+        let reset_streak = self.stagnation.consecutive_stagnant() > 0
+            && !self
+                .ctx
+                .repeated_pixels(self.steer, self.mem.working_mut(), &frame, &image)
+                .await
+                .map_err(|interrupt| match interrupt {
+                    PixelInterrupt::UrgentSteer => TurnOutcome::UrgentSteer {
+                        interrupted_atoms: false,
+                        stage: "screen_comparison",
+                    },
+                    PixelInterrupt::Terminated => TurnOutcome::Terminated,
+                })?;
         if !crate::task_context::emit_frame_with_image(
             self.ctx,
             self.mem.working_mut(),
@@ -119,7 +127,7 @@ impl TurnRuntime<'_, '_> {
         self.ctx.completion.observation_status = Some("screen_query");
         if frame.frame_seq > self.ctx.last_frame_seq {
             self.ctx.last_frame_seq = frame.frame_seq;
-            if !reused {
+            if reset_streak {
                 self.stagnation.reset();
             }
         }

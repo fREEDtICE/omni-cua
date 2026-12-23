@@ -120,6 +120,7 @@ fn count_images(body: &Value) -> usize {
 /// `apply_urgent_steers()` `.await` windows.
 struct BlockingStopDevice {
     inner: Arc<dyn DeviceNode>,
+    second_image_read: Notify,
     arm_block: AtomicBool,
     stop_entered: Arc<Notify>,
     stop_release: Arc<Notify>,
@@ -147,6 +148,9 @@ impl DeviceNode for BlockingStopDevice {
     }
 
     async fn latest_frame_image(&self, frame_seq: u64) -> Option<EncodedFrameImage> {
+        if frame_seq == 2 {
+            self.second_image_read.notify_one();
+        }
         self.inner.latest_frame_image(frame_seq).await
     }
 
@@ -194,6 +198,7 @@ async fn preempt_reset_linearizes_at_submit_and_preserves_post_preempt_enqueue()
     let stop_release = Arc::new(Notify::new());
     let dev = Arc::new(BlockingStopDevice {
         inner: Arc::new(raw_node),
+        second_image_read: Notify::new(),
         arm_block: AtomicBool::new(true),
         stop_entered: Arc::clone(&stop_entered),
         stop_release: Arc::clone(&stop_release),
@@ -347,6 +352,7 @@ async fn steer_during_finish_terminal_emergency_stop_is_rejected_not_silently_dr
     let stop_release = Arc::new(Notify::new());
     let dev = Arc::new(BlockingStopDevice {
         inner: Arc::new(raw_node),
+        second_image_read: Notify::new(),
         arm_block: AtomicBool::new(true),
         stop_entered: Arc::clone(&stop_entered),
         stop_release: Arc::clone(&stop_release),
@@ -537,5 +543,153 @@ async fn steer_amend_during_post_action_coalesce_preserves_newly_captured_frame(
         count_images(&captured[1]),
         2,
         "Turn 2 must attach BOTH frame_1 and post-action frame_2"
+    );
+}
+
+// E2E-14/21. Hold the only blocking worker until Shift is released. Reading
+// the second frame and queueing the decode happen in the same async poll.
+#[test]
+fn urgent_steer_interrupts_queued_pixel_comparison_without_losing_frame() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    for mode in [SteerMode::SteerAmend, SteerMode::PreemptReset] {
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), interrupt_comparison(mode))
+                .await
+                .unwrap();
+        });
+    }
+}
+
+#[derive(Default)]
+struct ShiftDriver {
+    pressed: Notify,
+    released: Notify,
+}
+
+#[async_trait]
+impl ActionDriver for ShiftDriver {
+    async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError> {
+        match op {
+            AtomOp::KeyDown { .. } => self.pressed.notify_one(),
+            AtomOp::KeyUp { .. } => self.released.notify_one(),
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+fn tagged_png(seq: u64) -> CapturedFrame {
+    let mut frame = synthetic_frame(seq, 0);
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 640, 400);
+    encoder
+        .add_text_chunk("frame".into(), seq.to_string())
+        .unwrap();
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&vec![0; 640 * 400])
+        .unwrap();
+    frame.image = Some(EncodedFrameImage {
+        mime_type: "image/png",
+        bytes: bytes.into(),
+    });
+    frame
+}
+
+async fn interrupt_comparison(mode: SteerMode) {
+    let driver = Arc::new(ShiftDriver::default());
+    let (node, slot) = LocalDeviceNode::new(Arc::new(StaticScanner::default()), driver.clone());
+    let dev = Arc::new(BlockingStopDevice {
+        inner: Arc::new(node),
+        second_image_read: Notify::new(),
+        arm_block: AtomicBool::new(false),
+        stop_entered: Arc::default(),
+        stop_release: Arc::default(),
+    });
+    slot.publish_captured(tagged_png(1));
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let first = !all_message_texts(&body)
+                    .iter()
+                    .any(|s| s.contains("new goal"));
+                requests.send(body).unwrap();
+                let content = if first {
+                    r#"{"op":"key_down","key":"shift"}"#
+                } else {
+                    r#"{"done":true,"summary":"saw frame 2"}"#
+                };
+                Sse::new(tokio_stream::iter(
+                    sse_turn_events(content)
+                        .into_iter()
+                        .map(Ok::<_, Infallible>),
+                ))
+            }
+        }),
+    );
+    let (url, _server) = spawn_router(app).await.unwrap();
+    let transport = OpenAiCompatibleTransport::new(model_cfg(format!("{url}/v1"))).unwrap();
+    let brain = Arc::new(SessionBrain::new(
+        "queued",
+        DeployMode::Local,
+        dev.clone(),
+        Arc::new(transport),
+    ));
+    let (tx, mut events) = mpsc::channel(64);
+    let (_cancel, rx) = watch::channel(false);
+    let request: TaskRequest =
+        serde_json::from_value(json!({"goal":"hold Shift","timeout_ms":3000})).unwrap();
+    let session = brain.clone();
+    let task = tokio::spawn(async move { session.run_task(request, tx, rx).await });
+    driver.pressed.notified().await;
+    let (resume, wait) = std::sync::mpsc::channel::<()>();
+    let worker = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(2)));
+    slot.publish_captured(tagged_png(2));
+    dev.second_image_read.notified().await;
+    let start = std::time::Instant::now();
+    brain
+        .steer(SteerRequest {
+            mode,
+            instruction: "new goal".into(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(50), driver.released.notified())
+        .await
+        .expect("urgent steer must release Shift before decoding");
+    assert!(start.elapsed() < Duration::from_millis(50));
+    resume.send(()).unwrap();
+    worker.await.unwrap().unwrap();
+    task.await.unwrap();
+    let mut frames = Vec::new();
+    let mut terminal = None;
+    while let Some(event) = events.recv().await {
+        if let SseEvent::FrameDelta { frame_seq, .. } = event {
+            frames.push(frame_seq);
+        }
+        if event.is_terminal() {
+            terminal = Some(event);
+        }
+    }
+    assert!(matches!(terminal, Some(SseEvent::TaskCompleted { .. })));
+    assert_eq!(frames, [1, 2]);
+    let first = received.recv().await.unwrap();
+    let second = received.recv().await.unwrap();
+    assert_eq!(count_images(&first), 1);
+    assert_eq!(
+        count_images(&second),
+        if mode == SteerMode::SteerAmend { 2 } else { 1 }
+    );
+    assert!(
+        all_message_texts(&second)
+            .iter()
+            .any(|s| s.contains("new goal"))
     );
 }
