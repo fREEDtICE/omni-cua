@@ -238,6 +238,28 @@ async fn native_json_returns_arguments_and_exact_execution_receipts() {
 }
 
 #[tokio::test]
+async fn e2e_14_decision_seals_native_tools_before_trailing_input() {
+    let dev = MockRemoteDevice::new();
+    let stop = reply(call(
+        "stop",
+        "report_stagnation",
+        json!({"reason":"blocked"}),
+    ));
+    let write = reply(call("late", "text_input", json!({"text":"late"})));
+    let bad = stop.replace("data: [DONE]\n\n", &write);
+    let (out, requests) = run(dev.clone(), "inspect", vec![bad], true, "deepseek").await;
+    let events = assert_terminal(&out, "task_failed");
+    assert!(
+        events.last().unwrap()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous tool response")
+    );
+    assert!(dev.received.lock().unwrap().is_empty());
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
 async fn native_rejects_stale_claim_and_corrects_bad_parameters_without_input() {
     let dev = MockRemoteDevice::new();
     let (out, requests) = run_with_check(

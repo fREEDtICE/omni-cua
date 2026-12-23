@@ -19,6 +19,7 @@ type Turn = (Value, oneshot::Sender<String>);
 
 #[derive(Clone)]
 pub(super) struct Fault {
+    pub(super) extra_delta: Option<&'static str>,
     pub(super) model_tail_delay: Duration,
     pub(super) delay: &'static str,
     pub(super) stop_error: Option<StatusCode>,
@@ -29,6 +30,7 @@ pub(super) struct Fault {
 impl Default for Fault {
     fn default() -> Self {
         Self {
+            extra_delta: None,
             model_tail_delay: Duration::ZERO,
             delay: "",
             stop_error: None,
@@ -71,6 +73,7 @@ impl Session {
         options: Value,
     ) -> Self {
         let tail = fault.model_tail_delay;
+        let extra = fault.extra_delta;
         let node_router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let fault = fault.clone();
             async move {
@@ -105,8 +108,11 @@ impl Session {
                     tx.send((body, reply)).unwrap();
                     let data = rx.await.unwrap_or_default();
                     use tokio_stream::StreamExt;
-                    let events =
-                        tokio_stream::iter(openai_sse_events(&data, 1000).into_iter().enumerate());
+                    let mut events = openai_sse_events(&data, 1000);
+                    if let Some(content) = extra {
+                        events.insert(1, openai_sse_events(content, 0).remove(0));
+                    }
+                    let events = tokio_stream::iter(events.into_iter().enumerate());
                     Sse::new(events.then(move |(i, event)| async move {
                         if i == 2 && !tail.is_zero() {
                             tokio::time::sleep(tail).await;

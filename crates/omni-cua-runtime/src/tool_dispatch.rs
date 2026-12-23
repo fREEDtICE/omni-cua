@@ -5,7 +5,7 @@ use crate::frame_wait::wait_cancelled;
 use crate::steer::wait_urgent_steer;
 use crate::task_context::TurnPerfAcc;
 use crate::turn_runner::{
-    StreamHandle, TurnExecFlags, TurnOutcome, TurnRuntime, handle_action_batch_event,
+    StreamHandle, TurnDecision, TurnExecFlags, TurnOutcome, TurnRuntime, handle_action_batch_event,
 };
 use omni_cua_model::ToolCall;
 use omni_cua_protocol::{AtomErrorCode, ScanRequest};
@@ -202,7 +202,7 @@ pub(crate) async fn dispatch(
     stream: &mut StreamHandle,
     perf: &mut TurnPerfAcc,
     proposal: &crate::completion::Proposal,
-) -> Result<Option<Option<String>>, TurnOutcome> {
+) -> Result<(), TurnOutcome> {
     let plans = group
         .calls
         .iter()
@@ -241,7 +241,7 @@ pub(crate) async fn dispatch(
                 rt,
                 vec![json!({"ok":false,"executed":false,"error":message}); group.calls.len()],
             );
-            return Ok(None);
+            return Ok(());
         }
     };
     let update = if operations.iter().any(|op| matches!(op, Operation::Screen)) {
@@ -258,18 +258,17 @@ pub(crate) async fn dispatch(
     for op in operations {
         match op {
             Operation::Stagnated(reason) => {
-                perf.done = true;
                 group.record(rt, vec![json!({"ok":true,"status":"stagnated"})]);
-                flags.stagnated = Some(reason);
-                return Ok(None);
+                flags.decision = Some(TurnDecision::Stagnated(reason));
+                return Ok(());
             }
             Operation::Complete(claim) => {
-                perf.done = true;
                 group.record(
                     rt,
                     vec![json!({"ok":true,"status":"submitted","frame_seq":claim.frame_seq})],
                 );
-                return Ok(Some(Some(claim.summary)));
+                flags.decision = Some(TurnDecision::Complete(Some(claim.summary)));
+                return Ok(());
             }
             Operation::Command(Plan::Batch { atoms, scan: None }) => {
                 perf.note_action_batch();
@@ -334,5 +333,5 @@ pub(crate) async fn dispatch(
     if let Some(screen) = update {
         rt.deliver_screen(screen).await?;
     }
-    Ok(None)
+    Ok(())
 }
