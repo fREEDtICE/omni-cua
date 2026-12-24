@@ -43,12 +43,11 @@
 
 ## 3. 改动前与完成前检查
 
-- **改动前**：按索引读对应文档，并对照 `.agents/skills/omni-cua-pr-gate/SKILL.md` Step 0 自检高危面。
 - **开发循环中（T0/T1 快速增量回归）**：
   ```bash
   bash scripts/verify-fast.sh
   ```
-- **编码完成与推 PR 前（T2 全量机械门禁，必须零 Warning 退出码 0）**：
+- **编码完成与提交 PR 前**：均须通过 T2 全量门禁（零警告，退出码为 `0`）。准备提交 PR 时，先对照 `.agents/skills/omni-cua-pr-gate/SKILL.md` Step 0 自检高危面。
   ```bash
   bash scripts/verify-all.sh
   ```
