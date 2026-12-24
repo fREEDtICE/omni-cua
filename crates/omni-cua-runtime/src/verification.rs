@@ -312,14 +312,13 @@ pub(crate) async fn verify(
                 _=wait_urgent_steer(urgent,hub)=>return Err("goal changed during verification"),
                 value=lookup=>value
             };
-            let live = ctx.completion.verification_image(seq).map(|img| (seq, img));
             request.messages.push(ModelMessage {
                 role: "assistant".into(),
                 content: line.clone(),
                 image: None,
             });
             let cap = ctx.context_config.max_context_images;
-            let reply = crate::archive::reply(result, live, cap);
+            let reply = crate::archive::reply(result, proposal, &ctx.completion, cap);
             if let Some(max) = cap
                 && reply.len() == 2
             {

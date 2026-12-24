@@ -16,6 +16,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 mod corrections;
 mod memory;
+mod semantics;
 
 type Feed = mpsc::Sender<Result<Event, Infallible>>;
 struct Session {
@@ -52,7 +53,15 @@ impl Session {
         Self::configured(device, context, &[]).await
     }
 
-    async fn configured(device: MockRemoteDevice, context: Value, env: &[(&str, &str)]) -> Self {
+    async fn configured(
+        mut device: MockRemoteDevice,
+        context: Value,
+        env: &[(&str, &str)],
+    ) -> Self {
+        // Pixel coordinates require a decodable frame, not the mock's placeholder JPEG.
+        device
+            .png_frame
+            .get_or_insert(|_| grayscale(&vec![255; 640 * 400]));
         let (node, nh) = spawn_http_router(build_external_device_router(device.clone())).await;
         let (tx, requests) = mpsc::channel(8);
         let model = Router::new().route(
@@ -69,7 +78,7 @@ impl Session {
         let (upstream, mh) = spawn_http_router(model).await;
         let (api, runtime) = spawn_with_env(None, env);
         let mut model = json!({"provider":"openai_compatible","model":"vision","base_url":format!("{upstream}/v1"),
-            "coord_space":"normalized_1000","image_max_long_edge":640,"stream":true,"playbook":true});
+            "coord_space":"pixel_resized","image_max_long_edge":640,"stream":true,"playbook":true});
         model
             .as_object_mut()
             .unwrap()
@@ -250,7 +259,7 @@ async fn live_deepseek_playbook_read_and_verify() {
     let session:Value=client.post(format!("{api}/v1/sessions")).json(&json!({
         "remote_node_url":node,
         "model":{"provider":"deepseek","model":"deepseek-flash","base_url":"https://api.deepseek.com/v1",
-            "coord_space":"normalized_1000","image_max_long_edge":640,"stream":true,"playbook":true,
+            "coord_space":"pixel_resized","image_max_long_edge":640,"stream":true,"playbook":true,
             "api_key_env":"DEEPSEEK_API_KEY"}
     })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let id = session["session_id"].as_str().unwrap();
@@ -450,7 +459,7 @@ async fn e2e_08_corrections_share_a_task_budget_and_exclude_transport_and_safety
 async fn e2e_08_unterminated_or_invalid_line_never_authorizes_the_tail() {
     for text in [
         "#type \"missing LF\"",
-        "explanation\n#click 500 500\n",
+        "explanation\n#click 320 200\n",
         "#click 1001 200\n#type \"later\"\n",
         "#hotkey shift+shift\n#type \"later\"\n",
         "#down left\n#type \"later\"\n",
@@ -564,7 +573,7 @@ async fn e2e_13_stop_drops_queued_inputs_during_a_gesture() {
     let mut session = Session::start(MockRemoteDevice::with_block_atoms(true)).await;
     let response = session.task().await;
     let (_, feed) = session.next().await;
-    send(&feed, "#drag 250 100 750 900 500\n#type \"later\"\n").await;
+    send(&feed, "#drag 160 40 480 360 500\n#type \"later\"\n").await;
     timeout(
         Duration::from_secs(3),
         session.device.atom_started.notified(),
@@ -652,7 +661,7 @@ async fn e2e_14_queries_and_launch_force_reobservation_and_block_stale_writes() 
     let mut session = Session::start(dev).await;
     let mut response = session.task().await;
     let (_, feed) = session.next().await;
-    send(&feed, "#findapps \"paper\"\n#click 500 500\n").await;
+    send(&feed, "#findapps \"paper\"\n#click 320 200\n").await;
     let (next, launch) = session.next().await;
     assert!(
         session
@@ -723,7 +732,7 @@ async fn e2e_14_same_turn_claim_is_deferred_and_verifier_cannot_act() {
     );
     finish(
         &verifier,
-        "#click 500 500\n#verify 2 verified \"passed\"\n#end",
+        "#click 320 200\n#verify 2 verified \"passed\"\n#end",
     )
     .await;
     bytes.extend(response.bytes().await.unwrap());
@@ -738,9 +747,10 @@ async fn e2e_12_rejects_conflicting_protocols_before_connecting() {
         ("native_tools", json!(true)),
         ("stream", json!(false)),
         ("coord_space", json!("normalized_1")),
+        ("coord_space", json!("normalized_1000")),
     ] {
         let mut model = json!({"provider":"openai_compatible","model":"vision","base_url":"http://127.0.0.1:1/v1",
-            "coord_space":"normalized_1000","image_max_long_edge":640,"stream":true,"playbook":true});
+            "coord_space":"pixel_resized","image_max_long_edge":640,"stream":true,"playbook":true});
         model[field] = value;
         let result = reqwest::Client::new()
             .post(format!("{api}/v1/sessions"))
@@ -762,7 +772,7 @@ async fn e2e_16_commands_expand_into_balanced_device_batches() {
     let (_, feed) = session.next().await;
     send(
         &feed,
-        "#doubleclick 250 500\n#hotkey primary+a\n#drag 250 500 750 500 600\n",
+        "#doubleclick 160 200\n#hotkey primary+a\n#drag 160 200 480 200 600\n",
     )
     .await;
     let mut bytes = vec![];
@@ -879,7 +889,7 @@ async fn e2e_07_look_discards_stale_input_but_preserves_received_usage() {
     let response = session.task().await;
     let (_, feed) = session.next().await;
     let chunk = json!({
-        "choices":[{"index":0,"delta":{"content":"#move 500 500\n#look\n#click 500 500\n"}}],
+        "choices":[{"index":0,"delta":{"content":"#move 320 200\n#look\n#click 320 200\n"}}],
         "usage":{"prompt_tokens":1024,"prompt_cache_hit_tokens":800,"completion_tokens":18}
     });
     feed.send(Ok(Event::default().data(chunk.to_string())))

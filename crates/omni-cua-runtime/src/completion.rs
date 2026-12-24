@@ -4,7 +4,7 @@ use crate::device_node::FrameReceiver;
 use crate::frame_wait::{wait_cancelled, wait_disconnected};
 use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
 use crate::task_context::TaskContext;
-use omni_cua_model::{ModelImage, ModelMessage};
+use omni_cua_model::{ModelImage, ModelTurnRequest};
 use omni_cua_protocol::{AtomOp, AtomReceipt, FramePacket};
 use std::sync::Arc;
 
@@ -14,6 +14,8 @@ pub(crate) const STALE_OBSERVATION: &str = "stale post-action observation at com
 pub(crate) struct Proposal {
     pub(crate) revision: u64,
     pub(crate) image: Option<u64>,
+    /// Pinned to the outgoing turn, even if a new frame arrives during streaming.
+    pub(crate) screenshot_size: (u32, u32),
     observed: Option<u64>,
     image_expected: bool,
 }
@@ -198,8 +200,8 @@ impl Completion {
         true
     }
 
-    pub(crate) fn snapshot(&self, messages: &[ModelMessage]) -> Proposal {
-        let last_image = messages.iter().rev().find_map(|m| m.image.as_ref());
+    pub(crate) fn snapshot(&self, request: &ModelTurnRequest) -> Proposal {
+        let last_image = request.messages.iter().rev().find_map(|m| m.image.as_ref());
         let frame_image = self.presented.as_ref().and_then(|f| f.image.as_ref());
         let image = self.presented.as_ref().and_then(|frame| {
             Arc::ptr_eq(&frame_image?.bytes, &last_image?.bytes).then_some(frame.seq)
@@ -207,6 +209,7 @@ impl Completion {
         Proposal {
             revision: self.revision,
             image,
+            screenshot_size: (request.resized_width, request.resized_height),
             observed: self.presented.as_ref().map(|f| f.seq),
             image_expected: frame_image.is_some() || last_image.is_some(),
         }
