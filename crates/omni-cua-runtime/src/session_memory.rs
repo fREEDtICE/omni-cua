@@ -144,15 +144,17 @@ impl WorkingMemory {
     pub(crate) fn ensure_session(
         &mut self,
         coord_space: CoordSpace,
-        native: bool,
+        format: omni_cua_model::ActionFormat,
         initial_profile: &DeviceProfile,
         mode: ContextMode,
     ) -> Result<&mut AppendOnlySession, PrefixError> {
         if self.session.is_none() {
-            let prompt = if native {
-                crate::tool_schema::SYSTEM.to_string()
-            } else {
-                default_system_prompt(coord_space)
+            use omni_cua_model::ActionFormat;
+            let native = format == ActionFormat::Native;
+            let prompt = match format {
+                ActionFormat::Native => crate::tool_schema::SYSTEM.to_string(),
+                ActionFormat::Playbook => crate::playbook::SYSTEM.to_string(),
+                ActionFormat::Json => default_system_prompt(coord_space),
             };
             self.session = Some(AppendOnlySession::build(&prompt, initial_profile, native)?);
         } else if mode == ContextMode::Fresh {
@@ -286,6 +288,7 @@ impl WorkingMemory {
     pub(crate) fn prepare_turn_messages(
         &mut self,
         cfg: ContextConfig,
+        pin_after: Option<u64>,
     ) -> Result<(Vec<ModelMessage>, Option<CompactionReport>), CompactionError> {
         let before_tokens = self.estimate_prompt_tokens();
         let mut dropped_images = 0usize;
@@ -332,7 +335,7 @@ impl WorkingMemory {
                 // Level 2: deterministic structured ledger folding if still at/above watermark.
                 let after_l1 = self.estimate_prompt_tokens();
                 if after_l1 >= high_watermark || after_l1 > window_u64 {
-                    let folded = self.fold_history_into_ledger(target_tokens);
+                    let folded = self.fold_history_into_ledger(target_tokens, pin_after);
                     if folded > 0 {
                         folded_entries = folded_entries.saturating_add(folded);
                         self.usage_anchor = None;
@@ -432,7 +435,7 @@ impl WorkingMemory {
         actually_dropped
     }
 
-    fn fold_history_into_ledger(&mut self, target_tokens: u64) -> usize {
+    fn fold_history_into_ledger(&mut self, target_tokens: u64, pin_after: Option<u64>) -> usize {
         let Some(session) = self.session.as_mut() else {
             return 0;
         };
@@ -462,7 +465,7 @@ impl WorkingMemory {
             }
         }
         for (idx, e) in entries.iter().enumerate() {
-            if self.turn_images.contains_key(&e.seq) {
+            if self.turn_images.contains_key(&e.seq) || pin_after.is_some_and(|seq| e.seq > seq) {
                 pinned_indices.insert(idx);
             }
         }

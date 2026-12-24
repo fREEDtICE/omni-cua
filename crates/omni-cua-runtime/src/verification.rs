@@ -112,18 +112,32 @@ struct Report {
     observation: String,
 }
 
+const REPORT: &str = " Output only #verify FRAME_SEQ VERDICT \"observation\" then a real newline then #end. Output exactly two lines. VERDICT is verified, unmet or unknown. Use JSON string escaping.";
+
 fn parse(events: Vec<ModelEvent>, seq: u64) -> Check {
-    let [ModelEvent::ToolCalls { calls, .. }] = events.as_slice() else {
-        return Err("missing isolated verification");
+    let invalid = "invalid verification report";
+    let report = match events.as_slice() {
+        [ModelEvent::ToolCalls { calls, .. }] => {
+            let [call] = calls.as_slice() else {
+                return Err("expected one verification report");
+            };
+            if call.name != "report_verification" {
+                return Err("verifier cannot take actions");
+            }
+            serde_json::from_str::<Report>(&call.arguments).map_err(|_| invalid)?
+        }
+        [ModelEvent::CommandLine(line)] => {
+            let raw = line.strip_prefix("#verify ").ok_or(invalid)?;
+            let (frame, raw) = raw.split_once(' ').ok_or(invalid)?;
+            let (verdict, text) = raw.split_once(' ').ok_or(invalid)?;
+            Report {
+                frame_seq: frame.parse().map_err(|_| invalid)?,
+                verdict: verdict.into(),
+                observation: crate::playbook::quoted(text).map_err(|_| invalid)?,
+            }
+        }
+        _ => return Err("missing isolated verification"),
     };
-    let [call] = calls.as_slice() else {
-        return Err("expected one verification report");
-    };
-    if call.name != "report_verification" {
-        return Err("verifier cannot take actions");
-    }
-    let report: Report =
-        serde_json::from_str(&call.arguments).map_err(|_| "invalid verification report")?;
     if report.frame_seq != seq || report.observation.trim().is_empty() {
         return Err("unbound verification report");
     }
@@ -134,7 +148,11 @@ fn parse(events: Vec<ModelEvent>, seq: u64) -> Check {
     }
 }
 
-fn request(rt: &mut TurnRuntime<'_, '_>, seq: u64) -> Result<ModelTurnRequest, &'static str> {
+fn request(
+    rt: &mut TurnRuntime<'_, '_>,
+    seq: u64,
+    playbook: bool,
+) -> Result<ModelTurnRequest, &'static str> {
     let image = rt
         .ctx
         .completion
@@ -149,10 +167,12 @@ fn request(rt: &mut TurnRuntime<'_, '_>, seq: u64) -> Result<ModelTurnRequest, &
     facts["frame_seq"] = json!(seq);
     facts["observation_status"] = json!(rt.ctx.completion.observation_status);
     facts["display_id"] = json!(rt.ctx.active_display_id);
-    let prefix=json!({"system_prompt":CHECK,"initial_device_profile":{"access":"read_only"},"coordinates":"normalized 0..1",
+    let prefix=if playbook {
+        json!({"system_prompt":format!("{CHECK}{REPORT}"),"initial_device_profile":{"access":"read_only"}})
+    } else { json!({"system_prompt":CHECK,"initial_device_profile":{"access":"read_only"},"coordinates":"normalized 0..1",
         "tools":[{"type":"function","function":{"name":"report_verification","description":"Return the decision and concrete observable evidence.",
           "parameters":{"type":"object","properties":{"frame_seq":{"type":"integer"},"verdict":{"type":"string","enum":["verified","unmet","unknown"]},"observation":{"type":"string"}},
-          "required":["frame_seq","verdict","observation"],"additionalProperties":false}}}]}).to_string();
+          "required":["frame_seq","verdict","observation"],"additionalProperties":false}}}]}) }.to_string();
     let text = facts.to_string();
     if let Some(window) = rt.ctx.context_config.context_window
         && (prefix.len() + text.len()).div_ceil(3) + 1024 > window as usize
@@ -183,7 +203,11 @@ pub(crate) async fn verify(
     let seq = proposal
         .image
         .ok_or("missing current image for independent verification")?;
-    let request = request(rt, seq)?;
+    let request = request(
+        rt,
+        seq,
+        transport.action_format() == omni_cua_model::ActionFormat::Playbook,
+    )?;
     let ctx = &mut *rt.ctx;
     ctx.turn_count += 1;
     let dir = ctx.diagnostics.as_ref().map(|d| d.turn(ctx.turn_count));

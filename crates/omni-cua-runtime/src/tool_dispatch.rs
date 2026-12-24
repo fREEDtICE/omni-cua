@@ -2,12 +2,13 @@
 //! the existing turn runner. A call and all its replies occupy one memory entry.
 use crate::commands::{self, Observation, Plan};
 use crate::frame_wait::{wait_cancelled, wait_disconnected};
+use crate::playbook::Correction;
 use crate::steer::wait_urgent_steer;
 use crate::task_context::TurnPerfAcc;
 use crate::turn_runner::{
     StreamHandle, TurnDecision, TurnExecFlags, TurnOutcome, TurnRuntime, handle_action_batch_event,
 };
-use omni_cua_model::ToolCall;
+use omni_cua_model::{ModelEvent, ToolCall};
 use omni_cua_protocol::{AtomErrorCode, ScanRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,16 +17,104 @@ use serde_json::{Value, json};
 pub(crate) struct Limits {
     reads: u32,
     invalid: u32,
+    pub(crate) corrections: u8,
+    pub(crate) correction_after: Option<u64>,
 }
 
-pub(crate) struct Group {
-    pub calls: Vec<ToolCall>,
-    pub content: String,
-    pub reasoning: String,
+struct PlanError {
+    message: &'static str,
+    correctable: bool,
+}
+
+impl From<&'static str> for PlanError {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            correctable: false,
+        }
+    }
+}
+
+struct Group {
+    calls: Vec<ToolCall>,
+    source: Source,
+}
+
+enum Source {
+    Native { content: String, reasoning: String },
+    Playbook(String),
 }
 
 impl Group {
+    fn plans(
+        &self,
+        rt: &TurnRuntime<'_, '_>,
+        image: Option<u64>,
+    ) -> Result<Vec<Operation>, PlanError> {
+        let plans = self
+            .calls
+            .iter()
+            .map(|call| prepare(call, rt, image))
+            .collect::<Result<Vec<_>, _>>()?;
+        if plans.len() > 1
+            && plans.iter().any(|p| {
+                matches!(
+                    p,
+                    Operation::Stagnated(_)
+                        | Operation::Complete(_)
+                        | Operation::Command(Plan::Batch { scan: None, .. })
+                )
+            })
+        {
+            return Err("issue one action batch or one completion request per turn".into());
+        }
+        Ok(plans)
+    }
+
+    async fn reject(
+        &self,
+        error: PlanError,
+        rt: &mut TurnRuntime<'_, '_>,
+        flags: &mut TurnExecFlags,
+    ) -> Result<(), TurnOutcome> {
+        let reason = if let Source::Playbook(line) = &self.source {
+            if error.correctable {
+                flags.decision = Some(TurnDecision::Correct(Correction::invalid(line)));
+                return Ok(());
+            }
+            error.message
+        } else {
+            rt.ctx.tools.invalid += 1;
+            if rt.ctx.tools.invalid <= 3 {
+                flags.actions_executed = true;
+                self.record(
+                    rt,
+                    vec![
+                        json!({"ok":false,"executed":false,"error":error.message});
+                        self.calls.len()
+                    ],
+                );
+                return Ok(());
+            }
+            "invalid tool call budget exhausted"
+        };
+        rt.ctx
+            .fail_and_emit(AtomErrorCode::InternalError, reason)
+            .await;
+        Err(TurnOutcome::Terminated)
+    }
+
     fn record(&self, rt: &mut TurnRuntime<'_, '_>, results: Vec<Value>) {
+        let (content, reasoning) = match &self.source {
+            Source::Native { content, reasoning } => (content, reasoning),
+            Source::Playbook(line) => {
+                let memory = rt.mem.working_mut();
+                memory.append_turn("assistant", format!("{line}\n"));
+                memory.append_turn("user", format!("command_result: {}", json!(results)));
+                rt.mem.sync_status();
+                return;
+            }
+        };
         let calls = self
             .calls
             .iter()
@@ -34,9 +123,9 @@ impl Group {
         "function":{"name":call.name,"arguments":call.arguments}})
             })
             .collect::<Vec<_>>();
-        let mut assistant = json!({"role":"assistant","content":self.content,"tool_calls":calls});
-        if !self.reasoning.is_empty() {
-            assistant["reasoning_content"] = json!(self.reasoning);
+        let mut assistant = json!({"role":"assistant","content":content,"tool_calls":calls});
+        if !reasoning.is_empty() {
+            assistant["reasoning_content"] = json!(reasoning);
         }
         let mut group = vec![assistant];
         for (call, result) in self.calls.iter().zip(results) {
@@ -68,7 +157,7 @@ fn prepare(
     call: &ToolCall,
     rt: &TurnRuntime<'_, '_>,
     image: Option<u64>,
-) -> Result<Operation, &'static str> {
+) -> Result<Operation, PlanError> {
     let mut args: Value = commands::arguments(&call.arguments)?;
     let fields = args.as_object().ok_or("expected object")?;
     match call.name.as_str() {
@@ -91,17 +180,19 @@ fn prepare(
             let claim: Claim =
                 serde_json::from_value(args).map_err(|_| "invalid completion proposal")?;
             if claim.summary.trim().is_empty() || Some(claim.frame_seq) != image {
-                return Err("completion requires the latest delivered image reference and summary");
+                return Err(
+                    "completion requires the latest delivered image reference and summary".into(),
+                );
             }
             Ok(Operation::Complete(claim))
         }
         _ => {
             if call.name == "draw_path" && args["duration_ms"] == 0 {
-                return Err("use a paced gesture");
+                return Err("use a paced gesture".into());
             }
             if call.name == "draw_path" && args.get("circle").is_some() {
                 if args.get("viewport").is_some() {
-                    return Err("viewport is supplied by the current image");
+                    return Err("viewport is supplied by the current image".into());
                 }
                 let size = rt
                     .ctx
@@ -110,7 +201,14 @@ fn prepare(
                     .ok_or("missing valid viewport for gesture")?;
                 args["viewport"] = json!(size);
             }
-            let plan = commands::compile(&call.name, args)?.0;
+            // Only syntax/argument errors qualify. Never convert a rejected
+            // open target, missing viewport or execution safeguard into a retry.
+            let plan = commands::compile(&call.name, args)
+                .map_err(|message| PlanError {
+                    message,
+                    correctable: matches!(call.name.as_str(), "press_key" | "key_combo" | "drag"),
+                })?
+                .0;
             if let Plan::Batch { atoms, scan: None } = &plan {
                 commands::validate_execution(atoms)?;
                 if image.is_none()
@@ -123,7 +221,7 @@ fn prepare(
                         )
                     })
                 {
-                    return Err("no delivered screenshot for pointer action");
+                    return Err("no delivered screenshot for pointer action".into());
                 }
             }
             Ok(Operation::Command(plan))
@@ -198,7 +296,7 @@ pub(crate) async fn query<T>(
 }
 
 pub(crate) async fn dispatch(
-    group: Group,
+    event: ModelEvent,
     max_steps: u32,
     flags: &mut TurnExecFlags,
     rt: &mut TurnRuntime<'_, '_>,
@@ -206,46 +304,40 @@ pub(crate) async fn dispatch(
     perf: &mut TurnPerfAcc,
     proposal: &crate::completion::Proposal,
 ) -> Result<(), TurnOutcome> {
-    let plans = group
-        .calls
-        .iter()
-        .map(|call| prepare(call, rt, proposal.image))
-        .collect::<Result<Vec<_>, _>>()
-        .and_then(|plans| {
-            if plans.len() > 1
-                && plans.iter().any(|p| {
-                    matches!(
-                        p,
-                        Operation::Stagnated(_)
-                            | Operation::Complete(_)
-                            | Operation::Command(Plan::Batch { scan: None, .. })
-                    )
-                })
-            {
-                return Err("issue one action batch or one completion request per turn");
+    if flags.actions_executed && matches!(&event,ModelEvent::CommandLine(line) if line=="#look") {
+        flags.observe = true;
+        return Ok(());
+    }
+    let group = match event {
+        ModelEvent::CommandLine(line) => {
+            let Ok(call) = crate::playbook::command(&line, proposal.image) else {
+                flags.decision = Some(TurnDecision::Correct(Correction::invalid(&line)));
+                return Ok(());
+            };
+            Group {
+                calls: vec![call],
+                source: Source::Playbook(line),
             }
-            Ok(plans)
-        });
-    let operations = match plans {
-        Ok(ops) => ops,
-        Err(message) => {
-            rt.ctx.tools.invalid += 1;
-            if rt.ctx.tools.invalid > 3 {
-                rt.ctx
-                    .fail_and_emit(
-                        AtomErrorCode::InternalError,
-                        "invalid tool call budget exhausted",
-                    )
-                    .await;
-                return Err(TurnOutcome::Terminated);
-            }
-            flags.actions_executed = true;
-            group.record(
-                rt,
-                vec![json!({"ok":false,"executed":false,"error":message}); group.calls.len()],
-            );
-            return Ok(());
         }
+        ModelEvent::ToolCalls {
+            calls,
+            content,
+            reasoning,
+        } => Group {
+            calls,
+            source: Source::Native { content, reasoning },
+        },
+        _ => {
+            rt.ctx
+                .fail_and_emit(AtomErrorCode::InternalError, "expected a command")
+                .await;
+            return Err(TurnOutcome::Terminated);
+        }
+    };
+    let playbook = matches!(group.source, Source::Playbook(_));
+    let operations = match group.plans(rt, proposal.image) {
+        Ok(ops) => ops,
+        Err(error) => return group.reject(error, rt, flags).await,
     };
     let update = if operations.iter().any(|op| matches!(op, Operation::Screen)) {
         rt.newer_screen(proposal.image).await?
@@ -295,9 +387,14 @@ pub(crate) async fn dispatch(
                     return Err(outcome);
                 }
                 let ok = !feedback.iter().any(|s| s.starts_with("action_error"));
+                if playbook && ok && !rt.ctx.req.dry_run {
+                    flags.playbook_executed += 1;
+                }
+                flags.observe = playbook && (!ok || flags.has_os_open);
                 results.push(json!({"ok":ok,"step":rt.ctx.total_steps,"dry_run":rt.ctx.req.dry_run,"feedback":feedback}));
             }
             query => {
+                flags.observe = playbook;
                 rt.ctx.tools.reads += 1;
                 if rt.ctx.tools.reads > 32 {
                     rt.ctx

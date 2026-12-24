@@ -642,10 +642,10 @@ impl SessionBrain {
         };
         ctx.active_display_id = scan.profile.display.id.clone();
 
-        let native = self.transport.native_tools();
+        let format = self.transport.action_format();
         if let Err(err) = memory.ensure_session(
             self.transport.config().coord_space,
-            native,
+            format,
             &scan.profile,
             ctx.req.context_mode,
         ) {
@@ -690,13 +690,13 @@ impl SessionBrain {
             return None;
         }
 
-        let goal = if native {
+        let goal = if format != omni_cua_model::ActionFormat::Json {
             ctx.req.goal.as_str()
         } else {
             ctx.req.goal.trim()
         };
         memory.append_turn("user", format!("goal: {goal}"));
-        if native {
+        if format != omni_cua_model::ActionFormat::Json {
             memory.append_turn(
                 "user",
                 format!(

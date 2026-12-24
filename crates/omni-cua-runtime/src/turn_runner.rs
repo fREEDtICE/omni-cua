@@ -3,6 +3,7 @@
 
 use crate::device_node::FrameReceiver;
 use crate::frame_wait::{snapshot_latest_frame_seq, wait_cancelled, wait_disconnected};
+use crate::playbook::Correction;
 use crate::session_memory::WorkingMemoryGuard;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, DoneRelayOutcome, resolve_done_or_relay, wait_urgent_steer};
@@ -12,7 +13,7 @@ use crate::task_context::{
 };
 use omni_cua_capture::EncodedFrameImage;
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::{ModelEvent, ModelTransport};
+use omni_cua_model::{ActionFormat, ModelEvent, ModelTransport};
 use omni_cua_protocol::{AtomErrorCode, AtomOp, FramePacket, OpenTarget, SseEvent};
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,6 +25,9 @@ pub(crate) type StreamHandle =
 #[derive(Default)]
 pub(crate) struct TurnExecFlags {
     pub(crate) actions_executed: bool,
+    /// Successful device commands in this response, independent of task steps and atom count.
+    pub(crate) playbook_executed: u32,
+    pub(crate) observe: bool,
     pub(crate) decision: Option<TurnDecision>,
     pub(crate) has_os_open: bool,
     pub(crate) opened_app_id: Option<Option<String>>,
@@ -33,6 +37,7 @@ pub(crate) struct TurnExecFlags {
 pub(crate) enum TurnDecision {
     Complete(Option<String>),
     Stagnated(String),
+    Correct(Correction),
 }
 
 pub(crate) enum TurnOutcome {
@@ -163,13 +168,14 @@ pub(crate) async fn run_single_turn(
         rt.mem,
         rt.ctx,
         transport.config().coord_space,
-        transport.native_tools(),
+        transport.action_format() != ActionFormat::Json,
     )
     .await
     else {
         return TurnOutcome::Terminated;
     };
 
+    let correction_after = rt.ctx.tools.correction_after.take();
     rt.ctx.turn_count = rt.ctx.turn_count.saturating_add(1);
     let turn = rt.ctx.turn_count;
     let mut turn_perf = TurnPerfAcc::start(turn);
@@ -181,7 +187,7 @@ pub(crate) async fn run_single_turn(
     let mut flags = TurnExecFlags::default();
 
     loop {
-        let ev = match recv_model_event(&mut ev_rx, rt, &mut stream_handle).await {
+        let ev = match recv_model_event(&mut ev_rx, rt, &mut stream_handle, &mut flags).await {
             ModelRecvOutcome::Event(ev) => ev,
             ModelRecvOutcome::StreamClosed => break,
             ModelRecvOutcome::UrgentSteer => {
@@ -220,18 +226,9 @@ pub(crate) async fn run_single_turn(
                     return outcome;
                 }
             }
-            ModelEvent::ToolCalls {
-                calls,
-                content,
-                reasoning,
-            } => {
-                let group = crate::tool_dispatch::Group {
-                    calls,
-                    content,
-                    reasoning,
-                };
+            ModelEvent::ToolCalls { .. } | ModelEvent::CommandLine(_) => {
                 if let Err(outcome) = crate::tool_dispatch::dispatch(
-                    group,
+                    ev,
                     max_steps,
                     &mut flags,
                     rt,
@@ -244,6 +241,10 @@ pub(crate) async fn run_single_turn(
                     stream_handle.abort();
                     turn_perf.flush(rt.ctx);
                     return outcome;
+                }
+                if flags.observe {
+                    ev_rx.close();
+                    stream_handle.abort();
                 }
             }
             ModelEvent::Usage {
@@ -286,12 +287,20 @@ pub(crate) async fn run_single_turn(
                 flags.decision = Some(TurnDecision::Complete(summary));
             }
         }
-        turn_perf.done = flags.decision.is_some();
+        turn_perf.done = matches!(
+            flags.decision,
+            Some(TurnDecision::Complete(_) | TurnDecision::Stagnated(_))
+        );
     }
 
     turn_perf.flush(rt.ctx);
     if rt.ctx.terminated {
         return TurnOutcome::Terminated;
+    }
+    // Keep every committed command and receipt since the first rejected turn
+    // until the correction succeeds, even if a second correction is needed.
+    if matches!(flags.decision, Some(TurnDecision::Correct(_))) {
+        rt.ctx.tools.correction_after = correction_after.or(Some(sent_snapshot.max_seq));
     }
     finalize_turn(flags, proposal, rt, transport.as_ref()).await
 }
@@ -373,7 +382,18 @@ async fn recv_model_event(
     ev_rx: &mut mpsc::Receiver<ModelEvent>,
     rt: &mut TurnRuntime<'_, '_>,
     stream_handle: &mut StreamHandle,
+    flags: &mut TurnExecFlags,
 ) -> ModelRecvOutcome {
+    if flags.observe {
+        // The producer has been cancelled. Keep usage already delivered to
+        // the bounded channel, but never await or execute a stale record.
+        while let Ok(event) = ev_rx.try_recv() {
+            if matches!(event, ModelEvent::Usage { .. }) {
+                return ModelRecvOutcome::Event(event);
+            }
+        }
+        return ModelRecvOutcome::StreamClosed;
+    }
     let ctx = &mut *rt.ctx;
     let (urgent_rx, steer_hub) = rt.steer.split_mut();
     // Dropping the last event sender does not guarantee the transport has
@@ -384,6 +404,14 @@ async fn recv_model_event(
         }
         match (&mut *stream_handle).await {
             Ok(Ok(())) => Ok(ModelRecvOutcome::StreamClosed),
+            Ok(Err(omni_cua_model::ModelTransportError::MissingPlaybookNewline))
+                if matches!(flags.decision, None | Some(TurnDecision::Correct(_))) =>
+            {
+                flags
+                    .decision
+                    .get_or_insert(TurnDecision::Correct(Correction::MissingLf));
+                Ok(ModelRecvOutcome::StreamClosed)
+            }
             Ok(Err(err)) => Err(err.to_string()),
             Err(err) => Err(format!("model stream task failed: {err}")),
         }
@@ -430,6 +458,15 @@ async fn finalize_turn(
     transport: &dyn ModelTransport,
 ) -> TurnOutcome {
     let decision = flags.decision.take();
+    if let Some(TurnDecision::Correct(issue)) = decision {
+        if transport.action_format() != ActionFormat::Playbook {
+            rt.ctx
+                .fail_and_emit(AtomErrorCode::InternalError, "unexpected playbook command")
+                .await;
+            return TurnOutcome::Terminated;
+        }
+        return issue.request(rt, flags, proposal.image).await;
+    }
     if decision.is_some() && flags.has_mutating_op && !rt.ctx.req.dry_run {
         rt.ctx.trace(
             "completion_deferred",
@@ -472,7 +509,7 @@ async fn finalize_turn(
         return TurnOutcome::Terminated;
     }
     if let Some(TurnDecision::Complete(mut summary)) = decision {
-        let verdict = if transport.native_tools()
+        let verdict = if transport.action_format() != ActionFormat::Json
             && !rt.ctx.req.dry_run
             && rt.ctx.completion.needs_visual_check()
         {

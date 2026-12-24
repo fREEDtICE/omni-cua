@@ -27,11 +27,23 @@ fn model() -> Value {
                 "missing DEEPSEEK_API_KEY"
             );
             config["provider"] = json!("deepseek");
-            config["native_tools"] = json!(true);
             config["base_url"] = json!("https://api.deepseek.com/v1");
             config["api_key_env"] = json!("DEEPSEEK_API_KEY");
         }
         _ => panic!("select OMNI_CUA_USER_PROVIDER=ollama or deepseek explicitly"),
+    }
+    let protocol = std::env::var("OMNI_CUA_USER_PROTOCOL").unwrap_or_else(|_| {
+        if config["provider"] == "deepseek" {
+            "native".into()
+        } else {
+            "json".into()
+        }
+    });
+    match protocol.as_str() {
+        "json" => (),
+        "playbook" => config["playbook"] = json!(true),
+        "native" => config["native_tools"] = json!(true),
+        _ => panic!("expected json, native or playbook"),
     }
     config
 }
