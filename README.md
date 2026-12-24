@@ -133,7 +133,9 @@ cargo test -p omni-cua-harness-tests --features live-device,live-model --test ac
 
 ### Playbook 流式命令
 
-创建会话时在 `model` 中设置 `"playbook": true`、`"stream": true`、`"coord_space": "normalized_1000"`，并关闭或省略 `native_tools`。Rust SDK 可调用 `OpenAiCompatibleTransport::with_playbook()`。会话一旦创建就固定协议，配置冲突会在连接设备前报错。执行和视觉核验都只使用图像和文本，不向模型注册工具。
+创建会话时在 `model` 中设置 `"playbook": true`、`"stream": true`、`"coord_space": "pixel_resized"`，并关闭或省略 `native_tools`。Rust SDK 设定 `CoordSpace::PixelResized` 后调用 `OpenAiCompatibleTransport::with_playbook()`。旧 Playbook 配置需将 `normalized_1000` 改为 `pixel_resized`，单位冲突会在连接设备前报错。执行和视觉核验都只使用图像和文本，不向模型注册工具。
+
+模型直接输出本轮最新截图上的整数像素坐标。运行时用发给模型的截图宽高将坐标转换为设备层的归一化坐标。以 1280 × 831 的截图为例，`#drag 396 469 739 469 800` 从图中的 (396, 469) 拖到 (739, 469)，耗时 800 毫秒。历史截图、设备分辨率和后续到达的帧都不会改变本轮坐标的含义。
 
 模型在已聚焦的编辑器里输入两行时，可以连续输出以下内容。
 
@@ -146,18 +148,21 @@ cargo test -p omni-cua-harness-tests --features live-device,live-model --test ac
 #end
 ```
 
-每条命令以 `#` 开头，以 LF 或 CRLF 提交。空行和只含空格、制表符的行会被忽略，不占命令配额或动作步数。整轮没有命令仍会报错。运行时按顺序执行，每条设备输入命令消耗一个动作步数。`#press enter` 才会按下并释放回车键。字符串使用 JSON 转义，文本里的 `\n` 和 `#` 不会触发新命令。末尾单独一行 `#end` 用来引导模型输出最后一个换行，本身不执行。残缺行、非法命令和断流不会触发自动重放，已经执行的动作不会回滚。
+每条命令以 `#` 开头，以 LF 或 CRLF 提交。空行和只含空格、制表符的行会被忽略，不占命令配额或动作步数。整轮没有命令仍会报错。运行时按顺序执行，每条设备输入命令消耗一个动作步数。`#press enter` 才会按下并释放回车键。字符串使用 JSON 转义，文本里的 `\n` 和 `#` 不会触发新命令。每轮只在末尾单独写一次 `#end`，确保上一条命令有换行。它本身不执行，后面不能再写命令。残缺行、非法命令和断流不会触发自动重放，已经执行的动作不会回滚。
 
 | 命令 | 用法 |
 |---|---|
-| `#click X Y`、`#doubleclick X Y`、`#move X Y`、`#scroll DX DY` | 坐标为截图宽高的千分数，左上角为原点。滚动量为有符号整数 |
-| `#drag X1 Y1 X2 Y2 MS` | 从起点直线拖到终点。时长为 10 到 30000 毫秒，须为 10 的倍数 |
-| `#type "文本"`、`#press enter`、`#hotkey primary+a` | 一条命令内配对按键和释放，`primary` 对应 macOS 的 Cmd 或其他桌面系统的 Ctrl |
+| `#click X Y`、`#doubleclick X Y`、`#move X Y` | 左上角为 (0, 0)，向右为 X 正方向，向下为 Y 正方向。以 `frame_delta` 为准，`0 ≤ X < width`，`0 ≤ Y < height`。越界会拒绝整条命令 |
+| `#scroll DX DY` | 先将指针移到目标区域。只传两个有符号整数，分别为水平、垂直滚动量。macOS 下 `#scroll 0 -600` 向下滚动 600 像素，`#scroll 0 600` 向上滚动 |
+| `#drag X1 Y1 X2 Y2 MS` | 从起点直线拖到终点并松开。时长为 10 到 30000 毫秒，须为 10 的倍数。调节滑块时从滑块柄中心拖到轨道上的目标位置，观察数值是否更新 |
+| `#type "文本"`、`#press enter`、`#hotkey primary+a` | 先确认焦点。方向键使用 `arrow_up`、`arrow_down`、`arrow_left`、`arrow_right`。一条命令内配对按键和释放，`primary` 对应 macOS 的 Cmd 或其他桌面系统的 Ctrl |
 | `#findapps "关键词"` | 按名称、ID 或类别搜索已安装的应用。关键词不能为空。查询后自动结束本轮，下一轮从 `installed_apps` 读取匹配项的 ID |
 | `#open "应用 ID"`、`#url "https://example.org"` | 用设备信息或搜索结果里的 ID 打开应用，或打开网址。打开后自动结束本轮 |
 | `#history`、`#history CURSOR` | 单独读取当前会话的观测与操作索引。有更早的记录时，按返回的 `earlier` 提示翻页 |
 | `#recall ID` | 单独读取索引中的数字 `id`。历史图带有明确标记，当前画面仍放在最后，旧图不能用于确认当前状态 |
 | `#look`、`#done "结果"`、`#blocked "原因"` | 需要看新画面时发 `#look`，运行时会取消旧流并丢弃后续命令。操作后先观察，再单独报告完成或受阻 |
+
+点击或拖动有回执但界面没有预期变化时，先检查焦点，在最新画面上重新定位控件的横纵坐标。避免重复同一落点或只延长拖动时间。
 
 Playbook 不提供直接读写剪贴板、画圆或自定义轨迹的命令。输入文本用 `#type`。底层原语和 CLI 的能力保持不变。
 
@@ -170,7 +175,7 @@ playbook_error 1/2 after step 1
 ERROR: INVALID_KEY
 Rejected: #press (key: end)
 Executed: 1 command this turn.
-Rejected line and tail not executed. Use listed keys or single ASCII letters/digits. Use distinct keys in a hotkey.
+Rejected line and tail not executed. Use listed keys or single ASCII letters/digits. Use arrow_up, arrow_down, arrow_left or arrow_right for arrows. Use distinct keys in a hotkey.
 Continue from the current screen. Do not repeat successful actions. Send only remaining commands, then #end on its own line.
 ```
 

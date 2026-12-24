@@ -324,20 +324,25 @@ impl Drop for Archive {
 // normalization must never use a recalled sample as a new device observation.
 pub(crate) fn reply(
     mut message: ModelMessage,
-    live: Option<(u64, ModelImage)>,
+    proposal: &crate::completion::Proposal,
+    completion: &crate::completion::Completion,
     cap: Option<usize>,
 ) -> Vec<ModelMessage> {
     if message.image.is_none() {
         return vec![message];
     }
-    if let Some((seq, image)) = live
-        && cap != Some(1)
+    if cap != Some(1)
+        && let Some(seq) = proposal.image
+        && let Some(image) = completion.verification_image(seq)
     {
+        // Compaction can remove the original dimensions when retaining just this pair.
+        let (width, height) = proposal.screenshot_size;
+        let frame = json!({"frame_seq":seq,"width":width,"height":height});
         return vec![
             message,
             ModelMessage {
                 role: "user".into(),
-                content: format!("Current screen (unchanged by recall), frame_seq={seq}"),
+                content: format!("frame_delta: {frame}\nCurrent screen (unchanged by recall)."),
                 image: Some(image),
             },
         ];

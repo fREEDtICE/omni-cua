@@ -310,7 +310,7 @@ pub(crate) async fn dispatch(
     if let ModelEvent::CommandLine(line) = &event
         && let Some(op) = crate::archive::Read::parse(line)
     {
-        return recall(rt, flags, line, op, proposal.image).await;
+        return recall(rt, flags, line, op, proposal).await;
     }
     if flags.actions_executed && matches!(&event,ModelEvent::CommandLine(line) if line=="#look") {
         flags.observe = true;
@@ -318,7 +318,7 @@ pub(crate) async fn dispatch(
     }
     let group = match event {
         ModelEvent::CommandLine(line) => {
-            let Ok(call) = crate::playbook::command(&line, proposal.image) else {
+            let Ok(call) = crate::playbook::command(&line, proposal) else {
                 flags.decision = Some(TurnDecision::Correct(Correction::invalid(&line)));
                 return Ok(());
             };
@@ -451,7 +451,7 @@ async fn recall(
     flags: &mut TurnExecFlags,
     line: &str,
     op: crate::archive::Read,
-    seq: Option<u64>,
+    proposal: &crate::completion::Proposal,
 ) -> Result<(), TurnOutcome> {
     flags.observe = true;
     if flags.actions_executed {
@@ -469,10 +469,14 @@ async fn recall(
     }
     let pending = rt.mem.working_mut().archive.read(op);
     let result = query(rt, async { Ok(pending.await) }).await?;
-    let live = seq.and_then(|s| Some((s, rt.ctx.completion.verification_image(s)?)));
     let memory = rt.mem.working_mut();
     memory.append_turn("assistant", format!("{line}\n"));
-    let reply = crate::archive::reply(result, live, rt.ctx.context_config.max_context_images);
+    let reply = crate::archive::reply(
+        result,
+        proposal,
+        &rt.ctx.completion,
+        rt.ctx.context_config.max_context_images,
+    );
     memory.recall_pair = reply.len() == 2;
     for message in reply {
         let key = memory.append_turn("user", message.content);

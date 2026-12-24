@@ -179,7 +179,7 @@ pub(crate) async fn run_single_turn(
     rt.ctx.turn_count = rt.ctx.turn_count.saturating_add(1);
     let turn = rt.ctx.turn_count;
     let mut turn_perf = TurnPerfAcc::start(turn);
-    let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
+    let proposal = rt.ctx.completion.snapshot(&turn_req);
     let snapshot = Arc::new(turn_req);
     let (mut stream_handle, mut ev_rx) =
         start_model_stream(Arc::clone(transport), Arc::clone(&snapshot), rt.ctx);

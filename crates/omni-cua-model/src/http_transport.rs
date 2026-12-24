@@ -176,14 +176,14 @@ impl OpenAiCompatibleTransport {
         self
     }
 
-    /// Compact, newline-committed text commands in screenshot thousandths.
+    /// Compact, newline-committed text commands in the delivered screenshot's pixels.
     pub fn with_playbook(mut self) -> Result<Self, ModelTransportError> {
         if self.native_tools()
             || !self.config.stream
-            || self.config.coord_space != omni_cua_protocol::CoordSpace::Normalized1000
+            || self.config.coord_space != omni_cua_protocol::CoordSpace::PixelResized
         {
             return Err(ModelTransportError::InvalidConfig(
-                "playbook requires stream=true, native_tools=false and coord_space=normalized_1000"
+                "playbook requires stream=true, native_tools=false and coord_space=pixel_resized"
                     .into(),
             ));
         }

@@ -41,7 +41,10 @@ fn model() -> Value {
     });
     match protocol.as_str() {
         "json" => (),
-        "playbook" => config["playbook"] = json!(true),
+        "playbook" => {
+            config["playbook"] = json!(true);
+            config["coord_space"] = json!("pixel_resized");
+        }
         "native" => config["native_tools"] = json!(true),
         _ => panic!("expected json, native or playbook"),
     }

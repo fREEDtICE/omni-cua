@@ -51,6 +51,12 @@ async fn e2e_08_actor_and_verifier_recall_with_live_frame_pinned() {
     finish(&feed, "#recall 1\n#end").await;
     let (again, feed) = session.next().await;
     assert!(pictures(&again).ends_with(&[old, current]));
+    let live = again["messages"].as_array().unwrap().last().unwrap();
+    let label = live["content"][0]["text"].as_str().unwrap();
+    assert!(
+        label.contains("\"width\":640") && label.contains("\"height\":400"),
+        "{label}"
+    );
     finish(&feed, "#verify 2 verified \"live\"\n#end").await;
     bytes.extend(response.bytes().await.unwrap());
     let events = assert_terminal(std::str::from_utf8(&bytes).unwrap(), "task_completed");
