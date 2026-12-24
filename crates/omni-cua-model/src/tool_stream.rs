@@ -1,5 +1,5 @@
 //! Native OpenAI-compatible calls. Only a choice finish seals its arguments.
-use crate::{ModelEvent, ModelTransportError};
+use crate::{ActionFormat, ModelEvent, ModelTransportError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,6 +12,8 @@ pub struct ToolCall {
 
 #[derive(Deserialize, Default)]
 pub(super) struct Delta {
+    pub role: Option<String>,
+    pub function_call: Option<serde::de::IgnoredAny>,
     pub content: Option<String>,
     pub tool_calls: Option<Vec<Fragment>>,
     pub reasoning_content: Option<String>,
@@ -162,38 +164,41 @@ impl Calls {
 pub(super) enum Decision {
     Text(crate::action_parser::ActionStreamParser),
     Native(Calls),
+    Playbook(crate::command_stream::Lines),
 }
 
 impl Decision {
     pub fn new(
         config: &omni_cua_protocol::ModelConfig,
         request: &crate::ModelTurnRequest,
-        native: bool,
+        format: ActionFormat,
     ) -> Self {
-        if native {
-            Self::Native(Calls::default())
-        } else {
-            Self::Text(crate::action_parser::ActionStreamParser::new(
+        match format {
+            ActionFormat::Native => Self::Native(Calls::default()),
+            ActionFormat::Playbook => Self::Playbook(Default::default()),
+            ActionFormat::Json => Self::Text(crate::action_parser::ActionStreamParser::new(
                 config.coord_space,
                 request.resized_width,
                 request.resized_height,
-            ))
+            )),
         }
     }
-    pub fn consume(
+    pub async fn consume(
         &mut self,
         id: Option<String>,
         mut choices: Vec<Choice>,
         stream: bool,
         failed: bool,
-    ) -> Result<Vec<ModelEvent>, ModelTransportError> {
+        tx: &tokio::sync::mpsc::Sender<ModelEvent>,
+    ) -> Result<(), ModelTransportError> {
         if failed || choices.len() > 1 {
             return Err(invalid());
         }
         let Some(choice) = choices.pop() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        match self {
+        let events = match self {
+            Self::Playbook(lines) => return lines.accept(id, choice, tx).await,
             Self::Native(c) => {
                 if id
                     .as_ref()
@@ -212,13 +217,20 @@ impl Decision {
                 }
                 t.push_delta(piece.content.as_deref().unwrap_or_default())
             }
+        }?;
+        for event in events {
+            if tx.send(event).await.is_err() {
+                break;
+            }
         }
+        Ok(())
     }
     pub fn saw_done(&self) -> bool {
         matches!(self,Self::Text(t) if t.saw_done())
     }
     pub fn finish(&mut self) -> Result<Vec<ModelEvent>, ModelTransportError> {
         match self {
+            Self::Playbook(lines) => lines.finish(),
             Self::Native(c) => c.finish(),
             Self::Text(t) => t.finish(),
         }

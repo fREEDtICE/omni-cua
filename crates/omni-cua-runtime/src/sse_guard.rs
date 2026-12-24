@@ -113,7 +113,7 @@ pub async fn run_task_stream_with_terminus<M: ModelTransport>(transport: &M) -> 
         Ok(model_events) => {
             for ev in model_events {
                 match ev {
-                    ModelEvent::ToolCalls { .. } => {
+                    ModelEvent::ToolCalls { .. } | ModelEvent::CommandLine(_) => {
                         emit(SseEvent::TaskFailed {
                             reason: "tools require a bound device session".into(),
                             error_code: Some(AtomErrorCode::InternalError),

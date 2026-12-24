@@ -26,18 +26,20 @@ def options():
                                        "11", "16", "16-local", "16-remote", "18"],
                      help="Run one task or all paths under a case number")
     cli.add_argument("--provider", choices=["ollama", "deepseek"])
+    cli.add_argument("--protocol", choices=["json", "native", "playbook"],
+                     help="Model output format for user runs. Defaults to native for DeepSeek, json for Ollama")
     cli.add_argument("--model", help="Model name, never an API key")
     args = cli.parse_args()
     if args.review:
-        if args.layer or args.list or args.case or args.provider or args.model:
+        if args.layer or args.list or args.case or args.provider or args.model or args.protocol:
             cli.error("--review cannot be combined with a test run")
         return args
     if not args.layer:
         cli.error("specify an acceptance layer or --review REPORT NOTES")
     if args.layer != "regression" and sys.platform != "darwin":
         cli.error("device and user require a macOS test desktop")
-    if args.layer != "user" and (args.provider or args.model or args.case):
-        cli.error("--provider, --model and --case apply only to the user layer")
+    if args.layer != "user" and (args.provider or args.model or args.case or args.protocol):
+        cli.error("--provider, --model, --case and --protocol apply only to the user layer")
     if args.layer == "user" and not args.list:
         if not args.provider or not (args.model or "").strip():
             cli.error("user requires --provider and --model")
@@ -177,7 +179,9 @@ def main():
                     "-p", "omni-cua-node-server"], check=True)
     env = os.environ.copy()
     if args.layer == "user":
-        env.update(OMNI_CUA_USER_PROVIDER=args.provider, OMNI_CUA_USER_MODEL=args.model)
+        protocol = args.protocol or ("native" if args.provider == "deepseek" else "json")
+        env.update(OMNI_CUA_USER_PROVIDER=args.provider, OMNI_CUA_USER_MODEL=args.model,
+                   OMNI_CUA_USER_PROTOCOL=protocol)
         print("Live desktop input. Use an isolated desktop and empty test clipboard.",
               "Screens, device profiles and tool results can be shared with",
               args.provider, flush=True)
@@ -197,6 +201,7 @@ def main():
               "provider": args.provider, "model": args.model,
               "tests": results, "passed": passed, "total": len(tests), "exit_code": run.returncode}
     if args.layer == "user":
+        report["protocol"] = protocol
         report["observations"] = [json.loads(line.removeprefix("USER_E2E "))
                                   for line in run.stdout.splitlines() if line.startswith("USER_E2E ")]
         report["engineering"] = engineering(report["observations"])

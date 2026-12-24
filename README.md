@@ -131,15 +131,60 @@ cargo test -p omni-cua-harness-tests --features live-device,live-model --test ac
 
 执行 `python3 scripts/test-e2e.py --review runs/run-user.json runs/notes.json` 离线复核。脚本校验记录格式，证据充分性由复核者判断。工程和模型归因都要给出 `reason`、`evidence`。只有真实用户层的 `FAILED` 项能归为模型，且必填 `engineering_exclusion`。未填写的项保持待确认。每次都以原报告和完整复核意见生成同目录的新 `*-review.json`，保留原始计分和退出码。命令退出码 0 表示原测试全部通过，1 表示原测试未通过，2 表示复核输入或写入错误。
 
+### Playbook 流式命令
+
+创建会话时在 `model` 中设置 `"playbook": true`、`"stream": true`、`"coord_space": "normalized_1000"`，并关闭或省略 `native_tools`。Rust SDK 可调用 `OpenAiCompatibleTransport::with_playbook()`。会话一旦创建就固定协议，配置冲突会在连接设备前报错。执行和视觉核验都只使用图像和文本，不向模型注册工具。
+
+模型在已聚焦的编辑器里输入两行时，可以连续输出以下内容。
+
+```text
+#type "alpha"
+#press enter
+#type "beta"
+#press enter
+#look
+#end
+```
+
+每条命令以 `#` 开头，以 LF 或 CRLF 提交。空行和只含空格、制表符的行会被忽略，不占命令配额或动作步数。整轮没有命令仍会报错。运行时按顺序执行，每条设备输入命令消耗一个动作步数。`#press enter` 才会按下并释放回车键。字符串使用 JSON 转义，文本里的 `\n` 和 `#` 不会触发新命令。末尾单独一行 `#end` 用来引导模型输出最后一个换行，本身不执行。残缺行、非法命令和断流不会触发自动重放，已经执行的动作不会回滚。
+
+| 命令 | 用法 |
+|---|---|
+| `#click X Y`、`#doubleclick X Y`、`#move X Y`、`#scroll DX DY` | 坐标为截图宽高的千分数，左上角为原点。滚动量为有符号整数 |
+| `#drag X1 Y1 X2 Y2 MS` | 从起点直线拖到终点。时长为 10 到 30000 毫秒，须为 10 的倍数 |
+| `#type "文本"`、`#press enter`、`#hotkey primary+a` | 一条命令内配对按键和释放，`primary` 对应 macOS 的 Cmd 或其他桌面系统的 Ctrl |
+| `#findapps "关键词"` | 按名称、ID 或类别搜索已安装的应用。关键词不能为空。查询后自动结束本轮，下一轮从 `installed_apps` 读取匹配项的 ID |
+| `#open "应用 ID"`、`#url "https://example.org"` | 用设备信息或搜索结果里的 ID 打开应用，或打开网址。打开后自动结束本轮 |
+| `#look`、`#done "结果"`、`#blocked "原因"` | 需要看新画面时发 `#look`，运行时会取消旧流并丢弃后续命令。操作后先观察，再单独报告完成或受阻 |
+
+Playbook 不提供直接读写剪贴板、画圆或自定义轨迹的命令。输入文本用 `#type`。底层原语和 CLI 的能力保持不变。
+
+**格式纠错**。遇到非法按键、参数或命令格式，运行时立即丢弃出错行和后续命令。只有收到正常的 SSE `[DONE]` 才请求纠错。正常结束时缺少换行的末条命令也会被丢弃，运行时不会补齐执行。
+
+例如，`#type "alpha"` 成功后遇到 `#press end`，本轮后面的 `#type "beta"` 不会执行。下一轮会收到原有回执、最新可用画面和以下反馈，模型应从当前状态生成剩余命令。
+
+```text
+playbook_error 1/2 after step 1
+ERROR: INVALID_KEY
+Rejected: #press (key: end)
+Executed: 1 command this turn.
+Rejected line and tail not executed. Use listed keys or single ASCII letters/digits. Use distinct keys in a hotkey.
+Continue from the current screen. Do not repeat successful actions. Send only remaining commands, then #end on its own line.
+```
+
+`Executed` 只统计本轮有成功设备回执的命令，组合键计一条。错误提示仅标明手册中的命令名和可识别的常见键名，不回显任意参数。每个任务最多纠错两次，沿用原步数和时间限制。第三次错误、断流、设备异常、非法打开目标或协议超限直接失败。取消和超时立即终止。独立视觉核验不参与纠错。
+
+每行最多 16 KiB（含换行），每轮最多 256 条命令。主动切断的流可能拿不到末尾的 token 用量和结束时间。需要对照协议时，可在专用 macOS 测试桌面执行 `python3 scripts/test-e2e.py user --provider deepseek --model deepseek-flash --case 08 --protocol playbook`，将 `playbook` 换成 `json` 或 `native` 即可对照。该命令会向模型发送真实屏幕并操作键鼠。
+
 ### Runtime 原生工具
 
 在创建会话的 `model` 对象中设置 `"native_tools": true`。本分支的 DeepSeek 用户回归已开启。首条消息是固定行为规则，第二条是只读的初始设备快照，第三条保留用户原文。应用和屏幕变化仅作为后续观测追加。工具坐标与 CLI 一样采用相对当前截图的 0 到 1。通过 `omni-cua commands` 和 `omni-cua skill pointer` 可检查可用操作和技能说明。
 
-原生接口要求模型支持图片、函数调用与按 ID 回传。一次只执行一个动作批次，可同时提出多个独立查询。流式接口等待 `finish_reason=tool_calls`，拒绝执行普通文本和未封口参数。流中断后先核实设备状态，不自动重放。未开启时保留文本模型的行式协议，适用于仅支持图像和文本流的 BYOM。两种协议共用同一个任务循环和设备执行器，会话中不会自动切换协议。
+原生接口要求模型支持图片、函数调用与按 ID 回传。一次只执行一个动作批次，可同时提出多个独立查询。流式接口等待 `finish_reason=tool_calls`，拒绝执行普通文本和未封口参数。流中断后先核实设备状态，不自动重放。未开启原生工具或 Playbook 时，默认使用 JSON 文本协议。三种协议共用同一个任务循环和设备执行器。
 
 每轮输入执行完毕后，Runtime 等待画面稳定，将最新观测和回执交给模型。画面相同时可以复用图片，缺少新采样时会说明画面可能早于操作。`max_stagnant_steps` 默认是 3，连续重复达到阈值只提醒一次。模型可以继续观察、换策略或报告受阻。报告受阻返回 `task_stagnated`，超出动作步数或时间预算返回 `task_failed`。
 
-原生工具模式下，模型提出完成申请后，Runtime 检查目标版本、观测时效和动作回执。需要视觉核验时，同一模型在新上下文中只读核对目标、最后一帧和设备证据，包括笔画次数与移动节拍，不接收执行模型的结论。核验不通过或证据不足会返回失败。单独设置剪贴板为指定字面值时，直接校验设备读回。演练模式不证明设备状态。视觉核验可能误判，接收端实际采样仍须外部验收。
+原生工具和 Playbook 模式下，模型提出完成申请后，Runtime 检查目标版本、观测时效和动作回执。需要视觉核验时，同一模型在新上下文中只读核对目标、最后一帧和设备证据，包括笔画次数与移动节拍，不接收执行模型的结论。核验不通过或证据不足会返回失败。单独设置剪贴板为指定字面值时，直接校验设备读回。演练模式不证明设备状态。视觉核验可能误判，接收端实际采样仍须外部验收。
 
 ### 本机调用记录
 

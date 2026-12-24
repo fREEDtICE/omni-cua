@@ -162,7 +162,7 @@ async fn e2e_16_cli_drag_is_one_batch_and_invalid_tail_is_never_sent() {
     assert_eq!(atoms.last().unwrap()["op"], "pointer_up");
 }
 
-fn emit(command: &str, args: &Value) -> Value {
+pub(super) fn emit(command: &str, args: &Value) -> Value {
     let mut argv = vec!["--emit"];
     argv.extend(command.split_whitespace());
     argv.push("--json-stdin");

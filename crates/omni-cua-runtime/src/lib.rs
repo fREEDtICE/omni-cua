@@ -17,6 +17,7 @@ mod frame_wait;
 pub mod http_server;
 pub mod mcp_server;
 pub mod perf_trace;
+mod playbook;
 pub mod prefix_cache;
 pub mod remote_node;
 pub mod session_brain;

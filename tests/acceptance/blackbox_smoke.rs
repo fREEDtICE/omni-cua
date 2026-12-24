@@ -10,6 +10,7 @@ mod e2e_harness;
 #[cfg(all(target_os = "macos", feature = "live-device"))]
 mod live_macos;
 mod native_tools;
+mod playbook;
 mod private_trace;
 mod safety_e2e;
 mod session_e2e;

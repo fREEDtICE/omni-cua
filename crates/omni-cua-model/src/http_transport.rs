@@ -1,8 +1,8 @@
 use crate::diagnostics::Exchange;
 use crate::tool_stream::{Choice, Decision};
 use crate::{
-    ContextConfig, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS, ModelEvent,
-    ModelTransport, ModelTransportError, ModelTurnRequest, validate_model_config,
+    ActionFormat, ContextConfig, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS,
+    ModelEvent, ModelTransport, ModelTransportError, ModelTurnRequest, validate_model_config,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -135,7 +135,7 @@ pub struct OpenAiCompatibleTransport {
     request_timeout: Duration,
     context: ContextConfig,
     thinking: ThinkingMode,
-    native_tools: bool,
+    format: ActionFormat,
     user_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     effective_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
@@ -159,7 +159,7 @@ impl OpenAiCompatibleTransport {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             context: ContextConfig::default(),
             thinking: ThinkingMode::Disabled,
-            native_tools: false,
+            format: ActionFormat::Json,
             user_extra_body: None,
             effective_extra_body: None,
         };
@@ -168,8 +168,27 @@ impl OpenAiCompatibleTransport {
     }
 
     pub fn with_native_tools(mut self, enabled: bool) -> Self {
-        self.native_tools = enabled;
+        self.format = if enabled {
+            ActionFormat::Native
+        } else {
+            ActionFormat::Json
+        };
         self
+    }
+
+    /// Compact, newline-committed text commands in screenshot thousandths.
+    pub fn with_playbook(mut self) -> Result<Self, ModelTransportError> {
+        if self.native_tools()
+            || !self.config.stream
+            || self.config.coord_space != omni_cua_protocol::CoordSpace::Normalized1000
+        {
+            return Err(ModelTransportError::InvalidConfig(
+                "playbook requires stream=true, native_tools=false and coord_space=normalized_1000"
+                    .into(),
+            ));
+        }
+        self.format = ActionFormat::Playbook;
+        Ok(self)
     }
 
     /// Overrides the per-request HTTP/SSE timeout (defaults to 60 seconds).
@@ -302,37 +321,39 @@ impl OpenAiCompatibleTransport {
             .as_object_mut()
             .and_then(|obj| obj.remove("initial_device_profile"))
         {
-            let (system, coords) = if self.native_tools {
+            let coords = if self.native_tools() {
                 let schemas = prefix.get_mut("tools").ok_or_else(bad)?.take();
                 if !schemas.as_array().is_some_and(|t| !t.is_empty()) {
                     return Err(bad());
                 }
                 tools = Some(schemas);
-                (
-                    prefix["system_prompt"]
-                        .as_str()
-                        .ok_or_else(bad)?
-                        .to_string(),
-                    prefix["coordinates"].clone(),
-                )
+                prefix["coordinates"].clone()
             } else {
-                (prefix.to_string(), json!(self.config.coord_space))
+                json!(self.config.coord_space)
+            };
+            let system = if self.format == ActionFormat::Json {
+                prefix.to_string()
+            } else {
+                prefix["system_prompt"]
+                    .as_str()
+                    .ok_or_else(bad)?
+                    .to_string()
             };
             messages.push(json!({"role":"system","content":system}));
             let device = json!({"type":"device_context","coordinates":coords,"initial_device_profile":profile});
             messages.push(json!({"role":"user","content":device.to_string()}));
-        } else if self.native_tools {
+        } else if self.format != ActionFormat::Json {
             return Err(bad());
         } else {
             messages.push(json!({"role":"system","content":request.static_prefix_json}));
         }
         for msg in &request.messages {
-            if msg.role == "tool_group" && self.native_tools {
+            if msg.role == "tool_group" && self.native_tools() {
                 let group: Vec<Value> = serde_json::from_str(&msg.content).map_err(|_| bad())?;
                 messages.extend(group);
                 continue;
             }
-            let text = if self.native_tools {
+            let text = if self.format != ActionFormat::Json {
                 msg.content.strip_prefix("goal: ").unwrap_or(&msg.content)
             } else {
                 &msg.content
@@ -350,7 +371,7 @@ impl OpenAiCompatibleTransport {
             model: self.config.model.as_str(),
             messages,
             tools,
-            tool_choice: self.native_tools.then_some("required"),
+            tool_choice: self.native_tools().then_some("required"),
             stream: self.config.stream,
             stream_options: self.config.stream.then_some(StreamOptions {
                 include_usage: true,
@@ -425,7 +446,7 @@ impl OpenAiCompatibleTransport {
         tx: &mpsc::Sender<ModelEvent>,
         trace: &mut Option<Exchange<'_>>,
     ) -> Result<(), ModelTransportError> {
-        let mut parser = Decision::new(&self.config, request, self.native_tools);
+        let mut parser = Decision::new(&self.config, request, self.format);
         let mut byte_stream = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut ttft_ms: Option<u64> = None;
@@ -450,6 +471,11 @@ impl OpenAiCompatibleTransport {
             line_buf.extend_from_slice(&chunk);
 
             while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
+                if self.format == ActionFormat::Playbook && pos > 1_048_576 {
+                    return Err(ModelTransportError::StreamAborted(
+                        "oversized SSE record".into(),
+                    ));
+                }
                 let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
                 let line = String::from_utf8(raw_line).map_err(|err| {
                     ModelTransportError::StreamAborted(format!(
@@ -467,6 +493,11 @@ impl OpenAiCompatibleTransport {
             }
             if saw_sse_done {
                 break;
+            }
+            if self.format == ActionFormat::Playbook && line_buf.len() > 1_048_576 {
+                return Err(ModelTransportError::StreamAborted(
+                    "oversized SSE record".into(),
+                ));
             }
         }
 
@@ -510,12 +541,10 @@ impl OpenAiCompatibleTransport {
             ModelTransportError::StreamAborted(format!("malformed model JSON response: {err}"))
         })?;
 
-        let mut parser = Decision::new(&self.config, request, self.native_tools);
-        for ev in parser.consume(parsed.id, parsed.choices, false, parsed.error.is_some())? {
-            if tx.send(ev).await.is_err() {
-                return Ok(());
-            }
-        }
+        let mut parser = Decision::new(&self.config, request, self.format);
+        parser
+            .consume(parsed.id, parsed.choices, false, parsed.error.is_some(), tx)
+            .await?;
         for ev in parser.finish()? {
             if tx.send(ev).await.is_err() {
                 return Ok(());
@@ -556,10 +585,11 @@ async fn process_sse_line(
     }
     let recorded_ttft = ttft_ms.unwrap_or(0);
 
-    for ev in parser.consume(chunk.id, chunk.choices, true, chunk.error.is_some())? {
-        if tx.send(ev).await.is_err() {
-            return Ok(SseLineOutcome::ReceiverClosed);
-        }
+    parser
+        .consume(chunk.id, chunk.choices, true, chunk.error.is_some(), tx)
+        .await?;
+    if tx.is_closed() {
+        return Ok(SseLineOutcome::ReceiverClosed);
     }
     if let Some(usage) = chunk.usage
         && tx.send(usage.into_event(recorded_ttft)).await.is_err()
@@ -572,7 +602,10 @@ async fn process_sse_line(
 #[async_trait]
 impl ModelTransport for OpenAiCompatibleTransport {
     fn native_tools(&self) -> bool {
-        self.native_tools
+        self.format == ActionFormat::Native
+    }
+    fn action_format(&self) -> ActionFormat {
+        self.format
     }
     fn config(&self) -> &ModelConfig {
         &self.config

@@ -55,6 +55,8 @@ pub(crate) struct WireModelConfig {
     #[serde(default)]
     native_tools: bool,
     #[serde(default)]
+    playbook: bool,
+    #[serde(default)]
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -83,6 +85,9 @@ impl WireModelConfig {
             .with_context_config(context)?
             .with_thinking(thinking)
             .with_native_tools(self.native_tools);
+        if self.playbook {
+            transport = transport.with_playbook()?;
+        }
         if let Some(secs) = request_timeout_secs {
             transport = transport.with_request_timeout(Duration::from_secs(secs))?;
         }

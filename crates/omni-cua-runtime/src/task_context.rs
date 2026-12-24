@@ -733,7 +733,7 @@ pub(crate) async fn prepare_turn_request(
     mem: &mut crate::session_memory::WorkingMemoryGuard,
     ctx: &mut TaskContext<'_>,
     coords: omni_cua_protocol::CoordSpace,
-    native: bool,
+    managed: bool,
 ) -> Option<(ModelTurnRequest, SentTurnSnapshot)> {
     let Some((resized_width, resized_height)) = ctx.completion.request_size(
         &ctx.active_display_id,
@@ -746,7 +746,10 @@ pub(crate) async fn prepare_turn_request(
         .await;
         return None;
     };
-    let (messages, compaction) = match mem.working_mut().prepare_turn_messages(ctx.context_config) {
+    let (messages, compaction) = match mem
+        .working_mut()
+        .prepare_turn_messages(ctx.context_config, ctx.tools.correction_after)
+    {
         Ok(pair) => pair,
         Err(err) => {
             ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
@@ -757,13 +760,13 @@ pub(crate) async fn prepare_turn_request(
     if let Some(report) = compaction {
         ctx.trace_compaction(&report);
     }
-    if native
+    if managed
         && let Some(window) = ctx.context_config.context_window
         && mem.working_mut().estimate_prompt_tokens() > u64::from(window)
     {
         ctx.fail_and_emit(
             AtomErrorCode::InternalError,
-            "native tool request exceeds context_window",
+            "managed request exceeds context_window",
         )
         .await;
         return None;
