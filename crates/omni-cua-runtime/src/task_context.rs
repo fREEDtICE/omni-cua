@@ -181,32 +181,6 @@ impl<'a> TaskContext<'a> {
         }
     }
 
-    fn previous_image<'mem>(
-        &self,
-        memory: &'mem WorkingMemory,
-        frame: &FramePacket,
-    ) -> Option<&'mem ModelImage> {
-        // The capture diff is relative to a device frame, which may never
-        // have reached the model. Compare with the last image in its context.
-        if self.completion.frame_size(&self.active_display_id) != Some((frame.width, frame.height))
-        {
-            return None;
-        }
-        let (_, prev) = memory.turn_images.iter().max_by_key(|(k, _)| *k)?;
-        (!prev.bytes.is_empty()).then_some(prev)
-    }
-
-    // Use exactly the same reuse rule for get_current_screen and delivery.
-    pub(crate) fn reusable_image(
-        &self,
-        memory: &WorkingMemory,
-        frame: &FramePacket,
-        image: &omni_cua_capture::EncodedFrameImage,
-    ) -> Option<ModelImage> {
-        let prev = self.previous_image(memory, frame)?;
-        (image.mime_type == prev.mime_type && image.bytes == prev.bytes).then(|| prev.clone())
-    }
-
     fn append_observation(
         &mut self,
         memory: &mut WorkingMemory,
@@ -217,21 +191,27 @@ impl<'a> TaskContext<'a> {
         let reused = image
             .as_ref()
             .and_then(|im| self.reusable_image(memory, frame, im));
-        if let Some(prev) = reused {
+        let image = if let Some(prev) = reused {
             memory.append_turn("user", format!("{text} (reuse previous image pixels)"));
-            self.completion
-                .observe(frame, &self.active_display_id, Some(prev));
-            return;
-        }
-        let image = image.map(|img| ModelImage {
-            mime_type: img.mime_type.to_string(),
-            bytes: img.bytes,
-        });
-        let entry = memory.append_turn("user", text);
-        if let Some(img) = &image {
-            self.latest_image_bytes = img.bytes.len();
-            memory.turn_images.insert(entry, img.clone());
-        }
+            Some(prev)
+        } else {
+            let image = image.map(|img| ModelImage {
+                mime_type: img.mime_type.to_string(),
+                bytes: img.bytes,
+            });
+            let entry = memory.append_turn("user", text);
+            if let Some(img) = &image {
+                self.latest_image_bytes = img.bytes.len();
+                memory.turn_images.insert(entry, img.clone());
+            }
+            image
+        };
+        memory.archive.frame(
+            frame,
+            &self.active_display_id,
+            image.clone(),
+            self.total_steps,
+        );
         self.images_in_context = memory.turn_images.len();
         self.completion.observe(
             frame,

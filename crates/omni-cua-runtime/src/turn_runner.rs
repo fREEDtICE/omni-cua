@@ -143,7 +143,7 @@ impl TurnRuntime<'_, '_> {
 
 fn start_model_stream(
     transport: Arc<dyn ModelTransport>,
-    request: omni_cua_model::ModelTurnRequest,
+    request: Arc<omni_cua_model::ModelTurnRequest>,
     ctx: &TaskContext<'_>,
 ) -> (StreamHandle, mpsc::Receiver<ModelEvent>) {
     let (tx, rx) = mpsc::channel(32);
@@ -180,8 +180,9 @@ pub(crate) async fn run_single_turn(
     let turn = rt.ctx.turn_count;
     let mut turn_perf = TurnPerfAcc::start(turn);
     let proposal = rt.ctx.completion.snapshot(&turn_req.messages);
+    let snapshot = Arc::new(turn_req);
     let (mut stream_handle, mut ev_rx) =
-        start_model_stream(Arc::clone(transport), turn_req, rt.ctx);
+        start_model_stream(Arc::clone(transport), Arc::clone(&snapshot), rt.ctx);
     rt.ctx.model_abort = Some(stream_handle.abort_handle());
 
     let mut flags = TurnExecFlags::default();
@@ -297,12 +298,26 @@ pub(crate) async fn run_single_turn(
     if rt.ctx.terminated {
         return TurnOutcome::Terminated;
     }
+    finish_correction(rt, &flags, correction_after, sent_snapshot.max_seq);
+    finalize_turn(flags, proposal, rt, transport.as_ref(), snapshot).await
+}
+
+fn finish_correction(
+    rt: &mut TurnRuntime<'_, '_>,
+    flags: &TurnExecFlags,
+    correction_after: Option<u64>,
+    sent_seq: u64,
+) {
     // Keep every committed command and receipt since the first rejected turn
     // until the correction succeeds, even if a second correction is needed.
     if matches!(flags.decision, Some(TurnDecision::Correct(_))) {
-        rt.ctx.tools.correction_after = correction_after.or(Some(sent_snapshot.max_seq));
+        rt.ctx.tools.correction_after = correction_after.or(Some(sent_seq));
+    } else if correction_after.is_some() {
+        rt.mem
+            .working_mut()
+            .archive
+            .note("resumed", rt.ctx.total_steps);
     }
-    finalize_turn(flags, proposal, rt, transport.as_ref()).await
 }
 
 pub(crate) async fn handle_action_batch_event(
@@ -316,6 +331,16 @@ pub(crate) async fn handle_action_batch_event(
     if rt.frame_rx.has_changed().is_err() {
         stream_handle.abort();
         rt.ctx.video_disconnected().await;
+        return Some(TurnOutcome::Terminated);
+    }
+    if rt.ctx.completion.evidence.read_only {
+        stream_handle.abort();
+        rt.ctx
+            .fail_and_emit(
+                AtomErrorCode::InternalError,
+                "verification needs read-only evidence",
+            )
+            .await;
         return Some(TurnOutcome::Terminated);
     }
     if rt.ctx.total_steps >= max_steps {
@@ -456,6 +481,7 @@ async fn finalize_turn(
     proposal: crate::completion::Proposal,
     rt: &mut TurnRuntime<'_, '_>,
     transport: &dyn ModelTransport,
+    snapshot: Arc<omni_cua_model::ModelTurnRequest>,
 ) -> TurnOutcome {
     let decision = flags.decision.take();
     if let Some(TurnDecision::Correct(issue)) = decision {
@@ -513,13 +539,23 @@ async fn finalize_turn(
             && !rt.ctx.req.dry_run
             && rt.ctx.completion.needs_visual_check()
         {
-            crate::verification::verify(transport, rt, &proposal)
-                .await
-                .map(|answer| summary = Some(answer))
+            let shared = (transport.action_format() == ActionFormat::Playbook)
+                .then(|| Arc::unwrap_or_clone(snapshot));
+            match crate::verification::verify(transport, rt, &proposal, shared).await {
+                Ok(crate::verification::Decision::Verified(answer)) => {
+                    summary = Some(answer);
+                    Ok(())
+                }
+                Ok(crate::verification::Decision::Reconsider) => return TurnOutcome::RelayContinue,
+                Err(reason) => Err(reason),
+            }
         } else {
             crate::completion::readback(rt.ctx, rt.steer, rt.frame_rx).await
         };
+        // Only a claim rejected before review may refresh. A stale review
+        // must never reopen the actor without a valid verification decision.
         if verdict == Err(crate::completion::STALE_OBSERVATION)
+            && !rt.ctx.completion.evidence.attempted
             && rt.ctx.total_steps < rt.ctx.req.max_steps.max(1)
         {
             let update = match rt.newer_screen(proposal.image).await {

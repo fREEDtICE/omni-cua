@@ -15,6 +15,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 
 mod corrections;
+mod memory;
 
 type Feed = mpsc::Sender<Result<Event, Infallible>>;
 struct Session {
@@ -48,6 +49,10 @@ impl Session {
     }
 
     async fn with_context(device: MockRemoteDevice, context: Value) -> Self {
+        Self::configured(device, context, &[]).await
+    }
+
+    async fn configured(device: MockRemoteDevice, context: Value, env: &[(&str, &str)]) -> Self {
         let (node, nh) = spawn_http_router(build_external_device_router(device.clone())).await;
         let (tx, requests) = mpsc::channel(8);
         let model = Router::new().route(
@@ -62,7 +67,7 @@ impl Session {
             }),
         );
         let (upstream, mh) = spawn_http_router(model).await;
-        let (api, runtime) = spawn_omni_cua_serve(None);
+        let (api, runtime) = spawn_with_env(None, env);
         let mut model = json!({"provider":"openai_compatible","model":"vision","base_url":format!("{upstream}/v1"),
             "coord_space":"normalized_1000","image_max_long_edge":640,"stream":true,"playbook":true});
         model

@@ -21,9 +21,12 @@ Start each command with #. ALWAYS put #end on its own line after the last comman
 #open "app_id"
 #url "https://example.org"
 #look
+#history
+#recall ID
 #done "answer"
 #blocked "reason"
 Drag MS is 10..30000 in tens. Keys: primary (Cmd/Ctrl), meta ctrl alt shift enter escape tab backspace space home back recents arrow_up arrow_down arrow_left arrow_right or one ASCII letter/digit. Use #press enter for each real Return.
+Use #history alone for the session index or #recall ID alone for a historical screenshot. Use the numeric id from #history. Follow its earlier cursor for older events. Neither changes the live screen. Never act on old coordinates.
 Use #findapps to search installed apps by name, ID or category. Wait for results. Use #open only with an ID from the device profile or search results.
 Stream independent inputs together. Before any dependent action, end with #look and wait for feedback. Opening an app/URL or querying ends the turn automatically. Dismiss an unrelated obstruction only if safe, then look. Check focus, receipts and the new screen before retrying. Change strategy if ineffective. Never repeat a failed app id.
 A receipt only proves injection. Only on a subsequent observation, after checking every requirement, send #done alone. If no safe way remains send #blocked alone.
@@ -114,6 +117,7 @@ impl Correction {
         };
         let executed = flags.playbook_executed;
         let unit = if executed == 1 { "command" } else { "commands" };
+        rt.mem.working_mut().archive.note("correction", step);
         rt.ctx.tools.corrections = attempt;
         rt.mem.working_mut().append_turn("user", format!(
             "playbook_error {attempt}/{LIMIT} after step {step}\nERROR: {code}\nRejected: {rejected}\n\
