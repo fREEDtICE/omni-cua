@@ -155,6 +155,8 @@ cargo test -p omni-cua-harness-tests --features live-device,live-model --test ac
 | `#type "文本"`、`#press enter`、`#hotkey primary+a` | 一条命令内配对按键和释放，`primary` 对应 macOS 的 Cmd 或其他桌面系统的 Ctrl |
 | `#findapps "关键词"` | 按名称、ID 或类别搜索已安装的应用。关键词不能为空。查询后自动结束本轮，下一轮从 `installed_apps` 读取匹配项的 ID |
 | `#open "应用 ID"`、`#url "https://example.org"` | 用设备信息或搜索结果里的 ID 打开应用，或打开网址。打开后自动结束本轮 |
+| `#history`、`#history CURSOR` | 单独读取当前会话的观测与操作索引。有更早的记录时，按返回的 `earlier` 提示翻页 |
+| `#recall ID` | 单独读取索引中的数字 `id`。历史图带有明确标记，当前画面仍放在最后，旧图不能用于确认当前状态 |
 | `#look`、`#done "结果"`、`#blocked "原因"` | 需要看新画面时发 `#look`，运行时会取消旧流并丢弃后续命令。操作后先观察，再单独报告完成或受阻 |
 
 Playbook 不提供直接读写剪贴板、画圆或自定义轨迹的命令。输入文本用 `#type`。底层原语和 CLI 的能力保持不变。
@@ -172,9 +174,34 @@ Rejected line and tail not executed. Use listed keys or single ASCII letters/dig
 Continue from the current screen. Do not repeat successful actions. Send only remaining commands, then #end on its own line.
 ```
 
-`Executed` 只统计本轮有成功设备回执的命令，组合键计一条。错误提示仅标明手册中的命令名和可识别的常见键名，不回显任意参数。每个任务最多纠错两次，沿用原步数和时间限制。第三次错误、断流、设备异常、非法打开目标或协议超限直接失败。取消和超时立即终止。独立视觉核验不参与纠错。
+`Executed` 只统计本轮有成功设备回执的命令，组合键计一条。错误提示仅标明手册中的命令名和可识别的常见键名，不回显任意参数。每个任务最多纠错两次，沿用原步数和时间限制。第三次错误、断流、设备异常、非法打开目标或协议超限直接失败。取消和超时立即终止。只读核验报告独立处理。
 
 每行最多 16 KiB（含换行），每轮最多 256 条命令。主动切断的流可能拿不到末尾的 token 用量和结束时间。需要对照协议时，可在专用 macOS 测试桌面执行 `python3 scripts/test-e2e.py user --provider deepseek --model deepseek-flash --case 08 --protocol playbook`，将 `playbook` 换成 `json` 或 `native` 即可对照。该命令会向模型发送真实屏幕并操作键鼠。
+
+### Playbook 会话记忆与清理
+
+Playbook 默认把交付给 Runtime 的观测截图保存在本机临时目录的 `omni-cua-memory-v1*` 私有子目录。**文件可能包含整屏敏感内容。** 如需更换位置，在启动前将 `OMNI_CUA_MEMORY_DIR` 指向已存在的私有父目录。Unix 下目录权限为 `0700`、文件为 `0600`。Windows 请限制父目录的访问权限。此目录与诊断记录分开管理。
+
+每个会话独立使用随机目录。`history.jsonl` 记录事件顺序、接收时间 `unix_ms`、采集流内的 `frame_seq` 和相对时间 `ts_ms`，以及脱敏操作摘要。图片按回看编号保存为 `ID.img`，沿用原始编码。编号在当前会话内递增，流重启后也不会复用。索引省略输入正文、URL、应用查询词和可打印按键。模型只能按编号读取，不能指定路径。取回旧图需要至少两张图片的上下文预算。缺图、已回收或未归档时返回 `FRAME_UNAVAILABLE`。历史读取不消耗动作步数。
+
+`continue` 可以回看前序任务。完成、失败和取消保留归档至闲置过期。`fresh` 和 `preempt_reset` 立即切换到新归档并排队清理旧目录。关闭会话默认清理。Runtime 启动时回收异常退出留下的无锁目录，跳过仍被其他进程锁定的会话。归档只供当前会话使用，不支持进程重启后恢复。
+
+可用环境变量 `OMNI_CUA_MEMORY_CONFIG` 指向本机 TOML 策略文件，重启 Runtime 生效。默认值如下。设 `enabled = false` 可停用归档。策略文件不可读、字段无效或数值为零时停用归档。
+
+```toml
+[memory]
+enabled = true
+idle_ttl_minutes = 30
+gc_interval_minutes = 5
+max_session_size_mb = 256
+max_total_size_mb = 1024
+cleanup_on_startup = true
+cleanup_on_close = true
+```
+
+容量按 MiB 计算。后台先回收过期和最久闲置的本进程归档，再淘汰当前会话较早的图片。初始图、当前图和纠错所需画面优先保留。已读入上下文的图像不受磁盘淘汰影响。没有可回收空间、写入队列饱和或磁盘不可用时，允许跳过归档，实时操作继续。关闭时如需保留至闲置超时，可设置 `cleanup_on_close = false`，容量和异常退出清理仍生效。
+
+**只读核验**使用执行模型提出 `#done` 前的同一份消息和画面快照，替换系统提示，排除仅供执行方使用的纠错指令。核验方不能操作设备，每次核验最多读取三次历史。报告缺换行且流正常结束时最多要求重写一次。目标和帧号有效且还有操作预算时，`unknown` 允许执行方只读补证，`unmet` 允许执行方根据差异继续处理。每个目标版本最多再核验一次。断流、超时和设备异常不会触发回放。
 
 ### Runtime 原生工具
 
@@ -184,7 +211,7 @@ Continue from the current screen. Do not repeat successful actions. Send only re
 
 每轮输入执行完毕后，Runtime 等待画面稳定，将最新观测和回执交给模型。画面相同时可以复用图片，缺少新采样时会说明画面可能早于操作。`max_stagnant_steps` 默认是 3，连续重复达到阈值只提醒一次。模型可以继续观察、换策略或报告受阻。报告受阻返回 `task_stagnated`，超出动作步数或时间预算返回 `task_failed`。
 
-原生工具和 Playbook 模式下，模型提出完成申请后，Runtime 检查目标版本、观测时效和动作回执。需要视觉核验时，同一模型在新上下文中只读核对目标、最后一帧和设备证据，包括笔画次数与移动节拍，不接收执行模型的结论。核验不通过或证据不足会返回失败。单独设置剪贴板为指定字面值时，直接校验设备读回。演练模式不证明设备状态。视觉核验可能误判，接收端实际采样仍须外部验收。
+原生工具和 Playbook 模式下，模型提出完成申请后，Runtime 检查目标版本、观测时效和动作回执。原生工具模式的视觉核验由同一模型在新上下文中只读核对目标、最后一帧和设备证据，包括笔画次数与移动节拍。核验不通过或证据不足会返回失败。单独设置剪贴板为指定字面值时，直接校验设备读回。演练模式不证明设备状态。视觉核验可能误判，接收端实际采样仍须外部验收。
 
 ### 本机调用记录
 

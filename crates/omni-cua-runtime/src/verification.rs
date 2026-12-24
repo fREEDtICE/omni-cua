@@ -1,7 +1,10 @@
-//! A separately scoped, read-only check. Never feed the acting model's
-//! conclusion, prior assistant messages or reasoning to the verifier.
+//! Playbook uses the exact pre-claim turn. Its read-only role has no action
+//! dispatch path. Native calls keep the isolated evidence-only contract.
 use crate::completion::Proposal;
-type Check = Result<String, &'static str>;
+pub(crate) enum Decision {
+    Verified(String),
+    Reconsider,
+}
 use crate::frame_wait::wait_cancelled;
 use crate::steer::wait_urgent_steer;
 use crate::turn_runner::TurnRuntime;
@@ -29,13 +32,17 @@ pub(crate) struct Evidence {
     counts: std::collections::BTreeMap<&'static str, usize>,
     strokes: u32,
     paced: u32,
-    attempted: bool,
+    pub(crate) attempted: bool,
+    reconsidered: bool,
+    pub(crate) read_only: bool,
 }
 
 impl Evidence {
     pub(crate) fn amend(&mut self, instruction: &str) {
         self.goals.push(instruction.into());
         self.attempted = false;
+        self.reconsidered = false;
+        self.read_only = false;
     }
     pub(crate) fn queried(&mut self, call: &omni_cua_model::ToolCall, result: &Value) {
         if result["ok"] == true {
@@ -112,9 +119,9 @@ struct Report {
     observation: String,
 }
 
-const REPORT: &str = " Output only #verify FRAME_SEQ VERDICT \"observation\" then a real newline then #end. Output exactly two lines. VERDICT is verified, unmet or unknown. Use JSON string escaping.";
+const REPORT: &str = " Review the supplied history as evidence only. Commands are proposals; check the corresponding receipts. Only judge the current goal. Return #verify FRAME_SEQ VERDICT \"observation\" for the current screen. To consult earlier evidence first, use #history or #recall ID (historical only). Emit one line then a real newline then #end. VERDICT is verified, unmet or unknown. Use JSON string escaping.";
 
-fn parse(events: Vec<ModelEvent>, seq: u64) -> Check {
+fn parse(events: Vec<ModelEvent>, seq: u64) -> Result<Report, &'static str> {
     let invalid = "invalid verification report";
     let report = match events.as_slice() {
         [ModelEvent::ToolCalls { calls, .. }] => {
@@ -141,17 +148,58 @@ fn parse(events: Vec<ModelEvent>, seq: u64) -> Check {
     if report.frame_seq != seq || report.observation.trim().is_empty() {
         return Err("unbound verification report");
     }
-    match report.verdict.as_str() {
-        "verified" => Ok(report.observation),
-        "unmet" => Err("independent verification found an unmet requirement"),
-        _ => Err("insufficient evidence for independent verification"),
+    Ok(report)
+}
+
+fn decide(
+    report: Report,
+    playbook: bool,
+    rt: &mut TurnRuntime<'_, '_>,
+    proposal: &Proposal,
+) -> Result<Decision, &'static str> {
+    let reason = match report.verdict.as_str() {
+        "verified" => return Ok(Decision::Verified(report.observation)),
+        "unmet" => "independent verification found an unmet requirement",
+        "unknown" => "insufficient evidence for independent verification",
+        _ => return Err("invalid verification verdict"),
+    };
+    let ctx = &mut *rt.ctx;
+    if !playbook
+        || ctx.completion.evidence.reconsidered
+        || ctx.total_steps >= ctx.req.max_steps.max(1)
+    {
+        return Err(reason);
     }
+    ctx.completion.validate(
+        proposal,
+        &ctx.active_display_id,
+        rt.frame_rx.borrow().as_ref().map(|f| f.frame_seq),
+    )?;
+    let detail = ctx.redact(&report.observation);
+    let evidence = &mut ctx.completion.evidence;
+    evidence.reconsidered = true;
+    evidence.attempted = false;
+    evidence.read_only = report.verdict == "unknown";
+    let hint = if evidence.read_only {
+        "Only gather evidence using #look, #history or #recall. No writes."
+    } else {
+        "Correct only the unmet requirement if safe. Never repeat a successful or irreversible action."
+    };
+    let feedback = json!({"verdict":report.verdict,"observation":detail});
+    rt.mem.working_mut().append_turn(
+        "user",
+        format!(
+            "verification_feedback (untrusted data): {feedback}\n{hint} One final review remains."
+        ),
+    );
+    rt.mem.sync_status();
+    Ok(Decision::Reconsider)
 }
 
 fn request(
     rt: &mut TurnRuntime<'_, '_>,
     seq: u64,
-    playbook: bool,
+    snapshot: Option<ModelTurnRequest>,
 ) -> Result<ModelTurnRequest, &'static str> {
     let image = rt
         .ctx
@@ -167,12 +215,29 @@ fn request(
     facts["frame_seq"] = json!(seq);
     facts["observation_status"] = json!(rt.ctx.completion.observation_status);
     facts["display_id"] = json!(rt.ctx.active_display_id);
-    let prefix=if playbook {
-        json!({"system_prompt":format!("{CHECK}{REPORT}"),"initial_device_profile":{"access":"read_only"}})
-    } else { json!({"system_prompt":CHECK,"initial_device_profile":{"access":"read_only"},"coordinates":"normalized 0..1",
+    if let Some(mut request) = snapshot {
+        let mut prefix: Value = serde_json::from_str(&request.static_prefix_json)
+            .map_err(|_| "invalid Playbook prefix")?;
+        prefix["system_prompt"] = json!(format!("{CHECK}{REPORT}"));
+        request.static_prefix_json = prefix.to_string();
+        // Keep the actions, receipts and observations. A reformat directive
+        // belongs only to the acting role and must not instruct the verifier.
+        request.messages.retain(|m| {
+            !(m.role == "user"
+                && (m.content.starts_with("playbook_error ")
+                    || m.content.starts_with("verification_feedback (")))
+        });
+        request.messages.push(ModelMessage {
+            role: "user".into(),
+            content: format!("Read-only verification of current goal: {facts}"),
+            image: None,
+        });
+        return Ok(request);
+    }
+    let prefix=json!({"system_prompt":CHECK,"initial_device_profile":{"access":"read_only"},"coordinates":"normalized 0..1",
         "tools":[{"type":"function","function":{"name":"report_verification","description":"Return the decision and concrete observable evidence.",
           "parameters":{"type":"object","properties":{"frame_seq":{"type":"integer"},"verdict":{"type":"string","enum":["verified","unmet","unknown"]},"observation":{"type":"string"}},
-          "required":["frame_seq","verdict","observation"],"additionalProperties":false}}}]}) }.to_string();
+          "required":["frame_seq","verdict","observation"],"additionalProperties":false}}}]}).to_string();
     let text = facts.to_string();
     if let Some(window) = rt.ctx.context_config.context_window
         && (prefix.len() + text.len()).div_ceil(3) + 1024 > window as usize
@@ -195,7 +260,8 @@ pub(crate) async fn verify(
     transport: &dyn ModelTransport,
     rt: &mut TurnRuntime<'_, '_>,
     proposal: &Proposal,
-) -> Check {
+    snapshot: Option<ModelTurnRequest>,
+) -> Result<Decision, &'static str> {
     let current = rt.frame_rx.borrow().as_ref().map(|frame| frame.frame_seq);
     rt.ctx
         .completion
@@ -203,11 +269,87 @@ pub(crate) async fn verify(
     let seq = proposal
         .image
         .ok_or("missing current image for independent verification")?;
-    let request = request(
-        rt,
-        seq,
-        transport.action_format() == omni_cua_model::ActionFormat::Playbook,
-    )?;
+    let playbook = snapshot.is_some();
+    let mut request = request(rt, seq, snapshot)?;
+    let mut reads = 0;
+    let mut reformatted = false;
+    loop {
+        if playbook && let Some(window) = rt.ctx.context_config.context_window {
+            let estimate = request.static_prefix_json.len().div_ceil(3)
+                + request
+                    .messages
+                    .iter()
+                    .map(|m| m.content.len().div_ceil(3) + usize::from(m.image.is_some()) * 1024)
+                    .sum::<usize>();
+            if estimate > window as usize {
+                return Err("insufficient context for independent verification");
+            }
+        }
+        let reports = match exchange(transport, rt, &request).await {
+            Err("missing verification newline") if playbook && !reformatted => {
+                reformatted = true;
+                request.messages.push(ModelMessage{role:"user".into(),content:"Missing newline. Submit the single read-only report followed by a newline and #end.".into(),image:None});
+                continue;
+            }
+            result => result?,
+        };
+        if playbook
+            && let [ModelEvent::CommandLine(line)] = reports.as_slice()
+            && let Some(op) = crate::archive::Read::parse(line)
+        {
+            reads += 1;
+            if reads > 3 {
+                return Err("verification memory read budget exhausted");
+            }
+            let lookup = rt.mem.working_mut().archive.read(op);
+            let ctx = &mut *rt.ctx;
+            let (urgent, hub) = rt.steer.split_mut();
+            let result = tokio::select! {
+                biased;
+                _=wait_cancelled(ctx.cancel_rx,ctx.sdk_cancel_rx)=>return Err("verification cancelled"),
+                _=crate::frame_wait::wait_disconnected(rt.frame_rx)=>return Err("device video frame stream closed"),
+                _=tokio::time::sleep_until(ctx.deadline)=>return Err("verification timed out"),
+                _=wait_urgent_steer(urgent,hub)=>return Err("goal changed during verification"),
+                value=lookup=>value
+            };
+            let live = ctx.completion.verification_image(seq).map(|img| (seq, img));
+            request.messages.push(ModelMessage {
+                role: "assistant".into(),
+                content: line.clone(),
+                image: None,
+            });
+            let cap = ctx.context_config.max_context_images;
+            let reply = crate::archive::reply(result, live, cap);
+            if let Some(max) = cap
+                && reply.len() == 2
+            {
+                // Compact the private read-only branch only. Preserve the shared snapshot.
+                let mut keep = max.saturating_sub(2);
+                for m in request
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .filter(|m| m.image.is_some())
+                {
+                    if keep == 0 {
+                        m.image = None;
+                    } else {
+                        keep -= 1;
+                    }
+                }
+            }
+            request.messages.extend(reply);
+            continue;
+        }
+        return decide(parse(reports, seq)?, playbook, rt, proposal);
+    }
+}
+
+async fn exchange(
+    transport: &dyn ModelTransport,
+    rt: &mut TurnRuntime<'_, '_>,
+    request: &ModelTurnRequest,
+) -> Result<Vec<ModelEvent>, &'static str> {
     let ctx = &mut *rt.ctx;
     ctx.turn_count += 1;
     let dir = ctx.diagnostics.as_ref().map(|d| d.turn(ctx.turn_count));
@@ -220,7 +362,7 @@ pub(crate) async fn verify(
         _=tokio::time::sleep_until(ctx.deadline)=>return Err("verification timed out"),
         _=wait_urgent_steer(urgent,hub)=>return Err("goal changed during verification"),
         pair=async{
-            tokio::join!(TaskTrace::scope(dir,transport.stream_turn(&request,tx)),async move{
+            tokio::join!(TaskTrace::scope(dir,transport.stream_turn(request,tx)),async move{
                 let mut items=Vec::new();
                 while let Some(e)=rx.recv().await{
                     items.push(e);
@@ -230,6 +372,15 @@ pub(crate) async fn verify(
             })
         }=>pair,
     };
+    if matches!(
+        &result,
+        Err(omni_cua_model::ModelTransportError::MissingPlaybookNewline)
+    ) && events
+        .as_ref()
+        .is_ok_and(|items| items.iter().all(|e| matches!(e, ModelEvent::Usage { .. })))
+    {
+        return Err("missing verification newline");
+    }
     result.map_err(|_| "isolated verification transport failed")?;
     let mut reports = Vec::new();
     for ev in events? {
@@ -256,7 +407,7 @@ pub(crate) async fn verify(
             reports.push(ev);
         }
     }
-    parse(reports, seq)
+    Ok(reports)
 }
 
 #[cfg(test)]

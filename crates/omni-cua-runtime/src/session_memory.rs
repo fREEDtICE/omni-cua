@@ -129,6 +129,8 @@ pub(crate) struct SentTurnSnapshot {
 /// Owned conversation state checked out exclusively by the active task and returned on drop.
 #[derive(Debug, Default)]
 pub(crate) struct WorkingMemory {
+    pub(crate) archive: crate::archive::Archive,
+    pub(crate) recall_pair: bool,
     session: Option<AppendOnlySession>,
     pub(crate) turn_images: HashMap<u64, ModelImage>,
     pub(crate) tool_feedback: Option<Vec<String>>,
@@ -146,7 +148,6 @@ impl WorkingMemory {
         coord_space: CoordSpace,
         format: omni_cua_model::ActionFormat,
         initial_profile: &DeviceProfile,
-        mode: ContextMode,
     ) -> Result<&mut AppendOnlySession, PrefixError> {
         if self.session.is_none() {
             use omni_cua_model::ActionFormat;
@@ -157,8 +158,6 @@ impl WorkingMemory {
                 ActionFormat::Json => default_system_prompt(coord_space),
             };
             self.session = Some(AppendOnlySession::build(&prompt, initial_profile, native)?);
-        } else if mode == ContextMode::Fresh {
-            self.reset_for_preempt();
         }
         match self.session.as_mut() {
             Some(session) => Ok(session),
@@ -172,6 +171,8 @@ impl WorkingMemory {
         if let Some(session) = self.session.as_mut() {
             session.clear_entries();
         }
+        self.archive.reset();
+        self.recall_pair = false;
         self.turn_images.clear();
         self.usage_anchor = None;
         self.recent_ledger.clear();
@@ -290,6 +291,12 @@ impl WorkingMemory {
         cfg: ContextConfig,
         pin_after: Option<u64>,
     ) -> Result<(Vec<ModelMessage>, Option<CompactionReport>), CompactionError> {
+        let min_images = if std::mem::take(&mut self.recall_pair) {
+            2
+        } else {
+            1
+        };
+        let keep = cfg.effective_keep_images().max(min_images);
         let before_tokens = self.estimate_prompt_tokens();
         let mut dropped_images = 0usize;
         let mut folded_entries = 0usize;
@@ -300,7 +307,6 @@ impl WorkingMemory {
         if let Some(max_images) = cfg.max_context_images
             && self.turn_images.len() > max_images
         {
-            let keep = cfg.effective_keep_images();
             let compact_text = cfg.compaction_mode == CompactionMode::Deterministic;
             let dropped = self.offload_oldest_images(keep, compact_text);
             if dropped > 0 {
@@ -324,7 +330,6 @@ impl WorkingMemory {
 
             if self.estimate_prompt_tokens() >= high_watermark {
                 // Level 1: batch offload older frame images down to `keep_recent_images`.
-                let keep = cfg.effective_keep_images();
                 let dropped = self.offload_oldest_images(keep, true);
                 if dropped > 0 {
                     dropped_images = dropped_images.saturating_add(dropped);
@@ -345,7 +350,7 @@ impl WorkingMemory {
 
                 // Emergency visual trim: keep only the latest screenshot if still over window.
                 if self.estimate_prompt_tokens() > window_u64 && self.turn_images.len() > 1 {
-                    let extra_dropped = self.offload_oldest_images(1, true);
+                    let extra_dropped = self.offload_oldest_images(min_images, true);
                     if extra_dropped > 0 {
                         dropped_images = dropped_images.saturating_add(extra_dropped);
                         self.usage_anchor = None;
@@ -525,14 +530,17 @@ impl WorkingMemory {
 /// Locked only in short synchronous critical sections — NEVER held across `.await`.
 #[derive(Debug)]
 pub(crate) struct SessionMemory {
+    archive: crate::archive::Control,
     working: Option<WorkingMemory>,
     status: SessionStatus,
 }
 
 impl SessionMemory {
     pub(crate) fn new(session_id: String, deploy_mode: DeployMode) -> Self {
+        let working = WorkingMemory::default();
         Self {
-            working: Some(WorkingMemory::default()),
+            archive: working.archive.control.clone(),
+            working: Some(working),
             status: SessionStatus {
                 session_id,
                 deploy_mode,
@@ -555,6 +563,8 @@ impl SessionMemory {
     }
 
     pub(crate) fn mark_closed(&mut self) {
+        self.archive.close();
+        self.working.take();
         self.status.phase = SessionPhase::Closed;
         self.status.active_goal = None;
         self.status.pending_queue_len = 0;
@@ -627,6 +637,10 @@ impl Drop for WorkingMemoryGuard {
             return;
         };
         if let Ok(mut guard) = self.slot.lock() {
+            if guard.status.phase == SessionPhase::Closed {
+                return;
+            }
+            working.archive.idle();
             guard.sync_from_working(&working);
             if guard.status.phase == SessionPhase::Running {
                 guard.status.phase = SessionPhase::Idle;
@@ -643,11 +657,7 @@ fn estimate_text_tokens(text: &str) -> u64 {
 }
 
 fn bytes_to_tokens(len: usize) -> u64 {
-    if len == 0 {
-        0
-    } else {
-        (len as u64).div_ceil(3)
-    }
+    (len as u64).div_ceil(3)
 }
 
 // Inspect a fixed-size decoded prefix across Base64 line wraps, including short images

@@ -19,6 +19,32 @@ pub(crate) enum PixelInterrupt {
 }
 
 impl TaskContext<'_> {
+    pub(super) fn previous_image<'mem>(
+        &self,
+        memory: &'mem WorkingMemory,
+        frame: &FramePacket,
+    ) -> Option<&'mem omni_cua_model::ModelImage> {
+        // The capture diff is relative to a device frame, which may never
+        // have reached the model. Compare with the last image in its context.
+        if self.completion.frame_size(&self.active_display_id) != Some((frame.width, frame.height))
+        {
+            return None;
+        }
+        let (_, prev) = memory.turn_images.iter().max_by_key(|(k, _)| *k)?;
+        (!prev.bytes.is_empty()).then_some(prev)
+    }
+
+    // Use exactly the same reuse rule for get_current_screen and delivery.
+    pub(crate) fn reusable_image(
+        &self,
+        memory: &WorkingMemory,
+        frame: &FramePacket,
+        image: &EncodedFrameImage,
+    ) -> Option<omni_cua_model::ModelImage> {
+        let prev = self.previous_image(memory, frame)?;
+        (image.mime_type == prev.mime_type && image.bytes == prev.bytes).then(|| prev.clone())
+    }
+
     pub(crate) async fn repeated_pixels(
         &mut self,
         steer: &mut ActiveSteerGuard,

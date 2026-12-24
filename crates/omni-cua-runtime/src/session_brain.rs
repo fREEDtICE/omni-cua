@@ -273,6 +273,7 @@ impl SessionBrain {
         }
         let _ = self.device.emergency_stop().await;
         self.device.shutdown().await;
+        crate::archive::flush().await;
     }
 
     /// Registers a per-task cancel channel atomically against `shutdown()` state.
@@ -386,6 +387,14 @@ impl SessionBrain {
             &mut sdk_rx,
         );
 
+        let memory = mem_guard.working_mut();
+        if req.context_mode == crate::ContextMode::Fresh {
+            memory.reset_for_preempt();
+        }
+        if self.transport.action_format() == omni_cua_model::ActionFormat::Playbook {
+            memory.archive.begin();
+            memory.archive.note("task", 0);
+        }
         self.run_task_loop(&mut ctx, &mut mem_guard, &mut steer_guard)
             .await;
         drop(steer_guard);
@@ -399,6 +408,10 @@ impl SessionBrain {
                 .working_mut()
                 .record_task_outcome(outcome, &detail);
         }
+        mem_guard
+            .working_mut()
+            .archive
+            .note("finished", ctx.total_steps);
         drop(mem_guard);
     }
 
@@ -643,12 +656,9 @@ impl SessionBrain {
         ctx.active_display_id = scan.profile.display.id.clone();
 
         let format = self.transport.action_format();
-        if let Err(err) = memory.ensure_session(
-            self.transport.config().coord_space,
-            format,
-            &scan.profile,
-            ctx.req.context_mode,
-        ) {
+        if let Err(err) =
+            memory.ensure_session(self.transport.config().coord_space, format, &scan.profile)
+        {
             ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
                 .await;
             return None;

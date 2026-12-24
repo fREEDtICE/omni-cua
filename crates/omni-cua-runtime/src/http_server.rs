@@ -256,6 +256,7 @@ impl Drop for CancelOnDropStream {
 
 /// Builds the Axum HTTP + SSE router exposing `docs/01-architecture-design.md` §8.1 endpoints.
 pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
+    crate::archive::startup();
     let state = ApiState {
         device_factory,
         sessions: Arc::new(RwLock::new(HashMap::new())),

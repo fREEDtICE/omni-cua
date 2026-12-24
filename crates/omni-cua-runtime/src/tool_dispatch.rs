@@ -109,6 +109,9 @@ impl Group {
             Source::Native { content, reasoning } => (content, reasoning),
             Source::Playbook(line) => {
                 let memory = rt.mem.working_mut();
+                if let Some(result) = results.first() {
+                    memory.archive.command(line, result);
+                }
                 memory.append_turn("assistant", format!("{line}\n"));
                 memory.append_turn("user", format!("command_result: {}", json!(results)));
                 rt.mem.sync_status();
@@ -304,6 +307,11 @@ pub(crate) async fn dispatch(
     perf: &mut TurnPerfAcc,
     proposal: &crate::completion::Proposal,
 ) -> Result<(), TurnOutcome> {
+    if let ModelEvent::CommandLine(line) = &event
+        && let Some(op) = crate::archive::Read::parse(line)
+    {
+        return recall(rt, flags, line, op, proposal.image).await;
+    }
     if flags.actions_executed && matches!(&event,ModelEvent::CommandLine(line) if line=="#look") {
         flags.observe = true;
         return Ok(());
@@ -358,10 +366,12 @@ pub(crate) async fn dispatch(
                 return Ok(());
             }
             Operation::Complete(claim) => {
-                group.record(
-                    rt,
-                    vec![json!({"ok":true,"status":"submitted","frame_seq":claim.frame_seq})],
-                );
+                if !playbook {
+                    group.record(
+                        rt,
+                        vec![json!({"ok":true,"status":"submitted","frame_seq":claim.frame_seq})],
+                    );
+                }
                 flags.decision = Some(TurnDecision::Complete(Some(claim.summary)));
                 return Ok(());
             }
@@ -433,5 +443,44 @@ pub(crate) async fn dispatch(
     if let Some(screen) = update {
         rt.deliver_screen(screen).await?;
     }
+    Ok(())
+}
+
+async fn recall(
+    rt: &mut TurnRuntime<'_, '_>,
+    flags: &mut TurnExecFlags,
+    line: &str,
+    op: crate::archive::Read,
+    seq: Option<u64>,
+) -> Result<(), TurnOutcome> {
+    flags.observe = true;
+    if flags.actions_executed {
+        return Ok(());
+    }
+    rt.ctx.tools.reads += 1;
+    if rt.ctx.tools.reads > 32 {
+        rt.ctx
+            .fail_and_emit(
+                AtomErrorCode::InternalError,
+                "read-only tool budget exhausted",
+            )
+            .await;
+        return Err(TurnOutcome::Terminated);
+    }
+    let pending = rt.mem.working_mut().archive.read(op);
+    let result = query(rt, async { Ok(pending.await) }).await?;
+    let live = seq.and_then(|s| Some((s, rt.ctx.completion.verification_image(s)?)));
+    let memory = rt.mem.working_mut();
+    memory.append_turn("assistant", format!("{line}\n"));
+    let reply = crate::archive::reply(result, live, rt.ctx.context_config.max_context_images);
+    memory.recall_pair = reply.len() == 2;
+    for message in reply {
+        let key = memory.append_turn("user", message.content);
+        if let Some(image) = message.image {
+            memory.turn_images.insert(key, image);
+        }
+    }
+    flags.actions_executed = true;
+    rt.mem.sync_status();
     Ok(())
 }
