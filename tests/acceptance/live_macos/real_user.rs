@@ -73,7 +73,7 @@ async fn task(
 ) -> (String, Value) {
     let desktop = Desktop::open(remote, config.clone()).await;
     // Include navigation and eleven independently shuffled layouts in the same user task.
-    let board = if id == "23" {
+    let mut board = if id == "23" {
         Some(Board::start().await)
     } else {
         None
@@ -83,16 +83,21 @@ async fn task(
         None => (goal(id), 12, 180),
     };
     let response = async {
-        desktop
+        let mut response = desktop
             .client
             .post(format!("{}/tasks", desktop.url))
             .timeout(Duration::from_secs(seconds + 20))
             .json(&json!({"goal":instruction, "max_steps":steps, "timeout_ms":seconds * 1000}))
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await
+            .error_for_status()?;
+        let Some(page) = &mut board else {
+            return response.text().await;
+        };
+        while let Some(chunk) = response.chunk().await? {
+            page.receive(&chunk);
+        }
+        Ok(page.take_wire())
     }
     .await;
     if response.is_err() {
@@ -240,6 +245,7 @@ async fn e2e_01_browser() {
     launch_browser("01-browser", "browser").await;
 }
 
+// E2E-01 and E2E-09 supplementary trial, not a substitute for either baseline.
 #[tokio::test]
 async fn e2e_23_number_shuffle() {
     let _desktop = DESKTOP.lock().await;

@@ -1,5 +1,7 @@
-//! E2E-23. A per-run loopback page, with no access to the model or the task stream.
+//! E2E-23 trial. Supplement E2E-01 browser navigation and E2E-09 target clicks.
+//! The loopback page has no access to the model or the task stream.
 use crate::e2e_harness::spawn_http_router;
+use crate::user_evidence::Timeline;
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
@@ -9,22 +11,23 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const PAGE: &str = "/number-shuffle.html";
 
 #[derive(Default)]
 struct Round {
     served: bool,
-    ready: bool,
+    ready_at: Option<Instant>,
     invalid: bool,
     clicks: Vec<u64>,
 }
 
 impl Round {
     fn record(&mut self, event: &Value) {
-        if self.served && !self.ready && event == "ready" {
-            self.ready = true;
-        } else if self.ready
+        if self.served && self.ready_at.is_none() && event == "ready" {
+            self.ready_at = Some(Instant::now());
+        } else if self.ready_at.is_some()
             && self.clicks.len() < 11
             && let Some(n @ 0..=15) = event.as_u64()
         {
@@ -38,12 +41,15 @@ impl Round {
 
 pub(super) struct Board {
     pub(super) url: String,
+    started: Instant,
+    timeline: Timeline,
     round: Arc<Mutex<Round>>,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl Board {
     pub(super) async fn start() -> Self {
+        let started = Instant::now();
         let round = Arc::new(Mutex::new(Round::default()));
         let inbox = round.clone();
         let served = round.clone();
@@ -82,6 +88,8 @@ impl Board {
         let (base, server) = spawn_http_router(router).await;
         Self {
             url: format!("{base}{PAGE}"),
+            started,
+            timeline: Timeline::default(),
             round,
             server,
         }
@@ -91,9 +99,29 @@ impl Board {
         crate::user_evidence::goal("23").replace("{url}", &self.url)
     }
 
+    pub(super) fn receive(&mut self, chunk: &[u8]) {
+        self.timeline
+            .receive(chunk, self.started.elapsed().as_micros());
+    }
+
+    pub(super) fn take_wire(&mut self) -> String {
+        String::from_utf8(std::mem::take(&mut self.timeline.wire)).expect("task SSE must be UTF-8")
+    }
+
     pub(super) fn snapshot(&self) -> Value {
         let round = self.round.lock().unwrap();
-        json!({"ready":round.ready,"invalid":round.invalid,"clicks":round.clicks})
+        // A navigation batch may finish after the page loads. Split at the
+        // complete plan event, not at its last receipt. Both clocks are local.
+        let navigation = round.ready_at.map(|ready| {
+            let boundary = ready.duration_since(self.started).as_micros();
+            self.timeline
+                .timings
+                .iter()
+                .filter(|(name, us)| name == "action_planned" && *us < boundary)
+                .count()
+        });
+        json!({"ready":round.ready_at.is_some(), "navigation_batches":navigation,
+               "invalid":round.invalid, "clicks":round.clicks})
     }
 }
 
@@ -111,43 +139,46 @@ pub(super) fn matches_round(board: &Value, plans: &[&[Value]]) -> bool {
     {
         return false;
     }
-    let mut interacted = false;
+    let Some(before) = board["navigation_batches"].as_u64().map(|n| n as usize) else {
+        return false;
+    };
+    let Some((navigation, clicks)) = plans.split_at_checked(before) else {
+        return false;
+    };
+    if !navigation.iter().flat_map(|plan| plan.iter()).any(|op| {
+        matches!(
+            op["op"].as_str(),
+            Some("os_open" | "key_down" | "text_input" | "pointer_down")
+        )
+    }) {
+        return false;
+    }
     let mut down = false;
     let mut pairs = 0;
-    for op in plans.iter().flat_map(|plan| plan.iter()) {
-        // Opening the page can use an OS launch, browser shortcuts or the mouse.
-        if matches!(
-            op["op"].as_str(),
-            Some("os_open" | "key_down" | "text_input")
-        ) {
-            interacted = true;
-        }
+    for op in clicks.iter().flat_map(|plan| plan.iter()) {
         if op["button"] != "left" {
             continue;
         }
         match op["op"].as_str() {
             Some("pointer_down") if !down => down = true,
             Some("pointer_up") if down => {
-                if interacted {
-                    pairs += 1;
-                }
-                interacted = true;
+                pairs += 1;
                 down = false;
             }
             Some("pointer_down" | "pointer_up") => return false,
             _ => (),
         }
     }
-    // Additional clicks may have been needed to open the browser and navigate.
-    !down && pairs >= 11
+    !down && pairs == 11
 }
 
 #[tokio::test]
 async fn e2e_23_check_browser_target_and_reject_incomplete_or_replayed_clicks() {
     // Controlled regression only. The macOS user test requires an actual browser and SSE.
     use crate::commands_e2e::emit;
-    let board = Board::start().await;
+    let mut board = Board::start().await;
     let open = emit("open", &json!({"target":{"kind":"url","value":board.url}}));
+    board.receive(b"event: action_planned\n\n");
     let url = open["atoms"][0]["target"]["value"].as_str().unwrap();
     assert!(board.goal().contains(url));
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -188,14 +219,28 @@ async fn e2e_23_check_browser_target_and_reject_incomplete_or_replayed_clicks() 
         StatusCode::NO_CONTENT
     );
     for n in 0..=10 {
+        board.receive(b"event: action_planned\n\n");
         assert!(!matches_round(&board.snapshot(), &plans));
         assert_eq!(
             post(json!(n)).await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
     }
+    assert_eq!(
+        board.take_wire().matches("event: action_planned").count(),
+        12
+    );
     let snapshot = board.snapshot();
+    assert_eq!(snapshot["navigation_batches"], 1);
     assert!(matches_round(&snapshot, &plans));
+    let mut double_click = plans.to_vec();
+    double_click.push(atoms);
+    assert!(!matches_round(&snapshot, &double_click));
+    let mut with_navigation = plans.to_vec();
+    with_navigation.insert(0, atoms);
+    let mut two_before_ready = snapshot.clone();
+    two_before_ready["navigation_batches"] = json!(2);
+    assert!(matches_round(&two_before_ready, &with_navigation));
     assert!(!matches_round(&snapshot, &plans[1..]));
     assert!(!matches_round(&snapshot, &plans[..11]));
     let mut out_of_order = snapshot.clone();
@@ -204,7 +249,7 @@ async fn e2e_23_check_browser_target_and_reject_incomplete_or_replayed_clicks() 
     for bad in [json!("reset"), json!("ready"), json!("invalid"), json!(10)] {
         let mut round = Round {
             served: true,
-            ready: true,
+            ready_at: Some(Instant::now()),
             ..Round::default()
         };
         round.record(&bad);
