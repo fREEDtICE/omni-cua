@@ -506,6 +506,182 @@ mod injected {
     }
 
     #[tokio::test]
+    async fn failpoint_before_atom_and_release_hooks_observe_each_driver_boundary() {
+        let _scenario = fail::FailScenario::setup();
+        let driver = Arc::new(RecordingDriver::default());
+        let runner = BatchRunner::new(Arc::clone(&driver));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        for hook in [
+            "action::batch::before_atom_exec",
+            "action::emergency_stop::during_release",
+        ] {
+            let seen = Arc::clone(&samples);
+            let trace = Arc::clone(&driver);
+            fail::cfg_callback(hook, move || {
+                seen.lock().unwrap().push((hook, trace.snapshot().len()));
+            })
+            .unwrap();
+        }
+        assert_stop_releases_both(&runner, &driver).await;
+        assert_eq!(
+            *samples.lock().unwrap(),
+            vec![
+                ("action::batch::before_atom_exec", 0),
+                ("action::batch::before_atom_exec", 1),
+                ("action::emergency_stop::during_release", 2),
+                ("action::emergency_stop::during_release", 3),
+            ]
+        );
+    }
+
+    async fn assert_stop_releases_both(
+        runner: &BatchRunner<RecordingDriver>,
+        driver: &RecordingDriver,
+    ) {
+        let down = AtomOp::KeyDown {
+            key: KeyCode::Shift,
+        };
+        let press = AtomOp::PointerDown {
+            button: PointerButton::Left,
+            pointer_id: 0,
+        };
+        runner
+            .execute_batch(&[down.clone(), press.clone()])
+            .await
+            .unwrap();
+        assert!(!runner.is_state_clean().await);
+        runner.emergency_stop().await;
+        assert!(runner.is_state_clean().await);
+        assert_eq!(
+            driver.snapshot(),
+            vec![
+                down,
+                press,
+                AtomOp::PointerUp {
+                    button: PointerButton::Left,
+                    pointer_id: 0
+                },
+                AtomOp::KeyUp {
+                    key: KeyCode::Shift
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failpoint_release_fault_never_loses_pending_ups() {
+        let _scenario = fail::FailScenario::setup();
+        let hook = "action::emergency_stop::during_release";
+        for mode in [
+            "1*panic",
+            "1*off->1*panic",
+            "1*return(lost)",
+            "1*off->1*return(lost)",
+        ] {
+            let driver = Arc::new(RecordingDriver::default());
+            let runner = BatchRunner::new(Arc::clone(&driver));
+            fail::cfg(hook, mode).unwrap();
+            assert_stop_releases_both(&runner, &driver).await;
+            fail::remove(hook);
+        }
+    }
+
+    #[tokio::test]
+    async fn failpoint_before_atom_return_stops_delivery_and_releases_earlier_input() {
+        let _scenario = fail::FailScenario::setup();
+        let driver = Arc::new(RecordingDriver::default());
+        let runner = BatchRunner::new(Arc::clone(&driver));
+        let down = AtomOp::KeyDown {
+            key: KeyCode::Shift,
+        };
+        fail::cfg("action::batch::before_atom_exec", "1*off->1*return(lost)").unwrap();
+        let result = runner
+            .execute_batch(&[
+                down.clone(),
+                AtomOp::TextInput {
+                    text: "must not run".into(),
+                },
+            ])
+            .await;
+        assert!(
+            matches!(result, Err(ActionExecError::Driver { message, .. }) if message == "lost")
+        );
+        assert!(runner.is_state_clean().await);
+        assert_eq!(
+            driver.snapshot(),
+            vec![
+                down,
+                AtomOp::KeyUp {
+                    key: KeyCode::Shift
+                }
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failpoint_remote_disconnect_interrupts_an_in_flight_batch_and_releases_input() {
+        use omni_cua_harness_tests::{FixedDeviceFactory, StaticScanner, spawn_router};
+        use omni_cua_protocol::{AtomErrorCode, DeviceEndpoint};
+        use omni_cua_runtime::{DeviceNode, DeviceNodeError, LocalDeviceNode, RemoteDeviceNode};
+
+        let _scenario = fail::FailScenario::setup();
+        let driver = Arc::new(RecordingDriver::default());
+        let (local, _frames) =
+            LocalDeviceNode::new(Arc::new(StaticScanner::default()), driver.clone());
+        let local = Arc::new(local);
+        let factory = FixedDeviceFactory {
+            device: local.clone(),
+        };
+        let (url, server) =
+            spawn_router(omni_cua_node_server::build_node_router(Arc::new(factory)))
+                .await
+                .unwrap();
+        let remote = RemoteDeviceNode::connect(&url, &DeviceEndpoint::LocalDesktop)
+            .await
+            .unwrap();
+        fail::cfg(
+            "runtime::remote::rpc_disconnect_mid_batch",
+            "1*return(in_flight)",
+        )
+        .unwrap();
+
+        let down = AtomOp::KeyDown {
+            key: KeyCode::Shift,
+        };
+        let up = AtomOp::KeyUp {
+            key: KeyCode::Shift,
+        };
+        let batch = vec![
+            down.clone(),
+            AtomOp::Sleep { ms: 3000 },
+            AtomOp::TextInput {
+                text: "must not run".into(),
+            },
+            up.clone(),
+        ];
+        let error = tokio::time::timeout(Duration::from_secs(2), remote.execute_atoms(batch))
+            .await
+            .expect("expected a disconnect before the batch finished")
+            .unwrap_err();
+        assert!(matches!(error, DeviceNodeError::Disconnected {
+            code: AtomErrorCode::DeviceDisconnected, ref message
+        } if message.contains("in_flight")));
+
+        // Observe cancellation cleanup before stop/shutdown can conceal a stuck key.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !local.is_action_state_clean().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(driver.snapshot(), vec![down, up]);
+        remote.shutdown().await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn failpoint_mid_batch_error_releases_all_held_keys_and_pointers() {
         let scenario = fail::FailScenario::setup();
         let driver = Arc::new(RecordingDriver::default());

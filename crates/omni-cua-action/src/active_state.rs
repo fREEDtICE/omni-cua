@@ -170,7 +170,20 @@ fn spawn_non_cancellable_release<D: ActionDriver + 'static>(
     let active_state = Arc::clone(active_state);
     handle.spawn(async move {
         let _guard = counter_guard;
+        // A failing probe must never abandon inputs already drained from ActiveState.
+        // On return or panic, finish this and all remaining releases without more probes.
+        #[cfg(feature = "failpoints")]
+        let mut probe = Ok(None);
         for op in &release_ops {
+            #[cfg(feature = "failpoints")]
+            if matches!(probe, Ok(None)) {
+                probe = std::panic::catch_unwind(|| {
+                    omni_fail_point_return!(
+                        "action::emergency_stop::during_release",
+                        "release fault"
+                    )
+                });
+            }
             if driver.execute_atom(op).await.is_err() {
                 // Preserve unconfirmed releases for the next stop. Keep trying the remaining inputs.
                 let mut state = lock_active(&active_state);
@@ -184,6 +197,11 @@ fn spawn_non_cancellable_release<D: ActionDriver + 'static>(
                     _ => {}
                 }
             }
+        }
+        // Preserve the injected panic after every Up has been sent or re-queued.
+        #[cfg(feature = "failpoints")]
+        if let Err(payload) = probe {
+            std::panic::resume_unwind(payload);
         }
     });
 }
@@ -300,6 +318,8 @@ impl<D: ActionDriver + 'static> BatchRunner<D> {
             }
 
             omni_fail_point!("action::batch::mid_drag_pause");
+            let before_error =
+                omni_fail_point_return!("action::batch::before_atom_exec", "injected atom failure");
 
             if self.stop_epoch.load(Ordering::SeqCst) != my_epoch {
                 self.handoff_and_disarm(&mut guard);
@@ -307,9 +327,9 @@ impl<D: ActionDriver + 'static> BatchRunner<D> {
                 return Err(ActionExecError::EmergencyStopped);
             }
 
-            if let Some(reason) =
+            if let Some(reason) = before_error.or_else(|| {
                 omni_fail_point_return!("action::batch::mid_batch_error", "injected driver failure")
-            {
+            }) {
                 self.handoff_and_disarm(&mut guard);
                 self.drain_pending_cleanups().await;
                 return Err(ActionExecError::Driver {

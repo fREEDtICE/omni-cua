@@ -236,6 +236,83 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn tile_diff_tracks_motion_quiet_streaks_and_dirty_locations(
+        changes in prop::collection::vec(prop::option::of(0usize..160), 1..48),
+        settle in 1u32..=4,
+    ) {
+        // One pixel per tile makes the expected dirty region independent of clustering.
+        let mut gate = TileDiffGate::new(TileDiffConfig {
+            settle_quiet_frames: settle,
+            ..Default::default()
+        });
+        let mut pixels = [0u8; 160];
+        let initial = gate.evaluate(16, 10, &pixels).unwrap();
+        prop_assert!(initial.is_keyframe && initial.should_emit);
+        let mut last_motion = None;
+        for (step, changed) in changes.iter().enumerate() {
+            if let Some(i) = changed {
+                pixels[*i] ^= 255;
+                last_motion = Some(step);
+            }
+            let diff = gate.evaluate(16, 10, &pixels).unwrap();
+            prop_assert_eq!(diff.should_emit, changed.is_some());
+            prop_assert!(!diff.is_keyframe);
+            prop_assert_eq!(diff.ui_settled, last_motion.is_some_and(|m| step - m == settle as usize));
+            if let Some(i) = changed {
+                let x = ((i % 16) as f32 + 0.5) / 16.;
+                let y = ((i / 16) as f32 + 0.5) / 10.;
+                prop_assert_eq!(diff.changed_ratio, 1.0 / 160.0);
+                prop_assert_eq!(diff.dirty_rects.len(), 1);
+                let r = diff.dirty_rects[0];
+                prop_assert!(r.x <= x && x < r.x + r.width && r.y <= y && y < r.y + r.height);
+                prop_assert!((r.width * r.height - 1.0 / 160.0).abs() < 1e-6);
+            } else {
+                prop_assert!(diff.dirty_rects.is_empty());
+                prop_assert_eq!(diff.changed_ratio, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn stagnation_tracks_only_consecutive_quiet_steps(
+        limit in 1u32..=8,
+        observations in prop::collection::vec(0u8..6, 1..96),
+    ) {
+        let mut guard = StagnationGuard::new(limit, 0.0025);
+        let mut quiet = 0;
+        for (i, sample) in observations.into_iter().enumerate() {
+            if sample == 0 {
+                guard.reset();
+                quiet = 0;
+                prop_assert_eq!(guard.consecutive_stagnant(), 0);
+                continue;
+            }
+            let ratio = match sample {
+                1 => 0.01,
+                2 => 0.0025,
+                3 => f32::NAN,
+                _ => 0.0,
+            };
+            quiet = if sample == 1 { 0 } else { quiet + 1 };
+            let step = i as u32 + 1;
+            let elapsed = u64::from(step) * 10;
+            let event = guard.observe_step(ratio, step, elapsed);
+            prop_assert_eq!(guard.consecutive_stagnant(), quiet);
+            prop_assert_eq!(event.is_some(), quiet >= limit);
+            if let Some(event) = event {
+                let correct = matches!(event, SseEvent::TaskStagnated {
+                    total_steps, total_elapsed_ms, ..
+                } if total_steps == step && total_elapsed_ms == elapsed);
+                prop_assert!(correct);
+            }
+        }
+    }
+}
+
 #[test]
 fn l1_tile_diff_suppresses_static_frames_extracts_local_dirty_rect_and_detects_ui_settled() {
     let mut gate = TileDiffGate::new(TileDiffConfig::default());

@@ -364,7 +364,28 @@ async fn execute_atoms_handler(
         };
         return node_error_response(StatusCode::BAD_REQUEST, kind, code, msg.to_string());
     }
-    match hosted.device.execute_atoms(req.atoms).await {
+    let execution = hosted.device.execute_atoms(req.atoms);
+    // Poll the actual device first. A pending batch loses its RPC before the
+    // response, dropping the same future as a disconnected caller would.
+    #[cfg(feature = "failpoints")]
+    let execution = async {
+        tokio::select! {
+            biased;
+            result = execution => result,
+            message = async {
+                match omni_cua_failpoints::omni_fail_point_return!(
+                    "runtime::remote::rpc_disconnect_mid_batch", "in-flight RPC disconnected"
+                ) {
+                    Some(message) => message,
+                    None => std::future::pending().await,
+                }
+            } => Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message,
+            }),
+        }
+    };
+    match execution.await {
         Ok(receipts) => (StatusCode::OK, Json(NodeAtomsResponse { receipts })).into_response(),
         Err(err) => device_node_error_response(&err),
     }
