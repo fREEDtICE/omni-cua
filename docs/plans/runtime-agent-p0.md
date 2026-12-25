@@ -5,7 +5,9 @@ authority: reference
 
 # Runtime Agent P0 验证基线
 
-基线为 `codex/runtime-agent-react` 的 `76f7d05`。**真实二进制在两种无新画面的路径上误报完成。DeepSeek 的图片和工具结果回传可以继续试验，尚无单次调用已封口的可靠信号。** 因此优先处理 [P1 完成裁决](runtime-agent.md#L59)，保留现有生产模型接入方式。
+> **历史参考（K4）**。本记录针对 v1.1 视觉执行链路，文中的阶段、接口和代码位置对应记录时的版本。现行架构见 [v2.0 总体设计](../01-architecture-design.md)。
+
+基线为 `codex/runtime-agent-react` 的 `76f7d05`。**真实二进制在两种无新画面的路径上误报完成。DeepSeek 的图片和工具结果回传可以继续试验，尚无单次调用已封口的可靠信号。** 因此优先处理 [P1 完成裁决](runtime-agent.md#何时允许提交完成)，保留现有生产模型接入方式。
 
 ## 完成与证据
 

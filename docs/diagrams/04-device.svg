@@ -1,0 +1,315 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1188" style="width:100%;height:auto;display:block" viewBox="0 0 1680 1188" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" xml:lang="zh-CN" role="img" aria-labelledby="title desc">
+<title id="title">omni-cua · 设备侧的采集与执行闭环</title>
+<desc id="desc">沿右侧向下看动作如何落到系统，再沿左侧向上看画面如何返回。采集常驻运行，空闲时过滤静止帧，写操作完成后会专门请求一次观测。</desc>
+<g id="s4-device">
+<rect x="0" y="0" width="1680" height="1188" rx="0" fill="#F7F9FC" stroke="none" stroke-width="1.5"/>
+<g id="s4-heading">
+<path d="M61 41H73L84 29H98 M73 41L84 53H98" fill="none" stroke="#1B58CC" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="61" cy="41" r="4.5" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="29" r="4.5" fill="#6741B6" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="53" r="4.5" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="114" y="49" font-size="26" fill="#102941" font-weight="720" text-anchor="start">omni-cua</text>
+<path d="M248 28v26" fill="none" stroke="#C8D6E3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="267" y="48" font-size="19" fill="#50677E" font-weight="500" text-anchor="start">运行时调用图谱</text>
+<a href="01-architecture.svg">
+<text x="835" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">01</text>
+<text x="865" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">系统架构</text>
+</a>
+<a href="02-sequence.svg">
+<text x="996" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">02</text>
+<text x="1026" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">任务时序</text>
+</a>
+<a href="03-model.svg">
+<text x="1157" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">03</text>
+<text x="1187" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">模型调用</text>
+</a>
+<a href="04-device.svg">
+<text x="1318" y="47" font-size="16" fill="#1B58CC" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">04</text>
+<text x="1348" y="48" font-size="18" fill="#1B58CC" font-weight="700" text-anchor="start">设备链路</text>
+</a>
+<rect x="1318" y="60" width="103" height="3" rx="1.5" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<a href="05-termination.svg">
+<text x="1479" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">05</text>
+<text x="1509" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">终态与控制</text>
+</a>
+<text x="58" y="105" font-size="39" fill="#102941" font-weight="720" text-anchor="start">设备侧的采集与执行闭环</text>
+<text x="60" y="143" font-size="21" fill="#344E67" font-weight="400" text-anchor="start">沿右侧向下看动作如何落到系统，再沿左侧向上看画面如何返回。采集常驻运行，空闲时过滤静止帧，写操作完成后会专门请求一次观测。</text>
+</g>
+<g id="s4-device-interface">
+<rect x="60" y="173" width="1560" height="85" rx="13" fill="#102941" stroke="none" stroke-width="1.5"/>
+<g transform="translate(86 199) scale(1.2500)">
+<path d="M4 8V4H20V8 M12 4V18 M2 10H6V14H2Z M18 10H22V14H18Z M10 18H14V22H10Z" fill="none" stroke="#80E5CF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="132" y="225" font-size="27" fill="#FFFFFF" font-weight="650" text-anchor="start">DeviceNode</text>
+<path d="M333 192V239" fill="none" stroke="#46647F" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="358" y="210" font-size="19.5" fill="#FFFFFF" font-weight="500" text-anchor="start">本地直接调用 LocalDeviceNode。远端由 RemoteDeviceNode 请求节点服务，再由节点调用设备实例。</text>
+<text x="358" y="239" font-size="18" fill="#C9DAEC" font-weight="420" text-anchor="start">远端 /frames 发送 NodeFrameEnvelope，内含帧元数据和可选 Base64 图像。对外任务事件 frame_delta 只带元数据。</text>
+<path d="M127 314 L127 268" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M127,259 L132.83,270 L121.17,270 Z"/>
+<text x="149" y="293" font-size="19.5" fill="#007965" font-weight="600" text-anchor="start">帧流上行  ·  subscribe_frames</text>
+<path d="M1051 259 L1051 305" fill="none" stroke="#A54A0B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M1051,314 L1045.17,303 L1056.83,303 Z"/>
+<text x="1073" y="293" font-size="19.5" fill="#A54A0B" font-weight="600" text-anchor="start">下发 Vec&lt;AtomOp&gt;</text>
+<path d="M1573 314 L1573 268" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M1573,259 L1578.83,270 L1567.17,270 Z"/>
+<text x="1552" y="293" font-size="19" fill="#007965" font-weight="600" text-anchor="end">返回 Vec&lt;AtomReceipt&gt;</text>
+</g>
+<g id="s4-capture">
+<rect x="60" y="315" width="620" height="146" rx="13" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<g transform="translate(81 334) scale(1.0833)">
+<path d="M1 12Q5 5 12 5Q19 5 23 12Q19 19 12 19Q5 19 1 12Z M15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12" fill="none" stroke="#007965" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="120" y="356" font-size="23.5" fill="#007965" font-weight="660" text-anchor="start">LatestFrameSlot  ·  发布最新画面</text>
+<text x="82" y="393" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">watch 通道只保留最新 FramePacket，另存最近 4 帧的图像。</text>
+<text x="82" y="423" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">Runtime 按 frame_seq 读取对应图像，避免帧号与画面错配。</text>
+<rect x="60" y="513" width="620" height="163" rx="13" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<text x="82" y="554" font-size="23.5" fill="#007965" font-weight="660" text-anchor="start">L1  ·  TileDiffGate 与 FineDiff</text>
+<text x="82" y="591" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">64 × 40 灰度签名分成 16 × 10 个瓦片，合并相邻变化区。</text>
+<text x="82" y="621" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">对细小变化补充 RGB 采样，确认稳定的局部差异。</text>
+<text x="82" y="651" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">通过门控后缩放并编码整帧，默认长边上限 1280 px。</text>
+<rect x="60" y="727" width="620" height="126" rx="13" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<text x="82" y="768" font-size="23.5" fill="#007965" font-weight="660" text-anchor="start">MacosScreenCapture  ·  常驻采集</text>
+<text x="82" y="805" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">ScreenCaptureKit 的 SCStream 回调读取 BGRA 像素。</text>
+<text x="82" y="835" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">BgraFrameProcessor 处理每个样本，几何变化时重置差分。</text>
+<path d="M174 512 L174 471" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M174,462 L179.83,473 L168.17,473 Z"/>
+<text x="196" y="494" font-size="18.5" fill="#007965" font-weight="550" text-anchor="start">发布元数据和 PNG / JPEG 图像</text>
+<path d="M174 726 L174 686" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M174,677 L179.83,688 L168.17,688 Z"/>
+<text x="196" y="708" font-size="18.5" fill="#007965" font-weight="550" text-anchor="start">process_bgra</text>
+</g>
+<g id="s4-dispatch">
+<rect x="1000" y="315" width="620" height="146" rx="13" fill="#FFFFFF" stroke="#F0C99C" stroke-width="1.5"/>
+<g transform="translate(1021 334) scale(1.0833)">
+<path d="M4 2L20 12L13 13L17 20L14 22L10 15L5 20Z" fill="none" stroke="#A54A0B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="1060" y="356" font-size="23.5" fill="#A54A0B" font-weight="660" text-anchor="start">LocalDeviceNode::execute_atoms</text>
+<text x="1022" y="393" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">BatchRunner 按序执行，已订阅时同时监听视频断开。</text>
+<text x="1022" y="423" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">全部成功后返回逐条回执，写批次另发采样请求。</text>
+<rect x="1000" y="513" width="620" height="163" rx="13" fill="#FFFFFF" stroke="#F0C99C" stroke-width="1.5"/>
+<text x="1022" y="554" font-size="23.5" fill="#A54A0B" font-weight="660" text-anchor="start">ActiveState  ·  跟踪按键与指针</text>
+<text x="1022" y="591" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">校验按下操作，在调用驱动前登记，抬起成功后清除。</text>
+<text x="1022" y="621" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">异常、取消或急停时补发 KeyUp / PointerUp。</text>
+<text x="1022" y="651" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">emergency_stop 检查是否还有未释放的输入。</text>
+<rect x="1000" y="727" width="620" height="126" rx="13" fill="#FFFFFF" stroke="#F0C99C" stroke-width="1.5"/>
+<text x="1022" y="768" font-size="23.5" fill="#A54A0B" font-weight="660" text-anchor="start">MacosActionDriver  ·  原生执行</text>
+<text x="1022" y="805" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">CoordMapper 将 [0, 1] 坐标换算为活动屏幕上的逻辑点。</text>
+<text x="1022" y="835" font-size="18.8" fill="#344E67" font-weight="400" text-anchor="start">根据原语分发到系统输入、剪贴板、应用或只读扫描。</text>
+<path d="M1514 462 L1514 503" fill="none" stroke="#A54A0B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M1514,512 L1508.17,501 L1519.83,501 Z"/>
+<text x="1492" y="494" font-size="18.5" fill="#A54A0B" font-weight="550" text-anchor="end">逐条分派，sleep 在批次内计时</text>
+<path d="M1514 677 L1514 717" fill="none" stroke="#A54A0B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M1514,726 L1508.17,715 L1519.83,715 Z"/>
+<text x="1492" y="708" font-size="18.5" fill="#A54A0B" font-weight="550" text-anchor="end">ActionDriver::execute_atom</text>
+</g>
+<g id="s4-observation">
+<path d="M999 398 L840 398 L840 530 L690 530" fill="none" stroke="#007965" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M681,530 L692,524.17 L692,535.83 Z"/>
+<rect x="694" y="424" width="292" height="74" rx="10" fill="#E1F5F0" stroke="none" stroke-width="1.5"/>
+<text x="840" y="452" font-size="18.5" fill="#007965" font-weight="600" text-anchor="middle" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">request_observation</text>
+<text x="840" y="481" font-size="17.7" fill="#007965" font-weight="500" text-anchor="middle">允许静止画面产生一次新样本</text>
+<rect x="720" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="569" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="584" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="599" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="599" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="599" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="599" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="614" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="614" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="614" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="614" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="629" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="629" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="629" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="644" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="659" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="659" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="659" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="674" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="674" width="13" height="13" rx="1.7" fill="#0F927B" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="674" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="689" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="720" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="735" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="750" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="765" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="780" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="795" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="810" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="825" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="840" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="855" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="870" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="885" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="900" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="915" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="930" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="945" y="704" width="13" height="13" rx="1.7" fill="#DDE7F0" stroke="none" stroke-width="1.5"/>
+<rect x="778" y="597" width="63" height="48" rx="2" fill="none" stroke="#007965" stroke-width="1.7"/>
+<rect x="883" y="657" width="33" height="33" rx="2" fill="none" stroke="#007965" stroke-width="1.7"/>
+<text x="840" y="749" font-size="17.5" fill="#007965" font-weight="560" text-anchor="middle">dirty_rects  ·  局部变化示意</text>
+<text x="840" y="785" font-size="17.5" fill="#50677E" font-weight="520" text-anchor="middle">默认变化阈值 0.25%</text>
+<text x="840" y="812" font-size="17.5" fill="#50677E" font-weight="520" text-anchor="middle">默认关键帧阈值 35%</text>
+</g>
+<g id="s4-os">
+<path d="M174 888 L174 863" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M174,854 L179.83,865 L168.17,865 Z"/>
+<path d="M1514 854 L1514 879" fill="none" stroke="#A54A0B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M1514,888 L1508.17,877 L1519.83,877 Z"/>
+<rect x="60" y="889" width="1560" height="62" rx="11" fill="#173859" stroke="none" stroke-width="1.5"/>
+<g transform="translate(83 905) scale(1.2083)">
+<path d="M4 3H20Q22 3 22 5V15Q22 17 20 17H4Q2 17 2 15V5Q2 3 4 3 M12 17V21 M7 21H17" fill="none" stroke="#C9E1FF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="130" y="929" font-size="22" fill="#FFFFFF" font-weight="660" text-anchor="start">macOS 桌面</text>
+<text x="329" y="928" font-size="19" fill="#E6F1FF" font-weight="450" text-anchor="start">屏幕录制权限用于采集。键鼠注入需要辅助功能权限。SystemScanner 读取显示器、前台应用与安装清单。</text>
+</g>
+<g id="s4-atom-ops">
+<rect x="60" y="974" width="1560" height="133" rx="12" fill="#FFFFFF" stroke="#C8D6E3" stroke-width="1.5"/>
+<text x="84" y="1018" font-size="24" fill="#102941" font-weight="650" text-anchor="start">13 个原语</text>
+<text x="84" y="1055" font-size="19" fill="#50677E" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">AtomOp</text>
+<path d="M241 994V1086" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="267" y="1011" font-size="19" fill="#102941" font-weight="650" text-anchor="start">指针与滚轮</text>
+<text x="267" y="1046" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">pointer_move · pointer_down</text>
+<text x="267" y="1076" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">pointer_up · wheel</text>
+<text x="604" y="1011" font-size="19" fill="#102941" font-weight="650" text-anchor="start">键盘与文本</text>
+<text x="604" y="1046" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">key_down · key_up</text>
+<text x="604" y="1076" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">text_input</text>
+<text x="882" y="1011" font-size="19" fill="#102941" font-weight="650" text-anchor="start">剪贴板</text>
+<text x="882" y="1046" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">clipboard_set</text>
+<text x="882" y="1076" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">clipboard_get</text>
+<text x="1150" y="1011" font-size="19" fill="#102941" font-weight="650" text-anchor="start">系统与时序</text>
+<text x="1150" y="1046" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">scan_device · scan_apps</text>
+<text x="1150" y="1076" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">os_open · sleep</text>
+</g>
+<g id="s4-sources">
+<path d="M60 1128H1620" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="60" y="1162" font-size="16" fill="#50677E" font-weight="600" text-anchor="start">源码</text>
+<text x="119" y="1162" font-size="15" fill="#50677E" font-weight="400" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">crates/omni-cua-capture/src/{pipeline,tile_diff,fine_diff,latest_frame}.rs · crates/omni-cua-action/src/{active_state,macos/driver,coord_mapper}.rs</text>
+<text x="1620" y="1162" font-size="17" fill="#102941" font-weight="600" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">04  /  05</text>
+</g>
+</g>
+</svg>
