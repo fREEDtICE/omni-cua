@@ -1,4 +1,4 @@
-// Read-only evidence for E2E-01 and E2E-11. Return only the result of the checks.
+// Read-only evidence for E2E-01, E2E-11 and E2E-23. Return only the result of the checks.
 import AppKit
 
 func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -36,26 +36,32 @@ func calculator(before: Bool) -> Bool {
 }
 
 // Inspect only the focused window and its rendered page, never a tab title or URL field.
-func examplePage(_ element: AXUIElement, depth: Int = 0) -> Bool {
+func renderedPage(_ element: AXUIElement, board: URL?, depth: Int = 0) -> Bool {
     guard depth < 32 else { return false }
     if attribute(element, "AXRole") as? String == "AXWebArea" {
         let url = attribute(element, "AXURL")
         let address = (url as? URL)?.absoluteString ?? url as? String
+        guard (attribute(element, "AXLoaded") as? Bool) != false,
+              (attribute(element, "AXBusy") as? Bool) != true else { return false }
+        if let board = board { return address == board.absoluteString }
         let title = attribute(element, "AXTitle") as? String
         return (address == "https://example.com/" || address == "https://example.com")
-            && title == "Example Domain" && (attribute(element, "AXLoaded") as? Bool) != false
-            && (attribute(element, "AXBusy") as? Bool) != true
+            && title == "Example Domain"
     }
     let children = attribute(element, "AXChildren") as? [AXUIElement] ?? []
-    return children.contains { examplePage($0, depth: depth + 1) }
+    return children.contains { renderedPage($0, board: board, depth: depth + 1) }
 }
 
-func browser(safari: Bool) -> Bool {
+func browser(safari: Bool, board: URL? = nil) -> Bool {
     let workspace = NSWorkspace.shared
     guard AXIsProcessTrusted(), let app = workspace.frontmostApplication,
           let id = app.bundleIdentifier, !app.isHidden else { return false }
     if safari {
         guard id == "com.apple.Safari" else { return false }
+    } else if let board = board {
+        guard workspace.urlsForApplications(toOpen: board).contains(where: {
+            Bundle(url: $0)?.bundleIdentifier == id
+        }) else { return false }
     } else {
         guard let site = URL(string: "https://example.com/"),
               let handler = workspace.urlForApplication(toOpen: site),
@@ -67,7 +73,7 @@ func browser(safari: Bool) -> Bool {
     let window = focused as! AXUIElement
     return attribute(window, "AXRole") as? String == "AXWindow"
         && attribute(window, "AXMinimized") as? Bool == false
-        && (safari || examplePage(window)) && app.isActive
+        && (safari || renderedPage(window, board: board)) && app.isActive
 }
 
 let check = CommandLine.arguments.last
@@ -77,6 +83,10 @@ case "baseline": ok = AXIsProcessTrusted() && calculator(before: true)
 case "calculator": ok = AXIsProcessTrusted() && calculator(before: false)
 case "safari": ok = browser(safari: true)
 case "browser": ok = browser(safari: false)
+case let arg? where arg.hasPrefix("http://127.0.0.1:"):
+    guard let url = URL(string: arg), url.host == "127.0.0.1",
+          url.port != nil, url.path == "/number-shuffle.html" else { exit(1) }
+    ok = browser(safari: false, board: url)
 default: ok = false
 }
 exit(ok ? 0 : 1)

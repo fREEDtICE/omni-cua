@@ -23,7 +23,7 @@ def options():
                      help="Review an original report offline and preserve its test verdict")
     cli.add_argument("--list", action="store_true", help="List selected tests without running them")
     cli.add_argument("--case", choices=["01", "01-safari", "01-browser", "01-scroll", "08",
-                                       "11", "16", "16-local", "16-remote", "18"],
+                                       "11", "16", "16-local", "16-remote", "18", "23"],
                      help="Run one task or all paths under a case number")
     cli.add_argument("--provider", choices=["ollama", "deepseek"])
     cli.add_argument("--protocol", choices=["json", "native", "playbook"],

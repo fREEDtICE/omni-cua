@@ -1,6 +1,8 @@
-//! Genuine model + macOS tasks. No fixture HTTP server, model relay, or injected actions.
+//! Genuine model + macOS tasks. No model relay or injected actions.
+//! E2E-23 serves only the target page and records its clicks on loopback.
 //! The only input to the public task endpoint is the original user goal and run limits.
 use super::{Canvas, DESKTOP, Desktop, assert_terminal, released};
+use crate::number_shuffle::{Board, matches_round};
 use crate::user_evidence::{
     browser_profile, circle, continuous_drag, editor_result, editor_returns, goal, page_at_bottom,
     slider_result, smooth_drag, verified_batches,
@@ -70,12 +72,22 @@ async fn task(
     target: Option<&mut Canvas>,
 ) -> (String, Value) {
     let desktop = Desktop::open(remote, config.clone()).await;
+    // Include navigation and eleven independently shuffled layouts in the same user task.
+    let board = if id == "23" {
+        Some(Board::start().await)
+    } else {
+        None
+    };
+    let (instruction, steps, seconds) = match &board {
+        Some(page) => (page.goal(), 32, 600),
+        None => (goal(id), 12, 180),
+    };
     let response = async {
         desktop
             .client
             .post(format!("{}/tasks", desktop.url))
-            .timeout(Duration::from_secs(200))
-            .json(&json!({"goal":goal(id), "max_steps":12, "timeout_ms":180000}))
+            .timeout(Duration::from_secs(seconds + 20))
+            .json(&json!({"goal":instruction, "max_steps":steps, "timeout_ms":seconds * 1000}))
             .send()
             .await?
             .error_for_status()?
@@ -91,15 +103,19 @@ async fn task(
             .await;
     }
     // Read the physical state before session teardown can release leftover input.
-    let observed = if let Some(canvas) = target {
+    let mut observed = if let Some(canvas) = target {
         tokio::time::sleep(Duration::from_millis(250)).await;
         canvas.read("state")
     } else {
         Value::Null
     };
+    if let Some(page) = board {
+        observed["board"] = page.snapshot();
+        observed["board"]["foreground"] = json!(observe(&page.url));
+    }
     desktop.close().await;
     let stream = response.expect("task request failed");
-    // Report only fixed categories and counters, never frames, titles, text or model replies.
+    // Only measurements and the board's numeric path, never frames, titles, text or model replies.
     let counts = |kind: &str| {
         stream
             .lines()
@@ -176,6 +192,9 @@ async fn task(
     } else if id == "18" {
         evidence["strokes"] = observed["strokes"].clone();
         evidence["points"] = json!(observed["points"].as_array().map(Vec::len));
+    } else if id == "23" {
+        evidence["board"] = observed["board"].clone();
+        evidence["released"] = json!(released(&observed));
     }
     eprintln!("USER_E2E {evidence}");
     (stream, observed)
@@ -219,6 +238,26 @@ async fn e2e_01_safari() {
 async fn e2e_01_browser() {
     let _desktop = DESKTOP.lock().await;
     launch_browser("01-browser", "browser").await;
+}
+
+#[tokio::test]
+async fn e2e_23_number_shuffle() {
+    let _desktop = DESKTOP.lock().await;
+    let mut start = Canvas::with_mode("launcher");
+    assert!(released(&start.read("arm")));
+    let (wire, state) = task("23", false, &model(), Some(&mut start)).await;
+    let events = assert_terminal(&wire, "task_completed");
+    let plans = batches(&events, false, false);
+    assert!(released(&state) && state["focused"] == false);
+    let board = &state["board"];
+    assert_eq!(
+        board["foreground"], true,
+        "cannot verify this run's browser URL"
+    );
+    assert!(
+        matches_round(board, &plans),
+        "expected clicks 0 through 10 in one round, got {board}"
+    );
 }
 
 #[tokio::test]
