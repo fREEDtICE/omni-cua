@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1160" viewBox="0 0 1440 1160"
+     role="img" aria-labelledby="title desc" xml:lang="zh-CN"
+     font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+  <title id="title">omni-cua 会话控制与角色调用</title>
+  <desc id="desc">调用方提交用户目标。Runtime 是运行任务的 Rust 程序，SessionBrain 驱动每个会话的任务循环。Planner 选择并委派一个 SubAgent，SubAgent 自主操作并报告结果，Planner 独立核验。Runtime 负责启动角色、检查权限和预算、记录证据、响应急停、提交唯一终态。模型推理通过 ModelTransport，设备观测与执行通过 DeviceNode。</desc>
+  <defs>
+    <marker id="blue" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L12 6 0 12Z" fill="#1B58CC"/>
+    </marker>
+    <marker id="green" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L12 6 0 12Z" fill="#007965"/>
+    </marker>
+    <marker id="purple" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L12 6 0 12Z" fill="#6741B6"/>
+    </marker>
+  </defs>
+  <rect width="1440" height="1160" fill="#F6F9FC"/>
+  <g id="heading">
+    <path d="M48 48H62L74 35H90M62 48L74 61H90" fill="none" stroke="#1B58CC" stroke-width="4" stroke-linejoin="round"/>
+    <circle cx="48" cy="48" r="5" fill="#1B58CC"/>
+    <circle cx="90" cy="35" r="5" fill="#6741B6"/>
+    <circle cx="90" cy="61" r="5" fill="#007965"/>
+    <text x="110" y="59" font-size="34" font-weight="700" fill="#102941">omni-cua</text>
+    <path d="M289 31V65" stroke="#BDCDDD" stroke-width="2"/>
+    <text x="314" y="59" font-size="32" font-weight="700" fill="#102941">会话控制与角色调用</text>
+    <text x="1398" y="56" text-anchor="end" font-size="22" font-weight="500" fill="#50677E">局部视图 · 实现映射</text>
+  </g>
+  <g id="caller">
+    <rect x="40" y="92" width="1360" height="76" rx="14" fill="#FFF" stroke="#C4D5E5" stroke-width="2"/>
+    <circle cx="84" cy="121" r="9" fill="none" stroke="#344E67" stroke-width="3"/>
+    <path d="M67 147Q68 134 84 134T101 147" fill="none" stroke="#344E67" stroke-width="3" stroke-linecap="round"/>
+    <text x="124" y="140" font-size="28" font-weight="700" fill="#102941">用户或上层应用</text>
+    <text x="1370" y="138" text-anchor="end" font-size="23" fill="#344E67">HTTP + SSE　 /　 MCP　 /　 Rust SDK</text>
+    <g font-size="22" font-weight="500">
+      <path d="M251 169V230" stroke="#1B58CC" stroke-width="3" marker-end="url(#blue)"/>
+      <text x="273" y="207" fill="#1B58CC">用户目标、约束、改向或停止</text>
+      <path d="M966 231V170" stroke="#007965" stroke-width="3" marker-end="url(#green)"/>
+      <text x="988" y="207" fill="#007965">执行进度和最终结果</text>
+    </g>
+  </g>
+
+  <!-- The outer frame is the program boundary. Only the two tinted panels make model decisions. -->
+  <g id="runtime">
+    <rect x="40" y="233" width="1360" height="647" rx="20" fill="#FFF" stroke="#193D60" stroke-width="3"/>
+    <path d="M60 233H1380Q1400 233 1400 253V312H40V253Q40 233 60 233Z" fill="#123453"/>
+    <text x="72" y="284" fill="#FFF" font-size="35" font-weight="700">调度端</text>
+    <text x="242" y="282" fill="#FFF" font-size="26" font-weight="500">调用模型、执行工具、管理任务生命周期</text>
+    <text x="1364" y="280" text-anchor="end" fill="#C7DDF6" font-size="22" font-family="Menlo, Consolas, monospace">omni-cua-runtime</text>
+
+    <g id="session-brain">
+      <text x="73" y="358" font-size="28" font-weight="700" fill="#102941">SessionBrain</text>
+      <text x="278" y="358" font-size="24" font-weight="600" fill="#344E67">会话控制器</text>
+      <text x="1366" y="357" text-anchor="end" fill="#344E67" font-size="23">每个会话一个实例，按 Planner 的选择启动 SubAgent 并转交报告</text>
+    </g>
+
+    <g id="planner">
+      <rect x="72" y="390" width="446" height="276" rx="15" fill="#EFF4FF" stroke="#9DBAEE" stroke-width="2"/>
+      <text x="99" y="437" font-size="31" font-weight="700" fill="#194EBA">Planner</text>
+      <text x="99" y="479" font-size="24" font-weight="600" fill="#102941">决定做什么、交给谁</text>
+      <path d="M99 502H490" stroke="#CBDCF7" stroke-width="2"/>
+      <g font-size="22" fill="#253F60">
+        <text x="100" y="545">根据用户目标和当前界面拆分任务</text>
+        <text x="100" y="587">只读查询，独立核验执行结果</text>
+        <text x="100" y="629">继续委派、补证或申请结束</text>
+      </g>
+    </g>
+
+    <g id="handoff" text-anchor="middle">
+      <text x="720" y="441" font-size="24" font-weight="700" fill="#1B58CC">委派任务</text>
+      <path d="M532 464H908" stroke="#1B58CC" stroke-width="3.5" marker-end="url(#blue)"/>
+      <text x="720" y="499" font-size="21" fill="#344E67">执行方、阶段目标、验收条件</text>
+      <text x="720" y="570" font-size="24" font-weight="700" fill="#007965">交回报告</text>
+      <path d="M908 593H532" stroke="#007965" stroke-width="3.5" marker-end="url(#green)"/>
+      <text x="720" y="629" font-size="21" fill="#344E67">进展、未完成项、证据引用</text>
+    </g>
+
+    <g id="subagent">
+      <rect x="922" y="390" width="446" height="276" rx="15" fill="#EAF8F4" stroke="#8FCEBE" stroke-width="2"/>
+      <text x="949" y="437" font-size="31" font-weight="700" fill="#006956">SubAgent</text>
+      <text x="1341" y="436" font-size="20" font-weight="500" fill="#006956" text-anchor="end">每次只运行一个</text>
+      <text x="949" y="479" font-size="24" font-weight="600" fill="#102941">决定如何操作，按反馈纠错</text>
+      <path d="M949 502H1341" stroke="#B9E0D5" stroke-width="2"/>
+      <g font-size="22" fill="#006956" font-weight="700">
+        <text x="950" y="545">Vision</text>
+        <text x="950" y="587">AX</text>
+        <text x="950" y="629">Hybrid</text>
+      </g>
+      <g font-size="22" fill="#203F45">
+        <text x="1053" y="545">看画面，使用 13 个原语</text>
+        <text x="1053" y="587">读控件树，调用语义动作</text>
+        <text x="1053" y="629">按需组合两套工具</text>
+      </g>
+    </g>
+
+    <g id="controls">
+      <text x="73" y="719" font-size="25" font-weight="700" fill="#102941">Runtime 如何控制整条任务流</text>
+      <path d="M422 710H1368" stroke="#D5E1EB" stroke-width="2"/>
+      <rect x="72" y="744" width="1296" height="108" rx="13" fill="#F0F4F9"/>
+      <path d="M396 764V832M720 764V832M1044 764V832" stroke="#CBD9E6" stroke-width="2"/>
+      <g font-size="23" font-weight="700" fill="#163C5B">
+        <text x="95" y="786">每次委派前</text>
+        <text x="419" y="786">执行中</text>
+        <text x="743" y="786">随时可中断</text>
+        <text x="1067" y="786">任务结束前</text>
+      </g>
+      <g font-size="21" fill="#344E67">
+        <text x="95" y="824">核对权限、预算和目标版本</text>
+        <text x="419" y="824">校验调用，记录观测与回执</text>
+        <text x="743" y="824">撤销执行权，触发设备急停</text>
+        <text x="1067" y="824">检查待办，提交唯一终态</text>
+      </g>
+    </g>
+  </g>
+
+  <g id="interfaces" font-size="21" font-weight="500">
+    <path d="M132 882V975" stroke="#6741B6" stroke-width="3" marker-end="url(#purple)"/>
+    <path d="M530 976V884" stroke="#6741B6" stroke-width="3" marker-end="url(#purple)"/>
+    <text x="331" y="923" text-anchor="middle" fill="#6741B6" font-size="25" font-weight="700">ModelTransport</text>
+    <text x="331" y="956" text-anchor="middle" fill="#50308D">发送上下文，接收模型决策</text>
+    <path d="M740 882V975" stroke="#007965" stroke-width="3" marker-end="url(#green)"/>
+    <path d="M1296 976V884" stroke="#007965" stroke-width="3" marker-end="url(#green)"/>
+    <text x="1018" y="923" text-anchor="middle" fill="#007965" font-size="25" font-weight="700">DeviceNode</text>
+    <text x="1018" y="956" text-anchor="middle" fill="#006956">下发查询、动作和急停，取回观测与回执</text>
+  </g>
+  <g id="backends">
+    <rect x="40" y="978" width="582" height="149" rx="14" fill="#FFF" stroke="#C1ADE9" stroke-width="2"/>
+    <rect x="650" y="978" width="750" height="149" rx="14" fill="#FFF" stroke="#8FCEBE" stroke-width="2"/>
+    <text x="68" y="1023" font-size="26" font-weight="700" fill="#50308D">模型端 · 本地或云端</text>
+    <text x="678" y="1023" font-size="26" font-weight="700" fill="#006956">设备端 · 同进程或远端节点</text>
+    <g font-size="22" fill="#344E67">
+      <text x="68" y="1064">为 Planner 和 SubAgent 提供推理</text>
+      <text x="68" y="1101">两个角色可使用同一个模型</text>
+      <text x="678" y="1064">观测　视频帧、系统信息、AX 控件树</text>
+      <text x="678" y="1101">执行　原子输入、AX 语义动作、急停与释放</text>
+    </g>
+  </g>
+</svg>

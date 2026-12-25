@@ -1,73 +1,40 @@
 # omni-cua
 
-> **跨五端（macOS / Windows / Linux / Android / iOS）实时视频流驱动的原子化 Computer Use 单点能力引擎（Rust Core）**
+omni-cua 是用 Rust 构建的跨平台 Computer Use 引擎。调用方提交目标，系统在一台设备上观察界面、执行操作并核对效果，用户可随时停止或改向。
 
-`omni-cua` 是一个纯粹、高内聚、可插拔的跨平台 Computer Use 核心组件。它摒弃传统“按需截屏 → 阻塞等待 → 单步点击”的回合制老架构，采用 **Rust 常驻硬件视频流采集 + 增量视觉加速体系 + 单一最短闭环主干 + 彻底原子化的系统扫描与动作执行层（`Action IR`）**，为上层 Agent、开发工具或自动化流水线提供极速、统一、可随时中断的跨五端 GUI 操控单点能力。
-
----
+**[v2.0 总体架构](docs/01-architecture-design.md)已定稿。** 架构描述系统的设计边界。运行现有版本请查看[当前实现与使用方式](#当前实现与使用方式)，接口与验收仍遵循对应版本的契约。
 
 ## 核心特性
 
-* **平台支持**。五端共用协议和动作抽象。当前原生采集与输入驱动已接入 macOS，Windows、Linux、Android 和 iOS 的内置端点仍待接入。
-* **单一最短主干闭环**：去除冗余双通道，以一条全异步主干贯穿「常驻硬件采流 → 增量门控 → 统一模型流 → SSE 边吐边执行与反馈」，端到端路径最短。
-* **三层增量视觉加速体系**：
-  * **L1（一期必做）**：端侧 30–60fps 硬件视频流 + 毫秒级瓦片差分跳过静止帧 + 关键帧与局部脏矩形裁剪（`dirty_rects`）；
-  * **L2（一期必做）**：严格 Append-Only 会话结构，最大化命中大模型显存 **Prefix KV Cache**；
-  * **L3（协议预留）**：随帧携带 `dirty_rects[]` + `is_keyframe`，无缝对接未来私有化模型的 **ViT Patch 级增量编码** 推理引擎。
-* **彻底原子化的 `platform-action` 独立层**：
-  * 内置 **`SystemScanner`**（纯只读探测默认浏览器、已装应用清单、前台窗口与多屏/DPI/旋转元数据），彻底消除模型“睁眼瞎猜应用名”；
-  * 底层驱动收敛为 **13 个最小正交原子原语（`AtomOp`）**，通过纯函数组合器确定性展开单击、双击、长按、平滑拖拽、多指缩放、组合键、中文防 IME 粘贴等全部复杂操作；
-  * 内置硬件级防卡键急停（`emergency_stop` 毫秒级自动补发所有按住键位的 `up`）。
-* **默认同进程、随时可拆远端**：通过唯一窄边界 `DeviceNode` Trait 将设备端（采集 + 扫描 + 原子执行）与调度响应端（模型编排 + SSE）解耦；默认同进程零拷贝直连，按需可零改代码拆分为远端服务部署。
-* **模型可插拔、云端本地无感兼容**：内置 **DeepSeek（`deepseek-flash`）** 与 **千问（`Qwen3-VL` / `Qwen3.8-Omni`）** 适配，支持任意 OpenAI-Compatible 视觉模型（BYOM），云端 API 与本地私有化推理服务配置级切换。
-
----
+- **一个目标入口。** Planner 选择委派执行、只读补证或汇报结果。执行方只获得本次委派需要的能力。
+- **三种执行策略。** Vision 根据画面执行物理输入，AX 根据无障碍控件树执行语义动作，Hybrid 在同一次委派中联合使用两种信息。
+- **按反馈继续。** 可确定性核对的动作能连续执行。目标、窗口或授权变化时截停，已提交但效果未知的操作先核实再继续。
+- **统一设备边界。** 本地和远端设备共用执行权和急停规则，设备能力、应用支持与权限共同决定可用操作。
 
 ## 整体架构速览
 
-```text
-  [目标设备: macOS / Windows / Linux / Android(USB·LAN) / iOS(USB·LAN)]
-           │  ▲
-           │  │  ⑤ OS 原生极速执行（13 个正交原子原语 <10ms）
-   ① 常驻硬件视频流（零阻塞）
-           ▼  │
-  ┌──────────────────────────────────────────────────────────────────────┐
-  │ DeviceRuntime（跑在真机/模拟器宿主机）                                 │
-  │   • capture-stream  : 5端硬件视频流采集 + L1 瓦片差分 + dirty_rects   │
-  │   • platform-action : SystemScanner（扫App/环境）+ AtomOp 原子执行器  │
-  └───────────────────────────────┬──────────────────────────────────────┘
-                                  │  唯一解耦边界: DeviceNode Trait
-                                  │  (默认同进程零拷贝 / 按需拆远端 WS·gRPC)
-  ┌───────────────────────────────▼──────────────────────────────────────┐
-  │ SessionBrain（可同进程，也可独立部署为远端服务）                         │
-  │   • session-runtime : 单一最短主干 + Append-Only 保 L2 KV Cache + SSE │
-  │   • model-transport : DeepSeek / 千问 / 用户自定义模型 (云端·本地透明) │
-  └──────────────────────────────────────────────────────────────────────┘
-                                  │
-                  对外单点入口（Rust SDK / HTTP+SSE / MCP）
-```
-
----
+[![v2.0 全系统架构。Planner 负责规划和核验，SubAgent 自主执行，Runtime 管理权限、中断和终态。](docs/diagrams/omni-cua-system.svg)](docs/01-architecture-design.md#1-全系统如何完成一次任务)
 
 ## 文档索引
 
-| 文档 | 内容说明 |
-| :--- | :--- |
-| [docs/00-knowledge-governance.md](docs/00-knowledge-governance.md) | **知识权威分层治理规范（K0–K4）**：单向权威约束、文档元数据与跨层变更门禁。 |
-| [docs/01-architecture-design.md](docs/01-architecture-design.md) | **系统架构设计文档（v1.1 定稿）**：完整背景、一期范围与非目标、双模式部署边界、三层增量视觉加速原理（含 KV Cache 与 ViT Patch 增量拆解）、独立 `platform-action` 与 13 原语原子化设计、五端 OS 级底层实现细节、连接层解耦契约、模型适配与 SSE 协议。 |
-| [docs/02-e2e-test-plan.md](docs/02-e2e-test-plan.md) | **用户端端到端（E2E）测试用例集（v1.1 定稿）**：覆盖五端核心闭环、L1 增量门控与 L2 KV Cache 命中、多屏 DPI 与横竖屏坐标精度、三模型零代码切换、毫秒级急停、同进程/远端部署等价性、纯原子组合、画板连续轨迹绘制、交互式长会话/受限上下文压缩及途中干预的 22 条端到端验收用例及量化标准。 |
-| [docs/03-engineering-harness.md](docs/03-engineering-harness.md) | **工程防回归 Harness 与故障切面规范**：6 层机械防线、零开销 `failpoints`、依赖图分层验证（T0–T3）、反 God-File 门禁与独立 Red-Team 审查。 |
-| [docs/BACKLOG.md](docs/BACKLOG.md) | **演进想法池（K4）**：记录二期候选与非阻塞优化点。 |
+| 需要了解的内容 | 入口 |
+|---|---|
+| 总体架构与角色边界 | [v2.0 总体设计](docs/01-architecture-design.md) · [详细设计索引](docs/01-architecture-design.md#详细设计索引) |
+| 当前验收要求 | [v1.1 的 22 条端到端用例](docs/02-e2e-test-plan.md) · [协议快照](contracts/protocol-v1.1.golden.json) |
+| 开发与验证 | [仓库协作规则](AGENTS.md) · [工程规范](docs/03-engineering-harness.md) |
+| 版本与权威层级 | [知识治理](docs/00-knowledge-governance.md) · [v1.1 架构归档](docs/archive/architecture-v1.1.md) · [待办](docs/BACKLOG.md) |
 
----
+## 当前实现与使用方式
 
-## 一期边界与后续演进路线
+当前实现以视频观测和物理输入为主。内置采集与输入驱动已接入 macOS，支持同进程和独立设备服务。Windows、Linux、Android、iOS 的内置端点仍待接入，未接入的端点返回 `501 UNSUPPORTED_ON_PLATFORM`。
 
-### 一期范围（Current Milestone — Architecture Frozen）
-* macOS 支持同进程与独立设备服务两种模式。未接入驱动的端点返回 `501 UNSUPPORTED_ON_PLATFORM`。
-* [22 条 E2E 用例](docs/02-e2e-test-plan.md)是五端验收目标。当前真机套件在同一台 Mac 上验证原生输入、录屏、急停、断连、会话续接和改向。跨主机网络和其他平台需单独验收。
+下面的用户端测试、`#` Playbook 命令及原生工具配置适用于当前实现。v2.0 规定的 Planner 单入口、统一 Playbook JSONL、AX 和 Hybrid 是架构目标，不能据此假定当前版本支持相应配置或工具。
 
 ### 用户端测试
+
+[v1.1 验收基线](docs/02-e2e-test-plan.md)覆盖五端。当前分支的真机套件只覆盖同一台 Mac，跨主机网络和其他平台需单独验收。
+
+**如何读报告。** 当前分支按[验收 v1.2 评审稿](docs/plans/e2e-v1.2.md)试跑部分路径，分项计分不能直接换算为 v1.1 通过率。01 仍需整体验证探测、访问和滚动，08 仍需真实流的提前执行证据，16 仍需跨机平滑拖动。18 的圆度和绕行检查比 v1.1 的量化条件更严。
 
 三个入口各自构建并运行真实二进制。加 `--list` 可以只列出本层测试。结果按层写入 `runs/<UTC 时间>-<层名>.json`，分母是本次选中的测试条数。未跑完的条目标为 `incomplete`，空套件或失败返回非零退出码。三层不合并计算通过率，也不代表代码行覆盖率。
 
@@ -132,6 +99,8 @@ cargo test -p omni-cua-harness-tests --features live-device,live-model --test ac
 执行 `python3 scripts/test-e2e.py --review runs/run-user.json runs/notes.json` 离线复核。脚本校验记录格式，证据充分性由复核者判断。工程和模型归因都要给出 `reason`、`evidence`。只有真实用户层的 `FAILED` 项能归为模型，且必填 `engineering_exclusion`。未填写的项保持待确认。每次都以原报告和完整复核意见生成同目录的新 `*-review.json`，保留原始计分和退出码。命令退出码 0 表示原测试全部通过，1 表示原测试未通过，2 表示复核输入或写入错误。
 
 ### Playbook 流式命令
+
+本节说明现有的 `#` 行命令格式。新架构的指令格式见 [Playbook JSONL](docs/01-architecture-design.md#105-playbook-jsonl-指令与边界)。两者的输入格式和结束指令不同。
 
 创建会话时在 `model` 中设置 `"playbook": true`、`"stream": true`、`"coord_space": "pixel_resized"`，并关闭或省略 `native_tools`。Rust SDK 设定 `CoordSpace::PixelResized` 后调用 `OpenAiCompatibleTransport::with_playbook()`。旧 Playbook 配置需将 `normalized_1000` 改为 `pixel_resized`，单位冲突会在连接设备前报错。执行和视觉核验都只使用图像和文本，不向模型注册工具。
 
@@ -214,7 +183,7 @@ cleanup_on_close = true
 
 原生接口要求模型支持图片、函数调用与按 ID 回传。一次只执行一个动作批次，可同时提出多个独立查询。流式接口等待 `finish_reason=tool_calls`，拒绝执行普通文本和未封口参数。流中断后先核实设备状态，不自动重放。未开启原生工具或 Playbook 时，默认使用 JSON 文本协议。三种协议共用同一个任务循环和设备执行器。
 
-每轮输入执行完毕后，Runtime 等待画面稳定，将最新观测和回执交给模型。画面相同时可以复用图片，缺少新采样时会说明画面可能早于操作。`max_stagnant_steps` 默认是 3，连续重复达到阈值只提醒一次。模型可以继续观察、换策略或报告受阻。报告受阻返回 `task_stagnated`，超出动作步数或时间预算返回 `task_failed`。
+每轮输入执行完毕后，Runtime 等待画面稳定，将最新观测和回执交给模型。画面相同时可以复用图片，缺少新采样时会说明画面可能早于操作。按 [E2E-14](docs/02-e2e-test-plan.md#e2e-14--无响应界面的动作反馈与模型判停)，由模型根据反馈判断是否受阻。`max_stagnant_steps` 默认是 3，连续重复达到阈值只提醒一次。模型可以继续观察、换策略或报告受阻。报告受阻返回 `task_stagnated`，超出动作步数或时间预算返回 `task_failed`。
 
 原生工具和 Playbook 模式下，模型提出完成申请后，Runtime 检查目标版本、观测时效和动作回执。原生工具模式的视觉核验由同一模型在新上下文中只读核对目标、最后一帧和设备证据，包括笔画次数与移动节拍。核验不通过或证据不足会返回失败。单独设置剪贴板为指定字面值时，直接校验设备读回。演练模式不证明设备状态。视觉核验可能误判，接收端实际采样仍须外部验收。
 
@@ -224,8 +193,6 @@ cleanup_on_close = true
 
 默认关闭。只在自有私密目录短时开启，检查后删除。内容可能包含整屏图像、应用列表、剪贴板和用户输入。Unix 任务目录权限为 0700，文件为 0600，其他平台请预先限制父目录访问。不会采集请求头或请求 URL。公开错误事件仅包含上游 HTTP 状态，隐藏错误正文。检测到密钥则不保存对应正文，标记为 `withheld`。单份正文超过 32 MiB 或响应超过 65536 块时标记为 `too_large`。普通性能日志继续由 `OMNI_CUA_TRACE_FILE` 单独控制。
 
-### 明确非目标 / 后续期规划（Phase 2+）
-* ⏳ **移动端连接层基础设施**（USB 热插拔守护、局域网 mDNS 自动发现、自动重连池、配对鉴权管理）；
-* ⏳ **手机脱离电脑独立运行方案**（纯端侧/外设形态）；
-* ⏳ **L3 私有化 ViT Patch 级增量推理引擎**（复用一期已预留的 `dirty_rects` + `is_keyframe` 协议）；
-* 🚫 **明确不纳入本组件职责**：环境并行调度、虚拟机/容器快照重置、回归测试编排与补偿系统（归属上层平台调用本单点能力）。
+## 能力边界
+
+环境并行调度、虚拟机与容器快照重置、回归编排和补偿系统由上层平台负责。移动端连接管理、端侧独立运行与私有化增量推理属于后续探索，见[待办](docs/BACKLOG.md)。
