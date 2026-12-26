@@ -49,11 +49,12 @@ omni-cua 是用 Rust 构建的跨平台 Computer Use 引擎。调用方提交目
 ```bash
 python3 scripts/test-e2e.py user --list
 python3 scripts/test-e2e.py user --provider ollama --model qwen3-vl:8b --case 18
+python3 scripts/test-e2e.py user --provider ollama --model qwen3-vl:8b --case 23
 python3 scripts/test-e2e.py user --list --case 01
 python3 scripts/test-e2e.py user --provider deepseek --model deepseek-flash --case 01-safari
 ```
 
-省略 `--case` 会串行运行 5 个用例组下的 8 条路径。每条路径独立计分，结果文件的 `tests`、`passed` 和 `total` 反映用户任务验收，`engineering` 单列工程指标，缺少计时或对照数据时显示 `null`。脚本只在 `user` 层启用 `user-e2e`，该特性依赖 `live-device` 和 `live-model`。CI 编译检查真机路径，日常回归不启动桌面或真实模型。
+省略 `--case` 会串行运行 6 个用例组下的 9 条路径。每条路径独立计分，结果文件的 `tests`、`passed` 和 `total` 反映用户任务验收，`engineering` 单列工程指标，缺少计时或对照数据时显示 `null`。脚本只在 `user` 层启用 `user-e2e`，该特性依赖 `live-device` 和 `live-model`。CI 编译检查真机路径，日常回归不启动桌面或真实模型。
 
 - **01 浏览器**。`--case 01` 运行三项，也可单选。`01-safari` 明确要求打开 Safari，检查其前台窗口。`01-browser` 要求用系统默认浏览器打开 https://example.com，按实际 HTTPS 处理程序和辅助功能接口提供的网页地址、标题验收，不限定品牌。浏览器未提供可核实的网页信息时无法通过。`01-scroll` 用本地 WebKit 长页验证从顶部实际滚动到底部。
 - **08 三行输入**。核对空白编辑器中的三行文字和三次真实回车。首动作是否输入 alpha、首条回执是否早于对应模型流结束、两者的接收时间差单独报告。若未指定 `OMNI_CUA_TRACE_DIR`，脚本为此项使用私有临时目录，退出后清理。受控流提前执行由 `device` 层验证。
@@ -61,7 +62,9 @@ python3 scripts/test-e2e.py user --provider deepseek --model deepseek-flash --ca
 - **16 网页滑块**。`--case 16` 分别执行 `16-local` 和 `16-remote`。起始为 20%，核对 WebKit 接收到名称“测试”和进度 80% 的真实输入，允许多次修正。单次平滑拖动、同批次轨迹以及两端事件顺序单列。远端只覆盖同机两进程回环。
 - **18 画圆**。准备空白画板，按真实收到的单笔点列核对样本数、闭合、比例、半径波动和绕行情况。另要求圆度（4π × 面积 ÷ 周长²）至少为 0.95，避免把沿方形边缘采样的轨迹算作圆。只在其他应用中绘图时，本画板没有可验收的轨迹。
 
-各路径的目标直接从[验收计划](docs/02-e2e-test-plan.md)读取。另保留两条受控 Ollama 专项诊断，使用 `OMNI_CUA_OLLAMA_MODEL` 和受限的结构化输出，单独运行，不计入真实用户路径。
+- **23 数字乱序（试跑）**。测试程序在本机提供[数字棋盘](tests/acceptance/fixtures/number-shuffle.html)。omni-cua 须先用浏览器打开本轮网址，再从 0 依次点击到 10，每点一次都会洗牌。核对前台网址、页面实际收到的 11 次点击、动作回执、输入释放和完成终态。报告的 `observations` 中可查看 `board.clicks`。该用例单独设置 32 步、600 秒上限。
+
+01 至 18 的上述任务目标从[验收计划](docs/02-e2e-test-plan.md)读取，23 从 [v1.2 评审稿](docs/plans/e2e-v1.2.md)读取并填入本轮网址。另保留两条受控 Ollama 专项诊断，使用 `OMNI_CUA_OLLAMA_MODEL` 和受限的结构化输出，单独运行，不计入真实用户路径。
 
 ```bash
 cargo build -p omni-cua-runtime -p omni-cua-node-server

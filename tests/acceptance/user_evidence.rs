@@ -7,16 +7,17 @@ pub(super) fn goal(id: &str) -> String {
         Some((number, _)) => (number, format!("* **用户输入（{id}）**")),
         None => (id, "* **用户输入**".to_owned()),
     };
-    let plan = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/02-e2e-test-plan.md"
-    ))
-    .expect("read E2E plan");
-    let heading = format!("#### E2E-{number} ");
+    let (file, level) = match number {
+        "23" => ("plans/e2e-v1.2.md", "## "),
+        _ => ("02-e2e-test-plan.md", "#### "),
+    };
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let plan = std::fs::read_to_string(docs.join(file)).expect("read E2E plan");
+    let heading = format!("{level}E2E-{number} ");
     let section = plan.split_once(&heading).expect("unknown E2E case").1;
     let line = section
         .lines()
-        .take_while(|s| !s.starts_with("#### "))
+        .take_while(|s| !s.starts_with(level))
         .find(|s| s.starts_with(&label))
         .expect("missing user input");
     line.split_once("goal = \"")
