@@ -8,7 +8,9 @@ export RUSTDOCFLAGS="-D warnings"
 
 BASE_REF=$(bash scripts/resolve-gate-base.sh "$@")
 
-echo "=== [1/11] Formatting check ==="
+echo "=== [1/11] Documentation and formatting checks ==="
+python3 scripts/test_check_docs.py
+python3 scripts/check_docs.py
 cargo fmt --all -- --check
 
 echo "=== [2/11] Strict Clippy & Cargo Manifest Lints (default + feature matrix + prod -F forbid) ==="

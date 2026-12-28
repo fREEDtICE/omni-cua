@@ -91,6 +91,7 @@ bash scripts/check-knowledge-layers.sh "$base"
 ### 同类横扫 & 周期性收敛
 - **同类横扫**：修完 `BLOCK` 后用 `rg` 横扫全仓兄弟平台/驱动/枚举分支（macOS/Win/Linux/Android/iOS、DeepSeek/Qwen/BYOM、Local/Remote），重跑 `verify-all.sh` 后送复审。
 - **周期性 GC Wave（Garbage Collection）**：每完成 **3–4 个功能 Wave**（或阶段收口前）执行只读主链路穿透审计并安排 1 个 **GC Wave PR** 集中清冗余与小规模结构收敛。
+- **文档 GC**。GC Wave 或总体架构换版时，独立 Reviewer 按[文档与图示复核](../omni-cua-evolution-review/SKILL.md#文档与图示复核)核对版本、引用和图文一致性。只读执行该节，不运行主 Agent 的复盘流程。未引用的资源只列候选，不能单凭此项判 `BLOCK`。
 
 ### 交付前复盘（主 Agent）
 

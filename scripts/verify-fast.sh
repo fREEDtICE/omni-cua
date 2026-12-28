@@ -10,7 +10,8 @@ export RUSTDOCFLAGS="-D warnings"
 
 BASE_REF=$(bash scripts/resolve-gate-base.sh "$@")
 
-echo "=== [Fast 1/5] Formatting check ==="
+echo "=== [Fast 1/5] Documentation and formatting checks ==="
+python3 scripts/check_docs.py
 cargo fmt --all -- --check
 
 echo "=== [Fast 2/5] Dependency-graph affected crates ==="

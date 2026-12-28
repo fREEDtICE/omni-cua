@@ -451,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     bases = [args.base]
+    docs_status = 0
     if gc_wave:
         # Engineering harness §3.3 also requires non-growth against main, even for stacked PRs.
         main_ref = subprocess.run(
@@ -465,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
             bases = [main_sha]
         else:
             bases.append(main_sha)
+        # Link reachability depends on the working tree, not on either comparison base.
+        docs_status = subprocess.call([sys.executable, str(root / "scripts/check_docs.py"), "--review"], cwd=root)
     for base in bases:
         if gc_wave:
             print(f"[GC-WAVE] Checking {base}")
@@ -474,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[ANTI-BLOAT FAIL] {e}", file=sys.stderr)
             return 1
         print(summary)
-    return 0
+    return int(docs_status != 0)
 
 
 if __name__ == "__main__":

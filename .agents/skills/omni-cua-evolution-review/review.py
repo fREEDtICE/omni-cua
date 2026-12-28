@@ -110,6 +110,7 @@ def main():
             waves.append(valid_id(key, WAVE))
     if len(waves) >= 3:
         print("本次执行深度复盘，完成后用 --swept 标记实际审过的 ID")
+        print("文档与图示复核：python3 scripts/check_docs.py --review")
     print(f"待汇总功能 Wave {len(waves)}/3", *waves)
 
 
