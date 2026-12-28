@@ -3,7 +3,7 @@
      xml:lang="zh-CN" role="img" aria-labelledby="title desc"
      font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
   <title id="title">Planner 的全局规划循环与 SubAgent 的局部执行循环</title>
-  <desc id="desc">用户目标交给 Planner。Planner 每轮选择一个工具，向左侧的 Runtime 汇报目标结果，向下委派 SubAgent，或直接只读补证。SubAgent 从 Playbook JSONL 逐行取得指令，按批次接收反馈，通过 report 交回阶段结果后由 Planner 复核。Runtime 管理权限、调用超时、接力和唯一终态，可随时撤权并通过 DeviceNode 急停。</desc>
+  <desc id="desc">用户目标交给 Planner。多模态 Planner 每轮选择一个工具，向左侧的 Runtime 汇报目标结果，向下委派 SubAgent，或直接只读补证。SubAgent 从 Playbook JSONL 逐行取得指令，按批次接收反馈，通过 report 交回阶段结果后由 Planner 复核。Runtime 管理权限、调用超时、接力和唯一终态，独占设备或按应用授权，可随时撤权并通过 DeviceNode 急停。</desc>
   <defs>
     <marker id="go" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#1857C6"/></marker>
     <marker id="back" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#00735F"/></marker>
@@ -61,8 +61,8 @@
     <text x="64" y="452" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">接续目标或提交终态</text>
     <path d="M64 489H336" fill="none" stroke="#DFE7F0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="64" y="541" font-size="26" fill="#102941" font-weight="700" text-anchor="start">委派与执行权</text>
-    <text x="64" y="580" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">按规划启动执行方</text>
-    <text x="64" y="615" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">同时只授权一个执行方</text>
+    <text x="64" y="580" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">Vision、Hybrid 独占设备</text>
+    <text x="64" y="615" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">AX 按应用隔离后可并行</text>
     <path d="M64 652H336" fill="none" stroke="#DFE7F0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="64" y="705" font-size="26" fill="#102941" font-weight="700" text-anchor="start">会话与运行保护</text>
     <text x="64" y="744" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">保存目标与用户修订</text>
@@ -79,7 +79,7 @@
   <g id="planner">
     <rect x="426" y="260" width="1214" height="208" rx="15" fill="#EAF1FF" stroke="#89ADEA" stroke-width="2.5"/>
     <text x="453" y="307" font-size="33" fill="#1857C6" font-weight="700" text-anchor="start">Planner</text>
-    <text x="600" y="307" font-size="27" fill="#102941" font-weight="700" text-anchor="start">全局规划循环</text>
+    <text x="600" y="307" font-size="27" fill="#102941" font-weight="700" text-anchor="start">多模态规划与核验</text>
     <text x="1612" y="306" font-size="24" fill="#1857C6" font-weight="500" text-anchor="end">核对目标与证据，每轮调用一个工具</text>
     <rect x="450" y="335" width="310" height="110" rx="12" fill="#FFFFFF" stroke="none" stroke-width="2"/>
     <text x="605" y="379" font-size="26" fill="#00735F" font-weight="700" text-anchor="middle">report_task_result</text>
