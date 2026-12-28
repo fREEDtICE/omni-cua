@@ -40,7 +40,7 @@ GitHub PR 使用事件目标。本地按脚本首个参数、`BASE_REF`、当前
 bash scripts/verify-all.sh
 ```
 
-Commit 后、Push 前，刷新实际目标分支并复核差量门禁（GC Wave 追加 `--gc-wave`）。若比较基线或受审内容变化，重新验证与审查。
+Commit 后、Push 前，刷新实际目标分支并复核差量门禁。GC Wave 设置 `GC_WAVE=1` 或在反膨胀检查中追加 `--gc-wave`，脚本同时检查实际目标和 `origin/main`，缺少主线引用时须先获取。若比较基线或受审内容变化，重新验证与审查。
 
 ```bash
 git fetch origin

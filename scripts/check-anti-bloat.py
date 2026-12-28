@@ -407,7 +407,7 @@ def evaluate(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="omni-cua Unified Mechanical Anti-Bloat Gate")
     parser.add_argument("--base", default=None, help="Git base ref for dual-track, ratchet & gc-wave checks")
-    parser.add_argument("--gc-wave", action="store_true", help="Enforce deletions >= additions (net <= 0) vs --base")
+    parser.add_argument("--gc-wave", action="store_true", help="Require net non-growth vs --base and origin/main")
     parser.add_argument("--write-baseline", action="store_true", help="Regenerate scripts/anti-bloat-baseline.json")
     parser.add_argument("--self-test", action="store_true", help="Run tests/contracts/anti_bloat_test.py")
     args = parser.parse_args(argv)
@@ -450,12 +450,30 @@ def main(argv: list[str] | None = None) -> int:
         print("[ANTI-BLOAT FAIL] --gc-wave / GC_WAVE=1 requires --base <ref>.", file=sys.stderr)
         return 1
 
-    code, errors, summary = evaluate(root, baseline_path, base_ref=args.base, gc_wave=gc_wave)
-    if code != 0:
-        for e in errors:
-            print(f"[ANTI-BLOAT FAIL] {e}", file=sys.stderr)
-        return 1
-    print(summary)
+    bases = [args.base]
+    if gc_wave:
+        # Engineering harness §3.3 also requires non-growth against main, even for stacked PRs.
+        main_ref = subprocess.run(
+            ["git", "show-ref", "--verify", "--hash", "refs/remotes/origin/main"],
+            cwd=root, capture_output=True, text=True,
+        )
+        if main_ref.returncode != 0:
+            print("[ANTI-BLOAT FAIL] GC Wave requires fetched origin/main.", file=sys.stderr)
+            return 1
+        main_sha = main_ref.stdout.strip()
+        if args.base in ("origin/main", "refs/remotes/origin/main", main_sha):
+            bases = [main_sha]
+        else:
+            bases.append(main_sha)
+    for base in bases:
+        if gc_wave:
+            print(f"[GC-WAVE] Checking {base}")
+        code, errors, summary = evaluate(root, baseline_path, base_ref=base, gc_wave=gc_wave)
+        if code != 0:
+            for e in errors:
+                print(f"[ANTI-BLOAT FAIL] {e}", file=sys.stderr)
+            return 1
+        print(summary)
     return 0
 
 
