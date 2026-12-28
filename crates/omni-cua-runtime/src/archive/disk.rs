@@ -9,10 +9,14 @@ use std::{
 };
 
 fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)
+    {
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
 }
 
 pub(super) fn root(parent: &Path) -> io::Result<PathBuf> {
@@ -38,12 +42,18 @@ pub(super) fn root(parent: &Path) -> io::Result<PathBuf> {
 }
 
 pub(super) fn options() -> OpenOptions {
-    let mut options = OpenOptions::new();
     #[cfg(unix)]
-    options
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    options
+    {
+        let mut options = OpenOptions::new();
+        options
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
 }
 
 fn regular(path: &Path) -> io::Result<fs::Metadata> {
