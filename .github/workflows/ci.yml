@@ -44,6 +44,7 @@ jobs:
 
       - name: Check local documentation links and list GC candidates
         run: |
+          python3 -m pip install --require-hashes --only-binary=:all: --target target/doc-check -r scripts/requirements-docs.txt
           python3 scripts/test_check_docs.py
           python3 scripts/check_docs.py --review
 

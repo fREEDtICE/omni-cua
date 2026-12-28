@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import html
 import os
 import posixpath
 import re
@@ -11,14 +10,12 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from functools import cache
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-# Inline links (including linked previews), reference definitions and HTML embeds.
-DEST = r'[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|((?:[^()\s\\]|\\.|\([^()\n]*\))+))'
-LINK = re.compile(r'\]\(' + DEST + r'(?=\s|\))')
-REFERENCE = re.compile(r'^ {0,3}\[(?!\^)[^\]\n]+\]:' + DEST, re.M)
-HTML_LINK = re.compile(r"""<(?:a|img|source)\b[^>]*?\s(?:href|src)\s*=\s*["']([^"']+)["']""", re.I)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "target" / "doc-check"))
 HISTORY = re.compile(r"(?m)^\s*(?:>\s*)?(?:\*\*)?(?:历史参考|历史记录（K4）|已归档|已废弃|已被取代)")
 ARCHIVE = "docs/archive/"
 
@@ -33,74 +30,57 @@ def files_in_git() -> set[str]:
     return files
 
 
-def prose(text):
-    """Keep source positions while skipping examples and comments."""
-    fence = ""
-    depth = 0
-    between_blocks = True
-    comment = False
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        lines[index] = ""
-        line = line.expandtabs(4)
-        prefix = re.match(r"^(?: {0,3}> ?)*", line)[0]
-        quotes = prefix.count(">")
-        line = line[len(prefix):]
-        if fence and quotes >= depth:
-            closing = r" {0,3}" + fence[0] + "{%d,}" % len(fence) + r"\s*"
-            if quotes == depth and re.fullmatch(closing, line):
-                fence = ""
-            continue
-        if depth != quotes:
-            # An unclosed fence cannot extend beyond its enclosing quote.
-            fence = ""
-            between_blocks = True
-        depth = quotes
-        if not comment and between_blocks and line.startswith("    "):
-            continue
-        if not comment and (match := re.match(r"^ {0,3}(?:[-+*] +|\d+[.)] +)?(`{3,}|~{3,})", line)):
-            fence = match[1]
-            between_blocks = True
-            continue
-        between_blocks = not line.strip() or bool(re.match(r"^ {0,3}#{1,6}(?:\s|$)", line))
-        # Keep code words for heading IDs without interpreting code as markup.
-        line = re.sub(r"(`+)(.*?)\1", lambda m: re.sub(r"[^\w -]", "", m[2]), line)
-        if comment:
-            _, end, line = line.partition("-->")
-            if not end:
-                continue
-            comment = False
-        line = re.sub(r"<!--.*?-->", "", line)
-        line, start, _ = line.partition("<!--")
-        comment = bool(start)
-        lines[index] = line
-    return lines
+@cache
+def markdown_parser():
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError as exc:
+        raise SystemExit("缺少文档检查依赖，请运行 python3 -m pip install --require-hashes "
+                         "--only-binary=:all: --target target/doc-check -r scripts/requirements-docs.txt") from exc
+    return MarkdownIt("commonmark", {"store_labels": True}).enable(["table", "strikethrough"])
+
+
+class Embeds(HTMLParser):
+    """Read explicit HTML links and anchors only from Markdown's HTML tokens."""
+
+    def __init__(self, line, anchors, links):
+        super().__init__()
+        self.line, self.anchors, self.links = line, anchors, links
+
+    def handle_starttag(self, tag, attrs):
+        for key, value in attrs:
+            if key == "id" or (tag == "a" and key == "name"):
+                self.anchors.add(value)
+            if value and ((tag == "a" and key == "href") or (tag in {"img", "source"} and key == "src")):
+                self.links.append((self.line + self.getpos()[0] - 1, value))
 
 
 def markdown(text):
-    anchors, links = set(), []
-    lines = prose(text)
-    for line in lines:
-        if heading := re.match(r"^ {0,3}#{1,6}\s+(.+)", line):
-            # GitHub-style heading IDs for the repository's ATX headings.
-            label = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading[1].strip())
-            label = re.sub(r"\s+#+$", "", label)
-            slug = re.sub(r"[^\w -]", "", html.unescape(label).lower()).replace(" ", "-")
+    """CommonMark handles containers, references and code. Only inspect rendered tokens."""
+    anchors, links, env = set(), [], {}
+    tokens = markdown_parser().parse(text, env)
+    for index, block in enumerate(tokens):
+        if block.type not in ("inline", "html_block"):
+            continue
+        line = block.map[0] + 1
+        children = block.children or []
+        if index and tokens[index - 1].type == "heading_open":
+            label = "".join(t.content for t in children if t.type in ("text", "code_inline"))
+            slug = re.sub(r"[^\w -]", "", label.lower()).replace(" ", "-")
             name, suffix = slug, 0
             while name in anchors:
                 suffix += 1
                 name = f"{slug}-{suffix}"
             anchors.add(name)
-        anchors.update(re.findall(r"""<\w+\b[^>]*?\s(?:id|name)=["']([^"']+)["']""", line))
-    # A destination can start on the next line. Keep the opening line for diagnostics.
-    body = "\n".join(lines)
-    for pattern in (LINK, REFERENCE, HTML_LINK):
-        start, number = 0, 1
-        for match in pattern.finditer(body):
-            number += body.count("\n", start, match.start())
-            start = match.start()
-            dest = match[1] or match[2]
-            links.append((number, html.unescape(re.sub(r"\\([()])", r"\1", dest))))
+        for token in children if block.type == "inline" else [block]:
+            if token.type in ("softbreak", "hardbreak"):
+                line += 1
+            elif token.type in ("html_inline", "html_block"):
+                Embeds(line, anchors, links).feed(token.content)
+            elif token.type in ("link_open", "image"):
+                target = token.attrGet("href" if token.type == "link_open" else "src")
+                definition = env.get("references", {}).get(token.meta.get("label"))
+                links.append((definition["map"][0] + 1 if definition else line, target))
     return anchors, links
 
 
@@ -176,13 +156,13 @@ def check(review):
         count += 1
         target, fragment = resolved
         if target not in known:
-            errors.append(f"{location} 目标不存在 {dest}")
+            errors.append(f"{location} 目标不存在 {unquote(dest)}")
             continue
         edges[name].add(target)
         if fragment and target in anchors and fragment not in anchors[target]:
             if target.lower().endswith(".md") and re.fullmatch(r"L\d+(?:-L\d+)?", fragment):
                 continue
-            errors.append(f"{location} 锚点不存在 {dest}")
+            errors.append(f"{location} 锚点不存在 {unquote(dest)}")
 
     if review:
         suggestions = list(candidates(files, edges, historical))

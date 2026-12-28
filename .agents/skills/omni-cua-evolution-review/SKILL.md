@@ -45,6 +45,8 @@ python3 .agents/skills/omni-cua-evolution-review/review.py
 
 ## 文档与图示复核
 
+首次运行验证或清理构建目录后，用 Python 3.10+ 在仓库根执行 `python3 -m pip install --require-hashes --only-binary=:all: --target target/doc-check -r scripts/requirements-docs.txt`。安装后检查在本地离线运行。
+
 深度复盘、安排 GC、里程碑收口或总体架构换版时，运行 `python3 scripts/check_docs.py --review`。普通 PR 用同一脚本检查仓库内的 Markdown 链接、图片和 SVG 跳转。断链要修复，历史标记及未被现行正文引用的图片只作复核线索。
 
 - 从 README 和正式设计入口逐项核对计划、图示与当前架构。区分现行实现、目标设计与仍有效的旧版契约。检查已完成或被替代的计划、重复说明、角色分工和协议冲突。核对代码、测试、脚本对文档的直接读取及动态路径。

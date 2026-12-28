@@ -128,6 +128,15 @@ class DocumentationTest(unittest.TestCase):
         self.assertNotIn("skip", out)
         self.assertIn("README.md:8 目标不存在 missing", out)
 
+    def test_list_indentation_belongs_to_the_container(self):
+        for body in ("10. ~~~md\n    [example](skip)\n    ~~~\n\n[real](gone.md)",
+                     "- 资料\n\n    [doc](gone.md)", "> 10. item\n>\n>     [doc](gone.md)"):
+            with self.subTest(body=body):
+                self.write("README.md", body)
+                out = self.scan(ok=False)
+                self.assertIn("目标不存在 gone.md", out)
+                self.assertNotIn("skip", out)
+
     def test_empty_or_external_targets_and_examples(self):
         self.write("README.md", """
 ```md
@@ -143,7 +152,7 @@ class DocumentationTest(unittest.TestCase):
         self.scan()
 
     def test_reference_definition_html_and_path_forms(self):
-        self.write("README.md", '[photo][one]\n[one]: <docs/shot (1).png> "example"\n<img src="docs/second.png">')
+        self.write("README.md", '[photo][one]\n\n[one]: <docs/shot (1).png> "example"\n<img src="docs/second.png">')
         out = self.scan(ok=False)
         self.assertIn("shot (1).png", out)
         self.assertIn("second.png", out)
