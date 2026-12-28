@@ -2,10 +2,9 @@
 set -euo pipefail
 
 # Optional local pre-commit hook (enable once via: git config core.hooksPath .githooks)
-if git rev-parse --verify origin/main >/dev/null 2>&1; then
-  python3 scripts/check-anti-bloat.py --base origin/main
-else
-  python3 scripts/check-anti-bloat.py
-fi
+BASE_REF=$(bash scripts/resolve-gate-base.sh)
+python3 scripts/check-anti-bloat.py --base "$BASE_REF"
 bash scripts/check-anti-cheat.sh
+bash scripts/check-anti-cheat.sh "$BASE_REF"
 bash scripts/check-knowledge-layers.sh
+bash scripts/check-knowledge-layers.sh "$BASE_REF"

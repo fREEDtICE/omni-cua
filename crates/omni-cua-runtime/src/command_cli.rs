@@ -27,7 +27,12 @@ fn dispatch(argv: &[String]) -> Result<String, &'static str> {
         ["commands"] => {
             return serde_json::to_string(&commands()).map_err(|_| "cannot serialize commands");
         }
-        ["skill", name] => return read_skill(name).map(str::to_owned).ok_or("unknown skill"),
+        ["skill", name] => {
+            // include_str! preserves the checkout's line endings, including CRLF on Windows.
+            return read_skill(name)
+                .map(|text| text.replace("\r\n", "\n"))
+                .ok_or("unknown skill");
+        }
         ["--emit", tail @ ..] => (None, "", tail),
         ["--session", id, "--server", server, tail @ ..] => (Some(*id), *server, tail),
         ["--session", id, tail @ ..] => (Some(*id), "http://127.0.0.1:7878", tail),

@@ -23,7 +23,11 @@ description: >-
 
 ## Step 1: 拆单体积、知识层与 Wave 类型自检
 
-运行 `git diff --stat origin/main...HEAD` 确认：
+先核对实际合入分支。已有 PR 以 GitHub 的目标分支为准，新 PR 使用计划合入的分支。先 `git fetch origin`，再设置 `export BASE_REF=origin/<目标分支>`。本地也可用 `git config "branch.$(git branch --show-current).gh-merge-base" <目标分支>` 保存分支名（不含 `origin/`）。
+
+GitHub PR 使用事件目标。本地按脚本首个参数、`BASE_REF`、当前分支的 `gh-merge-base`、`origin/main` 依次取值。不要把功能分支自己的推送目标当作合入分支。基线缺失或无共同祖先时补齐引用与历史再验证。集成分支最终合入主线时须显式使用 `origin/main` 复核累计差异。
+
+运行 `base=$(bash scripts/resolve-gate-base.sh) && git diff --stat "$base" HEAD` 确认：
 1. **单 Wave 纯度**：仅含 1 个功能 Wave / 1 个底座重构 / 1 个独立 Bugfix / 1 个 **垃圾回收与收敛 Wave（GC Wave）**，严禁把排障与业务职责混单。
 2. **K0–K2 只读边界**：纯 K3 PR 严禁反向改动 `docs/00`–`03`、`AGENTS.md`、`crates/omni-cua-protocol/` 或 `contracts/`。
 3. **GC Wave 授权边界（PR 标 `gc-wave` / 本地 `GC_WAVE=1`）**：授权 **Sweep（清冗余）+ Compact（零新功能的小规模内部架构收敛）**——删除死分支/旧层、合并重复夹具、瘦身大文件、收紧内部边界、压降 `anti-bloat-baseline.json` 与提纯 K3 文档；硬目标为**同等覆盖率下净不膨胀（`deletions >= additions`）且零新增外部业务功能**；若合并/退役受保护测试，Step 3 必须附《覆盖率等价证明单》。
@@ -36,19 +40,21 @@ description: >-
 bash scripts/verify-all.sh
 ```
 
-Commit 后、Push 前，再对 `origin/main` 复核差量门禁（GC Wave 追加 `--gc-wave`）：
+Commit 后、Push 前，刷新实际目标分支并复核差量门禁。GC Wave 设置 `GC_WAVE=1` 或在反膨胀检查中追加 `--gc-wave`，脚本同时检查实际目标和 `origin/main`，缺少主线引用时须先获取。若比较基线或受审内容变化，重新验证与审查。
 
 ```bash
-bash scripts/check-anti-cheat.sh origin/main
-python3 scripts/check-anti-bloat.py --base origin/main
-bash scripts/check-knowledge-layers.sh origin/main
+git fetch origin
+base=$(bash scripts/resolve-gate-base.sh) || exit 1
+bash scripts/check-anti-cheat.sh "$base"
+python3 scripts/check-anti-bloat.py --base "$base"
+bash scripts/check-knowledge-layers.sh "$base"
 ```
 
 ## Step 3: 零共享上下文独立对抗审查（Red-Team Reviewer）
 
 启动零共享编码上下文只读子代理（Role: `Red-Team PR Reviewer`），**不传编码推理过程**，仅提供：
 1. `AGENTS.md` 及触及的 `docs/01`–`03` 章节；
-2. `git diff origin/main` 与 `git status --short`（含 untracked）；
+2. 实际目标分支及比较基线，`git diff "$base"` 与 `git status --short`（含 untracked）；
 3. **Scope Fact Sheet（零推理污染）**：① Wave 编号/类型（常规 Wave 或 `GC Wave`）与目标 `E2E-XX`；② 知识层级属性；③ Step 2 已过门禁；④ **当前审查轮次（`R1` / `R2` / `Redesign-R1`）**。
 
 **调用链穿透**：对新增/修改的公共入口、Trait 实现、FFI 或异步任务向上/向下至少多读 1 跳（caller & callee）；定性 `BLOCK` 前须确认外层边界（Newtype/类型/调用方）未拦截。

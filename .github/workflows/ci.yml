@@ -4,8 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -28,6 +27,14 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Resolve PR comparison base
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=$(bash scripts/resolve-gate-base.sh)
+          echo "GATE_BASE=$base" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -60,6 +67,7 @@ jobs:
         run: |
           python3 scripts/check-arch-deps.py
           python3 scripts/affected-crates.py --self-test
+          python3 scripts/test_gate_base.py
           python3 scripts/test_e2e_attribution.py
           python3 scripts/check-anti-bloat.py --self-test
           python3 scripts/check-anti-bloat.py
@@ -101,13 +109,13 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           ALLOW_PROTECTED_TEST_EDIT: ${{ (contains(github.event.pull_request.labels.*.name, 'allow-protected-test-edit') || contains(github.event.pull_request.labels.*.name, 'gc-wave')) && '1' || '0' }}
-        run: bash scripts/check-anti-cheat.sh "origin/${{ github.base_ref }}"
+        run: bash scripts/check-anti-cheat.sh "$GATE_BASE"
 
       - name: Anti-bloat PR diff gate (dual-track, merge-base ratchet & gc-wave)
         if: github.event_name == 'pull_request'
         env:
           GC_WAVE: ${{ (contains(github.event.pull_request.labels.*.name, 'gc-wave') || startsWith(github.head_ref, 'refactor/gc-') || startsWith(github.head_ref, 'chore/gc-')) && '1' || '0' }}
-        run: python3 scripts/check-anti-bloat.py --base "origin/${{ github.base_ref }}"
+        run: python3 scripts/check-anti-bloat.py --base "$GATE_BASE"
 
       - name: Knowledge layer frontmatter check (push & PR)
         run: bash scripts/check-knowledge-layers.sh
@@ -116,7 +124,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           ALLOW_LAYER_COCHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'allow-layer-cochange') && '1' || '0' }}
-        run: bash scripts/check-knowledge-layers.sh "origin/${{ github.base_ref }}"
+        run: bash scripts/check-knowledge-layers.sh "$GATE_BASE"
 
   release-build:
     name: Release Build (Zero Failpoints Overhead)

@@ -6,6 +6,8 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PA
 export RUSTFLAGS="-D warnings"
 export RUSTDOCFLAGS="-D warnings"
 
+BASE_REF=$(bash scripts/resolve-gate-base.sh "$@")
+
 echo "=== [1/11] Formatting check ==="
 cargo fmt --all -- --check
 
@@ -33,13 +35,10 @@ cargo test -p omni-cua-harness-tests --features live-model --example probe_tools
 echo "=== [3/11] Architectural dependency boundaries, affected-crates & unified anti-bloat guard ==="
 python3 scripts/check-arch-deps.py
 python3 scripts/affected-crates.py --self-test
+python3 scripts/test_gate_base.py
 python3 scripts/test_e2e_attribution.py
 python3 scripts/check-anti-bloat.py --self-test
-if git rev-parse --verify origin/main >/dev/null 2>&1; then
-  python3 scripts/check-anti-bloat.py --base origin/main
-else
-  python3 scripts/check-anti-bloat.py
-fi
+python3 scripts/check-anti-bloat.py --base "$BASE_REF"
 
 echo "=== [4/11] Dependency & license policy check (cargo-deny) ==="
 if ! command -v cargo-deny >/dev/null 2>&1; then
@@ -78,15 +77,11 @@ cargo build --release -p omni-cua-runtime -p omni-cua-node-server
 
 echo "=== [10/11] Upgraded Anti-cheat & static guardrail scan (self-test + working tree + branch diff) ==="
 bash scripts/check-anti-cheat.sh --self-test
-if git rev-parse --verify origin/main >/dev/null 2>&1; then
-  bash scripts/check-anti-cheat.sh origin/main
-fi
+bash scripts/check-anti-cheat.sh "$BASE_REF"
 bash scripts/check-anti-cheat.sh
 
 echo "=== [11/11] Knowledge layer governance gate (K0-K4 metadata & cross-layer co-change guard) ==="
-if git rev-parse --verify origin/main >/dev/null 2>&1; then
-  bash scripts/check-knowledge-layers.sh origin/main
-fi
+bash scripts/check-knowledge-layers.sh "$BASE_REF"
 bash scripts/check-knowledge-layers.sh
 
 echo "=== ALL T2 HARNESS GATES PASSED ==="

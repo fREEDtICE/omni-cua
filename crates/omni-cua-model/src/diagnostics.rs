@@ -1,6 +1,6 @@
 //! Opt-in local diagnostics. This never sees a URL, headers or an HTTP error string.
 use serde_json::{Value, json};
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,13 +9,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 tokio::task_local! { static TURN: Option<PathBuf>; }
 
 fn directory(path: &Path) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
 }
 
 fn file(path: &Path) -> io::Result<File> {
@@ -48,7 +50,7 @@ impl TaskTrace {
         let id = TASK.fetch_add(1, Ordering::Relaxed);
         let root = base.join(format!("task-{epoch:020}-{}-{id:09}", std::process::id()));
         let create = || {
-            std::fs::create_dir_all(base)?;
+            fs::create_dir_all(base)?;
             directory(&root)?;
             let events = file(&root.join("events.jsonl"))?;
             Ok::<_, io::Error>(Self {
