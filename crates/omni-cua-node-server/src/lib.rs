@@ -396,66 +396,48 @@ async fn subscribe_frames_handler(
         Err(err) => return device_node_error_response(&err),
     };
 
-    // Bounded 2-slot channel preserves LatestFrame drop-stale semantics under backpressure while
-    // watching `closed_rx` during permit reservation so server shutdown can never deadlock.
+    // Keep disconnect and shutdown observable even while the client is backpressured.
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(2);
     let device = Arc::clone(&hosted.device);
     let mut closed_rx = hosted.closed_tx.subscribe();
 
     tokio::spawn(async move {
-        let mut last_sent_seq = 0u64;
-        loop {
-            if *closed_rx.borrow() {
-                break;
-            }
-            let has_newer = frame_rx
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| p.frame_seq > last_sent_seq);
-            if !has_newer {
-                tokio::select! {
-                    biased;
-                    _ = sse_tx.closed() => break,
-                    changed = closed_rx.changed() => {
-                        if changed.is_err() || *closed_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    res = frame_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            if *closed_rx.borrow() {
-                break;
-            }
-            let permit = tokio::select! {
-                biased;
-                changed = closed_rx.changed() => {
-                    if changed.is_err() || *closed_rx.borrow() {
-                        break;
-                    }
+        let observer = frame_rx.clone();
+        let send_frames = async {
+            let mut last_sent_seq = 0u64;
+            while frame_rx
+                .wait_for(|pkt| pkt.as_ref().is_some_and(|p| p.frame_seq > last_sent_seq))
+                .await
+                .is_ok()
+            {
+                let Ok(permit) = sse_tx.reserve().await else {
+                    break;
+                };
+                // Fetch the newest frame only after obtaining capacity.
+                let Some(pkt) = frame_rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                if pkt.frame_seq <= last_sent_seq {
                     continue;
                 }
-                res = sse_tx.reserve() => match res {
-                    Ok(p) => p,
-                    Err(_) => break,
+                last_sent_seq = pkt.frame_seq;
+                if let Some(ev) = build_frame_sse_event(&device, pkt).await {
+                    permit.send(Ok(ev));
                 }
-            };
-            let latest_pkt = frame_rx.borrow_and_update().clone();
-            let Some(pkt) = latest_pkt else {
-                continue;
-            };
-            if pkt.frame_seq <= last_sent_seq {
-                continue;
             }
-            last_sent_seq = pkt.frame_seq;
-            if let Some(ev) = build_frame_sse_event(&device, pkt).await {
-                permit.send(Ok(ev));
-            }
+        };
+        tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|closed| *closed) => {}
+            _ = omni_cua_runtime::wait_disconnected(&observer) => {}
+            _ = sse_tx.closed() => {}
+            _ = send_frames => {}
+        }
+        drop(sse_tx);
+        // Also release inputs held by an already acknowledged batch. The
+        // client may not see EOF or be able to send /stop for another RTT.
+        if observer.has_changed().is_err() {
+            let _ = device.emergency_stop().await;
         }
     });
 

@@ -826,7 +826,15 @@ async fn custom_high_diff_threshold_is_not_bypassed_by_dirty_rects_or_small_tile
     let seq_ref = Arc::clone(&seq);
     let vlm = Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let messages = body["messages"].to_string();
+            let count = messages.matches("post_action_observation:").count();
+            assert_eq!(
+                messages
+                    .matches("Several actions without new screen evidence")
+                    .count(),
+                usize::from(count >= 2)
+            );
             let slot_bg = Arc::clone(&slot_bg);
             let seq_ref = Arc::clone(&seq_ref);
             async move {
@@ -893,9 +901,9 @@ async fn custom_high_diff_threshold_is_not_bypassed_by_dirty_rects_or_small_tile
     assert!(
         matches!(
             events.last(),
-            Some(SseEvent::TaskStagnated { total_steps: 2, .. })
+            Some(SseEvent::TaskFailed { total_steps: 4, reason,.. }) if reason.contains("max_steps")
         ),
-        "0.004 <= diff_threshold(0.05) with dirty_rects must stagnate at step 2, got {:?}",
+        "The quiet threshold must not stop input before the step budget, got {:?}",
         events.last()
     );
     vlm_srv.abort();

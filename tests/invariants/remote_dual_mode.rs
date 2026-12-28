@@ -8,7 +8,7 @@ use omni_cua_action::{ActionDriver, ActionExecError, AtomComposer};
 use omni_cua_capture::BgraFrameProcessor;
 use omni_cua_harness_tests::{
     FixedDeviceFactory as SharedDeviceFactory, GuardedLocalFactory, StaticScanner, make_bgra_frame,
-    read_sse_events, spawn_router,
+    observe_sse_events, spawn_router,
 };
 use omni_cua_node_server::build_node_router;
 use omni_cua_protocol::{
@@ -33,7 +33,6 @@ fn make_bgra(width: u32, height: u32, bgr: [u8; 3]) -> (Vec<u8>, usize) {
 #[derive(Debug, Default)]
 struct ParityDriver {
     executed: Mutex<Vec<AtomOp>>,
-    on_batch_done: Arc<Notify>,
 }
 
 #[async_trait]
@@ -44,16 +43,12 @@ impl ActionDriver for ParityDriver {
         } = op
             && name == "nonexistent-app"
         {
-            self.on_batch_done.notify_one();
             return Err(ActionExecError::Driver {
                 code: AtomErrorCode::AppNotFound,
                 message: format!("app '{name}' not installed"),
             });
         }
         self.executed.lock().unwrap().push(op.clone());
-        if matches!(op, AtomOp::KeyUp { .. } | AtomOp::PointerUp { .. }) {
-            self.on_batch_done.notify_one();
-        }
         Ok(None)
     }
 }
@@ -89,9 +84,12 @@ async fn scripted_completions(
     )
 }
 
-async fn collect_sse_events(resp: reqwest::Response) -> Vec<SseEvent> {
+async fn collect_sse_events(
+    resp: reqwest::Response,
+    observe: impl FnMut(&SseEvent),
+) -> Vec<SseEvent> {
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    read_sse_events(resp)
+    observe_sse_events(resp, observe)
         .await
         .unwrap()
         .1
@@ -115,7 +113,6 @@ async fn run_dual_mode_scenario(remote: bool) -> ModeRunResult {
         Arc::clone(&driver),
     );
     let node = Arc::new(node);
-    let slot = Arc::new(slot);
 
     let mut drag_and_paste = AtomComposer::drag(
         (
@@ -196,15 +193,6 @@ async fn run_dual_mode_scenario(remote: bool) -> ModeRunResult {
     let session_id = created["session_id"].as_str().unwrap().to_string();
     let deploy_mode: DeployMode = serde_json::from_value(created["deploy_mode"].clone()).unwrap();
 
-    let notify = Arc::clone(&driver.on_batch_done);
-    let slot_bg = Arc::clone(&slot);
-    let feeder = tokio::spawn(async move {
-        notify.notified().await;
-        let _ = slot_bg.publish_captured(cap2);
-        notify.notified().await;
-        let _ = slot_bg.publish_captured(cap3);
-    });
-
     let task_resp = client
         .post(format!("{api_url}/v1/sessions/{session_id}/tasks"))
         .json(&serde_json::json!({
@@ -215,8 +203,26 @@ async fn run_dual_mode_scenario(remote: bool) -> ModeRunResult {
         .send()
         .await
         .unwrap();
-    let events = collect_sse_events(task_resp).await;
-    feeder.await.unwrap();
+    // PointerUp finishes the drag, but the paste is still part of the same batch.
+    // Publish each resulting image only after the client receives the full receipt.
+    let mut frames = [(1, cap2), (2, cap3)].into_iter();
+    let events = collect_sse_events(task_resp, |event| {
+        if let SseEvent::ActionExecuted { step, .. } = event {
+            let (expected, frame) = frames.next().expect("unexpected action batch");
+            assert_eq!(*step, expected);
+            assert!(slot.publish_captured(frame));
+        }
+    })
+    .await;
+    assert!(frames.next().is_none(), "missing batch acknowledgement");
+    let observed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            SseEvent::FrameDelta { frame_seq, .. } => Some(*frame_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observed, [1, 2, 3]);
 
     let del_resp = client
         .delete(format!("{api_url}/v1/sessions/{session_id}"))

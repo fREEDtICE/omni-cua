@@ -5,8 +5,7 @@ authority: architecture
 
 # 03. 工程防回归 Harness 与故障切面（Failpoints）规范
 
-> 版本：`v1.1`（Sprint 0 + 反膨胀治理基线）  
-> 目标：为 `omni-cua` 跨五端 Computer Use 引擎建立**“机械强制 + 主动引爆故障 + 分层快速反馈 + 反膨胀双向收敛”**的工程防回归体系，防止在多平台 FFI、并发视频流与异步动作执行演化中出现假绿、接线断链、坐标漂移、卡键或代码/文档熵增。
+本规范约束工程实现与验证方式。[v2.0 总体设计](01-architecture-design.md)定义系统职责。[现行 K2 验收基线](02-e2e-test-plan.md)仍约束对应版本。架构定稿不意味着新增模块已经接入依赖检查或设备测试。
 
 ---
 
@@ -16,6 +15,25 @@ authority: architecture
 2. **主动引爆故障（Proactive Fault Injection）**：使用编译期零开销 `failpoints` + `proptest` 属性测试 + 定期 `cargo-mutants` 变异测试，在合并前把跨 `.await` 竞态、批处理中断卡键、流式断连与坐标边界缺陷确定性引爆。
 3. **快速分层反馈（Tiered Verification）**：用依赖图增量回归（`verify-fast.sh`）保障日常秒级开发循环，用全量门禁（`verify-all.sh`）和三 OS CI 矩阵保障合并质量，用周级变异测试与漏洞巡检（`scheduled-audit.yml`）守护核心不变量。
 4. **反复杂度膨胀（Modularity Guardrail）**：管住 crate 间依赖边界的同时，通过双向技术债账本机械限制单文件膨胀，防止出现 100 KB+ 难以审计的 God File。
+
+### 1.1 工作区职责与架构约束
+
+总体设计中的模块按逻辑职责划分。下表列出当前 Rust 工作区的实际边界，设计中的独立角色不要求各建一个 crate。
+
+| Crate | 工程职责 |
+|---|---|
+| `omni-cua-protocol` | K2 公共契约与纯数据类型 |
+| `omni-cua-capture` | 屏幕采集、帧元数据与 L1 差分 |
+| `omni-cua-action` | 只读环境扫描、物理动作组合、坐标映射与输入释放 |
+| `omni-cua-model` | 模型传输、供应商适配、鉴权与流式解析 |
+| `omni-cua-runtime` | 会话、任务控制、执行循环、设备访问与用户入口 |
+| `omni-cua-node-server` | 远端设备服务 |
+| `omni-cua-failpoints` | 故障注入，未启用时零开销 |
+| `omni-cua-harness-tests` | 受保护的契约、不变量、故障注入和黑盒套件 |
+
+**v2 的依赖方向。** Planner、SubAgent 与工具层经受控接口访问设备，模型适配器不直接接触设备。物理输入与 AX 语义动作保持独立。新增平台模块或 FFI 边界须先明确允许的依赖、授权及清理责任，再由对应的依赖检查和验证套件覆盖。现有 crate 的限制持续有效。
+
+**验证职责。** 工具层验证依赖与执行范围，SubAgent 判断阶段进展，Planner 核验用户目标，Runtime 仲裁权限和终态。回归验证须覆盖这些边界，尤其是跨角色交接、迟到写入、重复报告和取消。真实用户目标是否达成由独立的外部结果判定，不能用内部报告自行证明通过。
 
 ---
 
@@ -30,18 +48,19 @@ authority: architecture
    - `omni-cua-model`：模型薄适配层，**严禁**依赖 `omni-cua-capture`、`omni-cua-action` 或 OS GUI FFI crate。
 2. **严格 Lint 与 `unsafe` 精准边界**：
    - Workspace 默认 `unsafe_code = "forbid"`、`clippy::unwrap_used = "deny"`、`clippy::expect_used = "deny"`、`clippy::panic = "deny"`、`clippy::await_holding_lock = "deny"`、`clippy::unimplemented = "deny"`、`clippy::undocumented_unsafe_blocks = "deny"`，以及 Cargo Manifest Lints（`unused_dependencies` / `unused_workspace_dependencies` / `unused_workspace_package_fields = "deny"`）；
-   - 通过 `clippy.toml` 仅在测试代码允许 `unwrap`/`expect`/`panic`；
-   - **OS FFI 隔离红线**：`omni-cua-protocol`、`omni-cua-model`、`omni-cua-runtime`、`omni-cua-node-server` 永久保持 `unsafe_code = "forbid"`；Wave 1+ 在 `omni-cua-capture` / `omni-cua-action` 引入 OS 原生 API（`ScreenCaptureKit` / `DXGI` / `SendInput` / `CGEvent` / `MIT-SHM`）时，仅允许在独立的 `ffi` 子模块中使用最小 `unsafe` 块，并强制每块附带 `// SAFETY:` 不变量证明。
+   - 生产代码禁止 `.unwrap()`、`.expect()`、`panic!` 和跨 `.await` 持有同步锁，禁止私加 `#[allow(...)]` 或 `#[expect(...)]` 绕过 Clippy。测试代码的例外由 `clippy.toml` 统一管理。
+   - **OS FFI 隔离红线**：`omni-cua-protocol`、`omni-cua-model`、`omni-cua-runtime`、`omni-cua-node-server` 永久保持 `unsafe_code = "forbid"`。当前 OS FFI 仅允许出现在 `omni-cua-capture` 或 `omni-cua-action`。引入 OS 原生 API（`ScreenCaptureKit` / `DXGI` / `SendInput` / `CGEvent` / `MIT-SHM`）时，仅允许在独立的 `ffi` 子模块中使用最小 `unsafe` 块，并强制每块附带 `// SAFETY:` 不变量证明。
 3. **领域 Witness / Newtype 不变量**：
    - `NormalizedCoord` 封装有限 `[0.0, 1.0]` 坐标（拒绝 `NaN`/`Inf`/越界）；
    - `AppendOnlySession` 通过私有字段与只增不可改前缀快照（`SealedPrefix` + SHA-256 哈希锁）物理保护 L2 Prefix KV Cache；
-   - `ActiveState` 维护按住键位与指针集合，任何错误、取消或 `emergency_stop()` 路径都必须清空并产出精确的 `KeyUp` / `PointerUp` 补偿序列；
+   - `ActiveState` 维护按下状态。任何错误、取消或 `emergency_stop()` 路径都必须生成完整的 `KeyUp`、`PointerUp` 补偿序列并清空状态，符合[设备急停约束](01-architecture-design.md#141-用户干预)。
    - `SseStreamTerminus` 保证每条任务流必以 4 种明确终态之一（`TaskCompleted` / `TaskFailed` / `TaskCancelled` / `TaskStagnated`）收尾，杜绝静默断流。
 
 ### 第 2 层：契约黄金锁、黑盒验收与升级版反作弊门禁
 1. **公开契约 Golden Snapshot 锁（`tests/contracts/` + `contracts/`）**：
    - `AtomOp`（严格 13 原语）、`DeviceEndpoint`、`SseEvent` 的 JSON 序列化契约、`rust-toolchain.toml` ↔ CI 版本一致、`Cargo.toml`/`clippy.toml` 严苛 Lint 完整性、以及 `E2E-01`~`E2E-22` 用例索引全部纳入契约锁。
 2. **真黑盒进程验收隔离（`tests/acceptance/` + `check-anti-cheat.sh`）**：
+   - 黑盒用例须显式对应[验收基线](02-e2e-test-plan.md)中的用例编号，通过真实二进制的外部接口验证实际结果。
    - `tests/acceptance/**/*.rs` 物理禁止引用内部引擎 crate（`omni_cua_capture` / `omni_cua_action` / `omni_cua_model` / `omni_cua_runtime` / `omni_cua_node_server`）或 `#[path = ...]` / `include!(`，必须拉起真实编译产物（`omni-cua` / `omni-cua-node-server`）做黑盒验证。
 3. **CI 测试目标单源锁**：
    - `tests/contracts/main.rs` 解析 `crates/omni-cua-harness-tests/Cargo.toml` 全部 `[[test]]` 条目，强制校验 `.github/workflows/ci.yml` 与 `scripts/verify-all.sh` 100% 覆盖每个测试目标，杜绝新建测试文件却漏配 CI。

@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f6f5ef">
+<title>数字乱序 · 从 0 到 10</title>
+<style>
+:root{color-scheme:light;--bg:#f6f5ef;--ink:#192e29;--muted:#536760;--line:#dce4dc;--green:#dafa91;--dark:#173b33;--paper:#fffef9}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"PingFang SC",sans-serif}button{font:inherit;cursor:pointer}button:focus-visible{outline:3px solid #5c3be1;outline-offset:3px}.wrap{max-width:1060px;margin:auto;padding:clamp(25px,6vw,68px) clamp(16px,4vw,32px) 32px}
+.mast{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #d8ded4;padding-bottom:14px}.brand,.edition,.eyebrow,.stat-label,.entry-no{font-weight:750;font-size:11px;letter-spacing:.14em}.brand{display:flex;align-items:center;gap:9px}.brand-mark{width:16px;height:16px;background:radial-gradient(circle at center,var(--dark) 2px,transparent 2.5px) 0 0/8px 8px}.edition,.eyebrow,.stat-label,.entry-no{color:var(--muted)}
+.intro{padding:29px 0 26px}.intro h1{font-size:clamp(43px,8vw,74px);line-height:1.05;letter-spacing:-.055em;margin:0 0 12px}.intro p{margin:0;color:var(--muted)}.layout{display:grid;grid-template-columns:minmax(0,1.28fr) minmax(0,1fr);gap:20px;align-items:start}
+.board,.history{border:1px solid var(--line);border-radius:22px;background:var(--paper);padding:clamp(14px,3vw,25px)}.board{background:var(--dark);border-color:var(--dark);color:white}.eyebrow{margin:0 0 4px}.board .eyebrow,.board .stat-label{color:#c3d9cc}.meters{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}.meter{padding:4px 0 7px}.meter+.meter{border-left:1px solid #537169;padding-left:15px}.stat-label{display:block}.value{font-size:clamp(25px,5.5vw,46px);font-weight:760;line-height:1.1;font-variant-numeric:tabular-nums;letter-spacing:-.045em;color:var(--green)}.unit{font-size:14px;letter-spacing:0;margin-left:4px;color:#d8e6df}
+.progress{height:4px;background:#416258;border-radius:4px;overflow:hidden;margin-bottom:14px}.progress span{display:block;width:0;height:100%;background:var(--green);transition:width .16s ease}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.tile{border:1px solid #dcebe0;border-radius:12px;background:#eef5ed;color:var(--dark);aspect-ratio:1.37;min-height:44px;font-size:clamp(23px,5vw,39px);font-weight:760;font-variant-numeric:tabular-nums;line-height:1;transition:background .12s}.tile:hover:not(:disabled){background:var(--green)}.tile:active:not(:disabled){transform:translateY(1px)}.tile:disabled{cursor:default;opacity:.72}
+.board-footer{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:15px}.status{font-size:13px;color:#e0ece4}.reset{border:1px solid #9ab4a8;color:white;border-radius:9px;background:transparent;padding:7px 12px;white-space:nowrap}.reset:hover{background:#345349}
+.history h2{margin:0;font-size:25px;letter-spacing:-.035em}.history-head{display:flex;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding-bottom:13px}.count{font-variant-numeric:tabular-nums;background:#eaf1e9;color:var(--dark);padding:2px 9px;border-radius:20px;font-size:12px;white-space:nowrap}
+.entries{list-style:none;padding:0;margin:0;max-height:448px;overflow:auto}.entry{padding:14px 0;border-bottom:1px solid var(--line)}.entry:last-child{border-bottom:0}.entry-head{display:flex;justify-content:space-between;align-items:baseline;gap:9px;margin-bottom:7px}.duration{font-size:21px;color:var(--dark);font-weight:780;font-variant-numeric:tabular-nums}.trail{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-variant-numeric:tabular-nums}.chip{min-width:24px;text-align:center;padding:0 4px;border-radius:5px;background:#edf3eb;color:var(--dark);font-size:12px;font-weight:700}.arrow{font-size:10px;color:var(--muted)}
+.empty{margin:18px 0;background:#f4f6ef;border:1px dashed #c9d8ca;border-radius:12px;padding:20px 13px;color:var(--muted)}.history-foot{font-size:12px;color:var(--muted);margin:13px 0 0}.footer{font-size:12px;color:var(--muted);margin-top:15px}
+@media(max-width:680px){.layout{grid-template-columns:1fr}.entries{max-height:320px}}@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+@media(min-width:681px) and (max-height:920px){
+  .wrap{padding-top:16px;max-width:clamp(720px,114vh,1060px)}
+  .intro{padding:12px 0}.intro h1{font-size:34px;margin-bottom:4px}
+  .board,.history{padding:14px}.value{font-size:29px}.tile{aspect-ratio:auto;height:clamp(44px,calc((100vh - 325px)/4),88px);font-size:32px}
+}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header class="mast"><div class="brand"><span class="brand-mark" aria-hidden="true"></span>数字游乐场</div><span class="edition">4 × 4 / 11 次点击</span></header>
+  <div class="intro"><h1>数字乱序</h1><p>从 0 开始，按顺序点到 10。每点击一次，棋盘都会重新洗牌。</p></div>
+  <div class="layout">
+    <section class="board" aria-label="游戏棋盘">
+      <div class="meters">
+        <div class="meter"><span class="stat-label">本局计时</span><span id="timer" class="value">0.00</span><span class="unit">秒</span></div>
+        <div class="meter"><span class="stat-label">点击进度</span><span id="clicks" class="value">0</span><span class="unit">/ 11</span></div>
+      </div>
+      <div class="progress" aria-hidden="true"><span id="progress"></span></div>
+      <div class="grid" id="grid"></div>
+      <div class="board-footer"><span id="status" class="status" role="status">首次点击开始计时</span><button type="button" id="reset" class="reset">重新洗牌</button></div>
+    </section>
+    <aside class="history" aria-labelledby="history-title">
+      <header class="history-head"><div><p class="eyebrow">点击轨迹</p><h2 id="history-title">历史记录</h2></div><span class="count" id="count">0 局</span></header>
+      <div id="empty" class="empty">完成第一局后，这里会显示你点过的 11 个数字和总耗时。</div>
+      <ol class="entries" id="entries" aria-label="已完成的对局，最新在前"></ol>
+      <p class="history-foot" id="storage-note">记录保存在此浏览器，最新一局显示在最上面。</p>
+    </aside>
+  </div>
+  <p class="footer">每局记录全部 11 次点击。漏点、重复或顺序错误都不能通过。</p>
+</main>
+<script>
+(() => {
+  'use strict';
+  const LIMIT = 11;
+  const key = 'number-shuffle-0-to-10-history-v1';
+  const byId = (id) => document.getElementById(id);
+  const grid = byId('grid'), timer = byId('timer'), clicks = byId('clicks');
+  const status = byId('status'), reset = byId('reset'), progress = byId('progress');
+  const entries = byId('entries'), empty = byId('empty'), count = byId('count');
+  const format = (ms) => (ms / 1000).toFixed(2);
+  const numberList = Array.from({length: 16}, (_, i) => i);
+  const correct = values => values.length === LIMIT && values.every((n, i) => n === i);
+  let board = [], path = [], start = null, finished = false, tick = null, history = [];
+  const observed = document.body.hasAttribute('data-observe');
+  let canStore = !observed;
+  // Only the loopback test server enables reporting. Never transmit the board layout.
+  let pending = Promise.resolve();
+  function record(event) {
+    if (!observed) return;
+    pending = pending.then(() => fetch(location.pathname, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(event), credentials: 'omit'
+    }));
+  }
+  if (observed) byId('storage-note').textContent = '记录仅在本次打开期间可见。';
+  function warnStorage() {
+    canStore = false;
+    byId('storage-note').textContent = '浏览器未允许保存，记录仅在本次打开期间可见。';
+  }
+  try {
+    const raw = canStore && localStorage.getItem(key);
+    if (raw) {
+      const data = JSON.parse(raw);
+      if (Array.isArray(data)) history = data.filter((r) =>
+        r && Number.isFinite(r.ms) && r.ms >= 0 && Array.isArray(r.path) &&
+        r.path.length === LIMIT && r.path.every((n) => numberList.includes(n)));
+    }
+  } catch { warnStorage(); }
+  const tiles = numberList.map((_, i) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tile';
+    button.addEventListener('click', event => {
+      const pointer = event.isTrusted && event.button === 0 && event.detail > 0
+        && document.visibilityState === 'visible' && document.hasFocus();
+      record(pointer ? Number(button.textContent) : 'invalid');
+      choose(i);
+    });
+    grid.append(button);
+    return button;
+  });
+  function shuffle() {
+    const next = numberList.slice();
+    for (let i = next.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [next[i], next[j]] = [next[j], next[i]];
+    }
+    if (next.every((n, i) => n === board[i])) [next[0], next[1]] = [next[1], next[0]];
+    board = next;
+    tiles.forEach((tile, i) => {
+      tile.textContent = String(board[i]);
+      tile.disabled = finished;
+    });
+  }
+  function updateProgress() {
+    clicks.textContent = String(path.length);
+    progress.style.width = `${path.length * 100 / LIMIT}%`;
+  }
+  function updateTimer(now) {
+    if (start === null || finished) return;
+    timer.textContent = format(now - start);
+    tick = requestAnimationFrame(updateTimer);
+  }
+  function choose(i) {
+    if (finished) return;
+    const now = performance.now();
+    if (start === null) {
+      start = now;
+      tick = requestAnimationFrame(updateTimer);
+      reset.textContent = '重开本局';
+    }
+    path.push(board[i]);
+    updateProgress();
+    finished = path.length === LIMIT;
+    shuffle();
+    if (!finished) {
+      status.textContent = `本局进行中，还剩 ${LIMIT - path.length} 次`;
+      return;
+    }
+    cancelAnimationFrame(tick);
+    tick = null;
+    const ms = now - start;
+    timer.textContent = format(ms);
+    status.textContent = `${correct(path) ? '顺序正确' : '顺序有误'} · ${format(ms)} 秒`;
+    reset.textContent = '再玩一局';
+    history.unshift({path: path.slice(), ms});
+    if (canStore) {
+      try { localStorage.setItem(key, JSON.stringify(history)); } catch { warnStorage(); }
+    }
+    renderHistory();
+    reset.focus();
+  }
+  function renderHistory() {
+    const make = (tag, className, text) => {
+      const node = document.createElement(tag);
+      node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+    count.textContent = `${history.length} 局`;
+    empty.hidden = history.length > 0;
+    entries.replaceChildren(...history.map((r, i) => {
+      const item = make('li', 'entry');
+      const head = make('div', 'entry-head');
+      head.append(make('span', 'entry-no', `第 ${history.length - i} 局 · ${correct(r.path) ? '顺序正确' : '顺序有误'}`),
+        make('span', 'duration', `${format(r.ms)} 秒`));
+      const trail = make('div', 'trail');
+      trail.setAttribute('aria-label', `点击顺序：${r.path.join('、')}`);
+      r.path.forEach((n, j) => {
+        if (j) {
+          const arrow = make('span', 'arrow', '→');
+          arrow.setAttribute('aria-hidden', 'true');
+          trail.append(arrow);
+        }
+        trail.append(make('span', 'chip', n));
+      });
+      item.append(head, trail);
+      return item;
+    }));
+  }
+  reset.addEventListener('click', () => {
+    record('reset');
+    if (tick !== null) cancelAnimationFrame(tick);
+    tick = null;
+    path = [];
+    start = null;
+    finished = false;
+    timer.textContent = '0.00';
+    status.textContent = '首次点击开始计时';
+    reset.textContent = '重新洗牌';
+    updateProgress();
+    shuffle();
+  });
+  shuffle();
+  renderHistory();
+  record('ready');
+})();
+</script>
+</body>
+</html>

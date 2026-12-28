@@ -11,7 +11,7 @@ use crate::frame_wait::{
 use crate::session_memory::WorkingMemory;
 use crate::stagnation::StagnationGuard;
 use crate::steer::{ActiveSteerGuard, wait_urgent_steer};
-use crate::task_context::{TaskContext, emit_frame_delta, map_device_error};
+use crate::task_context::{PixelInterrupt, TaskContext, emit_frame_delta};
 use omni_cua_protocol::AtomErrorCode;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -43,6 +43,7 @@ pub(crate) async fn await_initial_changed_frame(
     let outcome = tokio::select! {
         biased;
         res = wait_for_l1_changed_frame(
+            ctx.device,
             frame_rx,
             &mut probe_seq,
             ctx.req.stream_config.diff_threshold,
@@ -58,7 +59,6 @@ pub(crate) async fn await_initial_changed_frame(
     ctx.last_frame_seq = probe_seq;
     match outcome {
         FrameWaitOutcome::Ready(frame) => {
-            ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
             if emit_frame_delta(ctx, memory, &frame).await {
                 FrameLoopOutcome::Continue
             } else {
@@ -78,11 +78,7 @@ pub(crate) async fn await_initial_changed_frame(
             FrameLoopOutcome::Terminated
         }
         FrameWaitOutcome::Disconnected => {
-            ctx.fail_and_emit(
-                AtomErrorCode::DeviceDisconnected,
-                "device video frame stream closed",
-            )
-            .await;
+            ctx.video_disconnected().await;
             FrameLoopOutcome::Terminated
         }
     }
@@ -116,6 +112,7 @@ pub(crate) async fn observe_post_turn_delta(
         )
     };
     let settle_start = Instant::now();
+    let ack_seq = ctx.last_frame_seq;
     let (urgent_rx, steer_hub) = steer.split_mut();
     let mut probe_seq = ctx.last_frame_seq;
     let maybe_frame = tokio::select! {
@@ -140,76 +137,103 @@ pub(crate) async fn observe_post_turn_delta(
     ctx.last_frame_seq = probe_seq;
     let settle_ms = u64::try_from(settle_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let settled = matches!(maybe_frame, FrameWaitOutcome::Ready(_));
     match maybe_frame {
-        FrameWaitOutcome::Ready(frame) => {
-            if policy.auto_follow_display
-                && let Some(app_hint) = policy.opened_app_id
-                && frame.changed_ratio < AUTO_FOLLOW_SMALL_DELTA_RATIO
-            {
-                match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, true)
-                    .await
-                {
-                    AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
-                    AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
-                    AutoFollowOutcome::NoSwitch => {}
-                }
-            }
-            ctx.trace_settle(settle_ms, "frame_ready", Some(frame.changed_ratio));
-            ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
-            let diff_threshold = ctx.req.stream_config.diff_threshold;
-            let effective_ratio = if frame_has_visual_change(&frame, diff_threshold) {
-                frame.changed_ratio.max(diff_threshold + f32::EPSILON)
-            } else {
-                frame.changed_ratio
-            };
-            if let Some(stagnated) =
-                stagnation.observe_step(effective_ratio, ctx.total_steps, ctx.elapsed_ms())
-            {
-                ctx.finish_terminal(stagnated).await;
-                return FrameLoopOutcome::Terminated;
-            }
-            if emit_frame_delta(ctx, memory, &frame).await {
-                FrameLoopOutcome::Continue
-            } else {
-                FrameLoopOutcome::Terminated
-            }
-        }
         FrameWaitOutcome::Cancelled => {
             ctx.trace_settle(settle_ms, "cancelled", None);
             ctx.cancel_and_emit().await;
-            FrameLoopOutcome::Terminated
+            return FrameLoopOutcome::Terminated;
         }
         FrameWaitOutcome::Disconnected => {
             ctx.trace_settle(settle_ms, "disconnected", None);
-            ctx.fail_and_emit(
-                AtomErrorCode::DeviceDisconnected,
-                "device video frame stream closed",
-            )
-            .await;
-            FrameLoopOutcome::Terminated
+            ctx.video_disconnected().await;
+            return FrameLoopOutcome::Terminated;
         }
-        FrameWaitOutcome::TimedOut => {
-            if policy.auto_follow_display
-                && let Some(app_hint) = policy.opened_app_id
-            {
-                match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, false)
-                    .await
-                {
-                    AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
-                    AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
-                    AutoFollowOutcome::NoSwitch => {}
-                }
-            }
-            ctx.trace_settle(settle_ms, "timeout_no_change", Some(0.0));
-            if let Some(stagnated) = stagnation.observe_step(0.0, ctx.total_steps, ctx.elapsed_ms())
-            {
-                ctx.finish_terminal(stagnated).await;
-                return FrameLoopOutcome::Terminated;
-            }
-            memory.append_turn("user", "post_action_observation: no_visual_change");
-            FrameLoopOutcome::Continue
+        _ => {}
+    }
+    let fresh = probe_seq > ack_seq;
+    let small = frame_rx
+        .borrow()
+        .as_ref()
+        .is_some_and(|f| f.changed_ratio < AUTO_FOLLOW_SMALL_DELTA_RATIO);
+    if policy.auto_follow_display
+        && let Some(app_hint) = policy.opened_app_id
+        && (!fresh || small)
+    {
+        match maybe_auto_follow_display(frame_rx, memory, stagnation, ctx, app_hint, settled).await
+        {
+            AutoFollowOutcome::SwitchedContinue => return FrameLoopOutcome::Continue,
+            AutoFollowOutcome::Terminated => return FrameLoopOutcome::Terminated,
+            AutoFollowOutcome::NoSwitch => {}
         }
     }
+    let Some(frame) = frame_rx.borrow_and_update().clone() else {
+        ctx.fail_and_emit(
+            AtomErrorCode::DeviceDisconnected,
+            "no video frame available",
+        )
+        .await;
+        return FrameLoopOutcome::Terminated;
+    };
+    let status = if frame.frame_seq <= ack_seq {
+        "latest_available"
+    } else if settled && frame.frame_seq == probe_seq {
+        "settled"
+    } else {
+        "settle_timeout"
+    };
+    ctx.last_frame_seq = frame.frame_seq;
+    ctx.trace_settle(settle_ms, status, Some(frame.changed_ratio));
+    let delivered = ctx.completion.presented_seq() == Some(frame.frame_seq);
+    // The latest-only slot may have coalesced an entire animation while the
+    // model was streaming. Describe the delivered result, not unseen motion.
+    let image = if delivered {
+        None
+    } else {
+        let lookup = ctx.device.latest_frame_image(frame.frame_seq);
+        let Some(image) = ctx.while_connected(lookup, "frame lookup").await else {
+            return FrameLoopOutcome::Terminated;
+        };
+        image
+    };
+    let repeated = delivered
+        || match &image {
+            Some(img) => match ctx.repeated_pixels(steer, memory, &frame, img).await {
+                Ok(same) => same,
+                Err(PixelInterrupt::UrgentSteer) => return FrameLoopOutcome::UrgentSteer,
+                Err(PixelInterrupt::Terminated) => return FrameLoopOutcome::Terminated,
+            },
+            None => !frame_has_visual_change(&frame, ctx.req.stream_config.diff_threshold),
+        };
+    ctx.completion.observation_status = Some(status);
+    let note = match status {
+        "latest_available" => {
+            "No newer sample after acknowledgement. This image may predate the action."
+        }
+        "settle_timeout" => "The screen may still be moving.",
+        _ => "The quiet window elapsed.",
+    };
+    let mut observation = format!(
+        "post_action_observation: {status}, frame_seq={}. {note}",
+        frame.frame_seq
+    );
+    if stagnation.observe_step(repeated) {
+        observation.push_str(" Several actions without new screen evidence. Review progress and consider a different strategy or report stagnation.");
+    }
+    if delivered {
+        memory.append_turn("user", observation);
+    } else if !crate::task_context::emit_frame_with_image(
+        ctx,
+        memory,
+        &frame,
+        image,
+        Some(observation),
+    )
+    .await
+    {
+        return FrameLoopOutcome::Terminated;
+    }
+    FrameLoopOutcome::Continue
 }
 
 pub(crate) enum AutoFollowOutcome {
@@ -232,24 +256,29 @@ pub(crate) async fn maybe_auto_follow_display(
     opened_app_id: Option<&str>,
     allow_retry_delay: bool,
 ) -> AutoFollowOutcome {
-    let located = match locate_with_cancel(ctx, opened_app_id).await {
-        LocateStep::Found(id) => Some(id),
-        LocateStep::None if allow_retry_delay => {
-            if !sleep_cancellable(ctx, AUTO_FOLLOW_RETRY_DELAY).await {
-                return AutoFollowOutcome::Terminated;
-            }
-            match locate_with_cancel(ctx, opened_app_id).await {
-                LocateStep::Found(id) => Some(id),
-                LocateStep::None => None,
-                LocateStep::Terminated => return AutoFollowOutcome::Terminated,
-            }
+    let device = ctx.device;
+    // Keep the retry timer and both lookups inside a single disconnect guard.
+    let locate = async {
+        let first = device.locate_app_display(opened_app_id).await;
+        if !allow_retry_delay
+            || matches!(
+                first,
+                Ok(Some(_)) | Err(DeviceNodeError::Disconnected { .. })
+            )
+        {
+            return first;
         }
-        LocateStep::None => None,
-        LocateStep::Terminated => return AutoFollowOutcome::Terminated,
+        tokio::time::sleep(AUTO_FOLLOW_RETRY_DELAY).await;
+        device.locate_app_display(opened_app_id).await
     };
-
-    let Some(target_id) = located else {
-        return AutoFollowOutcome::NoSwitch;
+    let target_id = match ctx.while_connected(locate, "display location lookup").await {
+        Some(Ok(Some(id))) => id,
+        Some(Err(DeviceNodeError::Disconnected { code, message })) => {
+            ctx.fail_and_emit(code, message).await;
+            return AutoFollowOutcome::Terminated;
+        }
+        None => return AutoFollowOutcome::Terminated,
+        _ => return AutoFollowOutcome::NoSwitch,
     };
     if ctx.active_display_id.as_deref() == Some(target_id.as_str()) {
         return AutoFollowOutcome::NoSwitch;
@@ -257,24 +286,23 @@ pub(crate) async fn maybe_auto_follow_display(
 
     snapshot_latest_frame_seq(frame_rx, &mut ctx.last_frame_seq);
     let switch_start = Instant::now();
-    let switch_res = tokio::select! {
-        biased;
-        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-            ctx.cancel_and_emit().await;
-            return AutoFollowOutcome::Terminated;
-        }
-        _ = tokio::time::sleep_until(ctx.deadline) => {
+    let switch = device.select_display(&target_id);
+    let Some(switch_res) = ctx
+        .while_connected(switch, "auto-follow display switch")
+        .await
+    else {
+        return AutoFollowOutcome::Terminated;
+    };
+
+    let new_display = match switch_res {
+        Ok(d) if d.id.as_ref().is_some_and(|id| id != &target_id) => {
             ctx.fail_and_emit(
                 AtomErrorCode::InternalError,
-                "task exceeded timeout_ms during auto-follow display switch",
+                "display switch acknowledged a different display",
             )
             .await;
             return AutoFollowOutcome::Terminated;
         }
-        res = ctx.device.select_display(&target_id) => res,
-    };
-
-    let new_display = match switch_res {
         Ok(d) => d,
         Err(DeviceNodeError::Disconnected { code, message }) => {
             ctx.fail_and_emit(code, message).await;
@@ -314,8 +342,8 @@ pub(crate) async fn maybe_auto_follow_display(
 
     match frame_outcome {
         FrameWaitOutcome::Ready(frame) => {
-            ctx.last_frame_size = (frame.width.max(1), frame.height.max(1));
-            let _ = stagnation.observe_step(1.0, ctx.total_steps, ctx.elapsed_ms());
+            stagnation.reset();
+            ctx.completion.observation_status = Some("display_switched");
             if emit_frame_delta(ctx, memory, &frame).await {
                 AutoFollowOutcome::SwitchedContinue
             } else {
@@ -335,8 +363,12 @@ pub(crate) async fn maybe_auto_follow_display(
             AutoFollowOutcome::Terminated
         }
         FrameWaitOutcome::TimedOut => {
-            let _ = stagnation.observe_step(1.0, ctx.total_steps, ctx.elapsed_ms());
-            AutoFollowOutcome::SwitchedContinue
+            ctx.fail_and_emit(
+                AtomErrorCode::InternalError,
+                "timed out waiting for a keyframe after display switch",
+            )
+            .await;
+            AutoFollowOutcome::Terminated
         }
     }
 }
@@ -362,69 +394,16 @@ async fn wait_for_switch_keyframe(
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel_rx, sdk_cancel_rx) => return FrameWaitOutcome::Cancelled,
-            _ = tokio::time::sleep_until(deadline) => return FrameWaitOutcome::TimedOut,
+            _ = tokio::time::sleep_until(deadline) => return match frame_rx.has_changed() {
+                Err(_) => FrameWaitOutcome::Disconnected,
+                Ok(_) => FrameWaitOutcome::TimedOut,
+            },
             res = frame_rx.changed() => {
                 if res.is_err() {
                     return FrameWaitOutcome::Disconnected;
                 }
             }
         }
-    }
-}
-
-enum LocateStep {
-    Found(String),
-    None,
-    Terminated,
-}
-
-async fn locate_with_cancel(ctx: &mut TaskContext<'_>, app_id: Option<&str>) -> LocateStep {
-    let res = tokio::select! {
-        biased;
-        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-            ctx.cancel_and_emit().await;
-            return LocateStep::Terminated;
-        }
-        _ = tokio::time::sleep_until(ctx.deadline) => {
-            ctx.fail_and_emit(
-                AtomErrorCode::InternalError,
-                "task exceeded timeout_ms during display location lookup",
-            )
-            .await;
-            return LocateStep::Terminated;
-        }
-        res = ctx.device.locate_app_display(app_id) => res,
-    };
-    match res {
-        Ok(Some(id)) => LocateStep::Found(id),
-        Ok(None) => LocateStep::None,
-        Err(DeviceNodeError::Disconnected { code, message }) => {
-            let (mapped_code, mapped_msg) =
-                map_device_error(&DeviceNodeError::Disconnected { code, message });
-            ctx.fail_and_emit(mapped_code, mapped_msg).await;
-            LocateStep::Terminated
-        }
-        Err(_) => LocateStep::None,
-    }
-}
-
-async fn sleep_cancellable(ctx: &mut TaskContext<'_>, dur: Duration) -> bool {
-    let wake = (tokio::time::Instant::now() + dur).min(ctx.deadline);
-    tokio::select! {
-        biased;
-        _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-            ctx.cancel_and_emit().await;
-            false
-        }
-        _ = tokio::time::sleep_until(ctx.deadline) => {
-            ctx.fail_and_emit(
-                AtomErrorCode::InternalError,
-                "task exceeded timeout_ms waiting for app window on secondary display",
-            )
-            .await;
-            false
-        }
-        _ = tokio::time::sleep_until(wake) => true,
     }
 }
 

@@ -256,6 +256,7 @@ impl Drop for CancelOnDropStream {
 
 /// Builds the Axum HTTP + SSE router exposing `docs/01-architecture-design.md` §8.1 endpoints.
 pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
+    crate::archive::startup();
     let state = ApiState {
         device_factory,
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -269,8 +270,15 @@ pub fn build_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
         .route("/v1/sessions/{id}/steer", post(steer_session_handler))
         .route("/v1/sessions/{id}/stop", post(stop_session_handler))
         .route("/v1/sessions/{id}/status", get(status_session_handler))
-        .route("/v1/sessions/{id}/scan", get(scan_session_handler))
+        .route(
+            "/v1/sessions/{id}/scan",
+            get(scan_session_handler).post(scan_with_request),
+        )
         .route("/v1/sessions/{id}/displays", get(list_displays_handler))
+        .route(
+            "/v1/sessions/{id}/locate-display",
+            post(locate_display_handler),
+        )
         .route("/v1/sessions/{id}/display", post(select_display_handler))
         .route("/v1/sessions/{id}/atoms", post(execute_atoms_handler))
         .with_state(state)
@@ -487,16 +495,28 @@ async fn status_session_handler(State(state): State<ApiState>, Path(id): Path<St
 }
 
 async fn scan_session_handler(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+    scan_with_request(
+        State(state),
+        Path(id),
+        Json(ScanRequest {
+            include_installed_apps: true,
+            app_query: None,
+        }),
+    )
+    .await
+}
+
+async fn scan_with_request(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<ScanRequest>,
+) -> Response {
     let Some(session) = lookup_session(&state, &id).await else {
         return error_response(
             StatusCode::NOT_FOUND,
             AtomErrorCode::InternalError,
             format!("session '{id}' not found"),
         );
-    };
-    let req = ScanRequest {
-        include_installed_apps: true,
-        app_query: None,
     };
     match session.scan(req).await {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
@@ -518,6 +538,32 @@ async fn list_displays_handler(State(state): State<ApiState>, Path(id): Path<Str
             Json(serde_json::json!({ "displays": displays })),
         )
             .into_response(),
+        Err(err) => device_error_response(&err),
+    }
+}
+
+async fn locate_display_handler(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::NodeLocateDisplayRequest>,
+) -> Response {
+    let Some(session) = lookup_session(&state, &id).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            AtomErrorCode::InternalError,
+            format!("session '{id}' not found"),
+        );
+    };
+    let app_id = req.app_id.as_deref().unwrap_or_default();
+    if let Err(reason) = crate::commands::validate_app_id(app_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            AtomErrorCode::InternalError,
+            reason.to_owned(),
+        );
+    }
+    match session.locate_app_display(app_id).await {
+        Ok(display_id) => Json(crate::NodeLocateDisplayResponse { display_id }).into_response(),
         Err(err) => device_error_response(&err),
     }
 }
@@ -621,6 +667,7 @@ fn device_error_response(err: &DeviceNodeError) -> Response {
         DeviceNodeError::ActionFailed(ActionExecError::Driver { code, message }) => {
             let status = match code {
                 AtomErrorCode::AppNotFound => StatusCode::NOT_FOUND,
+                AtomErrorCode::Cancelled => StatusCode::CONFLICT,
                 AtomErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
                 AtomErrorCode::InvalidCoordinate => StatusCode::BAD_REQUEST,
                 AtomErrorCode::UnsupportedOnPlatform => StatusCode::NOT_IMPLEMENTED,

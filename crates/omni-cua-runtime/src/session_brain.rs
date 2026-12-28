@@ -12,7 +12,7 @@ use crate::session_memory::{
 use crate::stagnation::StagnationGuard;
 use crate::steer::{
     ActiveSteerGuard, SteerError, SteerHub, SteerRequest, SteerResponse, UrgentInterrupt,
-    apply_deferred_subgoals, apply_urgent_steers, deactivate_steer_hub, has_pending_urgent,
+    apply_urgent_steers, deactivate_steer_hub, has_pending_urgent,
 };
 use crate::task_context::{
     TaskContext, TaskContextInit, handle_empty_model_turn, map_device_error, resolve_exact_secrets,
@@ -190,6 +190,18 @@ impl SessionBrain {
         }
     }
 
+    pub(crate) async fn locate_app_display(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<String>, DeviceNodeError> {
+        let mut closed_rx = self.closed_tx.subscribe();
+        tokio::select! {
+            biased;
+            _=wait_single_cancel(&mut closed_rx)=>Err(Self::session_closed_err()),
+            result=self.device.locate_app_display(Some(app_id))=>result,
+        }
+    }
+
     pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
         if *self.closed_tx.borrow() {
             return Err(Self::session_closed_err());
@@ -209,11 +221,23 @@ impl SessionBrain {
         if *self.closed_tx.borrow() {
             return Err(Self::session_closed_err());
         }
+        // Direct HTTP, CLI and MCP writes share the same slot as managed tasks.
+        // The managed loop already owns the slot and calls DeviceNode directly.
+        let _slot = self.try_acquire_task_slot().ok_or_else(|| {
+            DeviceNodeError::ActionFailed(ActionExecError::Driver {
+                code: AtomErrorCode::Cancelled,
+                message: "session already has active input".to_string(),
+            })
+        })?;
+        let (_tx, mut cancel_rx) = self.create_cancel_channel();
+        let _cancel_guard = ActiveCancelGuard {
+            slot: &self.active_cancels,
+        };
         let mut closed_rx = self.closed_tx.subscribe();
         tokio::select! {
             biased;
-            _ = wait_single_cancel(&mut closed_rx) => {
-                let _ = self.device.emergency_stop().await;
+            _ = crate::frame_wait::wait_cancelled(&mut cancel_rx, &mut closed_rx) => {
+                // Both stop and shutdown independently dispatch emergency_stop.
                 Err(DeviceNodeError::ActionFailed(ActionExecError::EmergencyStopped))
             }
             res = self.device.execute_atoms(batch) => res,
@@ -249,6 +273,7 @@ impl SessionBrain {
         }
         let _ = self.device.emergency_stop().await;
         self.device.shutdown().await;
+        crate::archive::flush().await;
     }
 
     /// Registers a per-task cancel channel atomically against `shutdown()` state.
@@ -304,6 +329,17 @@ impl SessionBrain {
         sse_tx: mpsc::Sender<SseEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) {
+        let Some(_slot) = self.try_acquire_task_slot() else {
+            let _ = sse_tx
+                .send(SseEvent::TaskFailed {
+                    reason: "session already has an active task".to_owned(),
+                    error_code: Some(AtomErrorCode::InternalError),
+                    total_steps: 0,
+                    total_elapsed_ms: 0,
+                })
+                .await;
+            return;
+        };
         let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
         let refs: Vec<&str> = exact_secrets.iter().map(String::as_str).collect();
         let safe_goal = redact_secrets(&req.goal, &refs);
@@ -343,7 +379,6 @@ impl SessionBrain {
                 device: self.device.as_ref(),
                 steer_hub: self.steer_hub.as_ref(),
                 sse_tx: &sse_tx,
-                default_edge: self.transport.config().image_max_long_edge,
                 context_config: self.transport.context_config(),
                 request_timeout_ms,
                 exact_secrets,
@@ -352,6 +387,14 @@ impl SessionBrain {
             &mut sdk_rx,
         );
 
+        let memory = mem_guard.working_mut();
+        if req.context_mode == crate::ContextMode::Fresh {
+            memory.reset_for_preempt();
+        }
+        if self.transport.action_format() == omni_cua_model::ActionFormat::Playbook {
+            memory.archive.begin();
+            memory.archive.note("task", 0);
+        }
         self.run_task_loop(&mut ctx, &mut mem_guard, &mut steer_guard)
             .await;
         drop(steer_guard);
@@ -365,6 +408,10 @@ impl SessionBrain {
                 .working_mut()
                 .record_task_outcome(outcome, &detail);
         }
+        mem_guard
+            .working_mut()
+            .archive
+            .note("finished", ctx.total_steps);
         drop(mem_guard);
     }
 
@@ -379,16 +426,15 @@ impl SessionBrain {
         };
         mem.sync_status();
 
-        let mut stagnation = StagnationGuard::new(
-            ctx.req.max_stagnant_steps,
-            ctx.req.stream_config.diff_threshold,
-        );
+        let mut stagnation = StagnationGuard::new(ctx.req.max_stagnant_steps);
         let max_steps = ctx.req.max_steps.max(1);
         let mut need_initial_frame = true;
         let mut consecutive_empty_turns: u8 = 0;
         let mut total_empty_turns: u8 = 0;
 
-        while ctx.total_steps < max_steps && !ctx.terminated {
+        let mut final_observation = false;
+        while (ctx.total_steps < max_steps || final_observation) && !ctx.terminated {
+            final_observation = false;
             if ctx.is_cancelled() {
                 ctx.cancel_and_emit().await;
                 return;
@@ -419,7 +465,6 @@ impl SessionBrain {
                 consecutive_empty_turns = 0;
                 continue;
             }
-            let _ = apply_deferred_subgoals(steer.hub(), mem, &mut stagnation, ctx);
 
             if need_initial_frame {
                 match await_initial_changed_frame(&mut frame_rx, mem.working_mut(), steer, ctx)
@@ -486,13 +531,7 @@ impl SessionBrain {
                     consecutive_empty_turns = 0;
                 }
                 TurnOutcome::Continue(flags) => {
-                    let mut rt = TurnRuntime {
-                        frame_rx: &mut frame_rx,
-                        mem,
-                        steer,
-                        stagnation: &mut stagnation,
-                        ctx,
-                    };
+                    let last_write = flags.has_mutating_op && rt.ctx.total_steps == max_steps;
                     if !self
                         .handle_turn_continue(
                             flags,
@@ -504,6 +543,9 @@ impl SessionBrain {
                     {
                         return;
                     }
+                    // One final decision with a fresh image or a readable result. The action handler still rejects
+                    // every model batch once the original step budget is exhausted.
+                    final_observation = last_write && !ctx.req.dry_run;
                 }
             }
         }
@@ -613,11 +655,10 @@ impl SessionBrain {
         };
         ctx.active_display_id = scan.profile.display.id.clone();
 
-        if let Err(err) = memory.ensure_session(
-            self.transport.config().coord_space,
-            &scan.profile,
-            ctx.req.context_mode,
-        ) {
+        let format = self.transport.action_format();
+        if let Err(err) =
+            memory.ensure_session(self.transport.config().coord_space, format, &scan.profile)
+        {
             ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
                 .await;
             return None;
@@ -645,6 +686,7 @@ impl SessionBrain {
                 return None;
             }
         };
+        ctx.video = Some(frame_rx.clone());
         ctx.trace_init(scan_ms, subscribe_ms, &scan);
 
         if !ctx
@@ -658,7 +700,21 @@ impl SessionBrain {
             return None;
         }
 
-        memory.append_turn("user", format!("goal: {}", ctx.req.goal.trim()));
+        let goal = if format != omni_cua_model::ActionFormat::Json {
+            ctx.req.goal.as_str()
+        } else {
+            ctx.req.goal.trim()
+        };
+        memory.append_turn("user", format!("goal: {goal}"));
+        if format != omni_cua_model::ActionFormat::Json {
+            memory.append_turn(
+                "user",
+                format!(
+                    "active_display: {}",
+                    serde_json::json!(scan.profile.display)
+                ),
+            );
+        }
         memory.push_ledger_note(format!("goal: {}", ctx.redact(ctx.req.goal.trim())));
         if let Some(fg) = &scan.profile.foreground {
             memory.append_turn(

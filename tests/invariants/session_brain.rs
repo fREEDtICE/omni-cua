@@ -167,13 +167,17 @@ async fn e2e_08_execute_while_streaming_executes_before_model_stream_ends() {
     let first_ts = Arc::clone(&first_action_time);
     let mock_model = Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        post(move |Json(body):Json<Value>| {
             let notify_model = Arc::clone(&notify_model);
             let end_ts = Arc::clone(&end_ts);
             let first_ts = Arc::clone(&first_ts);
             async move {
                 let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
                 tokio::spawn(async move {
+                    if body.to_string().contains("post_action_observation:") {
+                        tx.send(Ok(openai_delta(r#"{"done":true,"summary":"typed alpha beta gamma"}"#))).await.unwrap();
+                        tx.send(Ok(Event::default().data("[DONE]"))).await.unwrap();
+                    } else {
                     let _ = tx
                         .send(Ok(openai_delta(
                             "{\"op\":\"text_input\",\"text\":\"alpha\"}\n",
@@ -199,6 +203,7 @@ async fn e2e_08_execute_while_streaming_executes_before_model_stream_ends() {
                         .await;
                     *end_ts.lock().unwrap() = Some(Instant::now());
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    }
                 });
                 Sse::new(ReceiverStream::new(rx))
             }
@@ -265,14 +270,15 @@ async fn e2e_06_l1_stationary_gate_suppresses_model_calls_until_dirty_frame() {
         post(move || {
             let calls_ref = Arc::clone(&calls_ref);
             async move {
-                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let turn = calls_ref.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
                 tokio::spawn(async move {
                     let _ = tx
-                        .send(Ok(openai_delta(
-                            "{\"op\":\"pointer_move\",\"x\":800,\"y\":800}\n\
-                             {\"done\":true,\"summary\":\"clicked popup\"}\n",
-                        )))
+                        .send(Ok(openai_delta(if turn == 0 {
+                            r#"{"op":"pointer_move","x":800,"y":800}"#
+                        } else {
+                            r#"{"done":true,"summary":"clicked popup"}"#
+                        })))
                         .await;
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
                 });
@@ -330,7 +336,11 @@ async fn e2e_06_l1_stationary_gate_suppresses_model_calls_until_dirty_frame() {
     let events = collect_sse_events(resp).await;
     producer.await.unwrap();
 
-    assert_eq!(model_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        model_calls.load(Ordering::SeqCst),
+        2,
+        "one action and one post-action decision"
+    );
     let delta = events.iter().find_map(|(_, ev)| match ev {
         SseEvent::FrameDelta {
             frame_seq,
@@ -469,6 +479,7 @@ async fn e2e_12_deepseek_qwen_byom_toml_zero_code_switch_equivalent() {
             let model = body["model"].as_str().unwrap().to_string();
             let stream = body["stream"].as_bool().unwrap_or(true);
             let content = match model.as_str() {
+                _ if body.to_string().contains("post_action_observation:")=>r#"{"done":true,"summary":"ok"}"#,
                 "deepseek-flash" => {
                     "{\"op\":\"pointer_move\",\"x\":500,\"y\":250}\n{\"done\":true,\"summary\":\"ok\"}\n"
                 }
@@ -563,6 +574,7 @@ async fn e2e_11_app_not_found_recovery_and_e2e_14_stagnation_and_atom_endpoints(
         "{\"op\":\"os_open\",\"target\":{\"kind\":\"app_id\",\"value\":\"com.apple.calculator\"}}\n\
          {\"done\":true,\"summary\":\"opened calculator\"}\n"
             .to_string(),
+        r#"{"done":true,"summary":"opened calculator"}"#.to_string(),
     ])));
     let turns_ref = Arc::clone(&turns);
     let slot_ref = Arc::clone(&slot);
@@ -577,8 +589,22 @@ async fn e2e_11_app_not_found_recovery_and_e2e_14_stagnation_and_atom_endpoints(
                 tokio::spawn(async move {
                     let _ = tx.send(Ok(openai_delta(&line))).await;
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    slot_ref.publish(make_frame(2, false, 0.2, vec![]));
+                    // Only the two launch attempts produce samples. A different
+                    // image version must follow the successful fallback as well.
+                    if line.contains("os_open") {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let mut capture =
+                            omni_cua_capture::BgraFrameProcessor::new(Default::default());
+                        let opened = line.contains("com.apple.calculator");
+                        let pixels = vec![if opened { 255 } else { 0 }; 640 * 400 * 4];
+                        let seq = if opened { 3 } else { 2 };
+                        let mut frame = capture
+                            .process_bgra(&pixels, 640, 400, 2560, seq * 50)
+                            .unwrap()
+                            .unwrap();
+                        frame.packet.frame_seq = seq;
+                        assert!(slot_ref.publish_captured(frame));
+                    }
                 });
                 Sse::new(ReceiverStream::new(rx))
             }
@@ -645,22 +671,29 @@ async fn e2e_11_app_not_found_recovery_and_e2e_14_stagnation_and_atom_endpoints(
         _ => false,
     });
     assert!(has_app_not_found);
+    assert!(
+        events
+            .iter()
+            .any(|(_, e)| matches!(e, SseEvent::FrameDelta { frame_seq: 3, .. }))
+    );
     assert!(matches!(
         events.last().map(|(_, ev)| ev),
         Some(SseEvent::TaskCompleted { .. })
     ));
 
-    // 2) E2E-14: Consecutive zero-change turns trip TaskStagnated (never TaskCompleted).
+    // E2E-14. The model receives all three results and reports the obstacle.
     let stagnant_model = Router::new().route(
         "/v1/chat/completions",
-        post(|| async move {
+        post(|Json(body): Json<Value>| async move {
             let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(Ok(openai_delta("{\"op\":\"sleep\",\"ms\":1}\n")))
-                    .await;
-                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-            });
+            let count = body.to_string().matches("post_action_observation:").count();
+            let line = if count == 3 {
+                r#"{"stagnated":"submit unavailable"}"#
+            } else {
+                r#"{"op":"sleep","ms":1}"#
+            };
+            tx.send(Ok(openai_delta(line))).await.unwrap();
+            tx.send(Ok(Event::default().data("[DONE]"))).await.unwrap();
             Sse::new(ReceiverStream::new(rx))
         }),
     );
@@ -695,7 +728,7 @@ async fn e2e_11_app_not_found_recovery_and_e2e_14_stagnation_and_atom_endpoints(
     let stag_events = collect_sse_events(stag_resp).await;
     assert!(matches!(
         stag_events.last().map(|(_, ev)| ev),
-        Some(SseEvent::TaskStagnated { total_steps: 3, .. })
+        Some(SseEvent::TaskStagnated { total_steps: 3,reason, .. }) if reason=="submit unavailable"
     ));
 }
 

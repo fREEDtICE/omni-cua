@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="628" viewBox="0 0 1500 628" xml:lang="zh-CN"
+     role="img" aria-labelledby="title desc" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+  <title id="title">一次填表决策的三种结果</title>
+  <desc id="desc">正常时依次填写显示名、填写城市和保存，在批末汇总回执与观测。中间出现弹窗则不再写入，提交超时则只读核实。两项填写之间无需模型推理。</desc>
+  <defs>
+    <marker id="go" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#1857C6"/></marker>
+    <marker id="back" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#00735F"/></marker>
+    <marker id="stop" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#B33E32"/></marker>
+  </defs>
+  <rect width="1500" height="628" fill="#F5F8FC"/>
+  <g font-weight="700">
+    <text x="44" y="65" font-size="36" fill="#1857C6">ActionBatch</text>
+    <path d="M285 34V70" stroke="#C8D7E6" stroke-width="2"/>
+    <text x="314" y="65" font-size="33" fill="#102941">一次决策，连续执行三项操作</text>
+    <text x="1456" y="62" font-size="23" text-anchor="end" fill="#496279" font-weight="500">批内逐项校验，批末或中断时汇总反馈</text>
+  </g>
+  <g stroke-width="2">
+    <rect x="42" y="114" width="295" height="188" rx="15" fill="#fff" stroke="#9DB8D6"/>
+    <rect x="412" y="114" width="295" height="188" rx="15" fill="#fff" stroke="#9DB8D6"/>
+    <rect x="782" y="114" width="295" height="188" rx="15" fill="#fff" stroke="#9DB8D6"/>
+    <rect x="1152" y="114" width="306" height="188" rx="15" fill="#E5F6F0" stroke="#91CBB8"/>
+    <rect x="42" y="416" width="665" height="169" rx="15" fill="#fff" stroke="#E5B1AB"/>
+    <rect x="782" y="416" width="676" height="169" rx="15" fill="#fff" stroke="#E5B1AB"/>
+  </g>
+  <g stroke-width="3.4" fill="none" stroke-linecap="round">
+    <path d="M341 208H407" stroke="#1857C6" marker-end="url(#go)"/>
+    <path d="M711 208H777" stroke="#1857C6" marker-end="url(#go)"/>
+    <path d="M1081 208H1147" stroke="#00735F" marker-end="url(#back)"/>
+    <path d="M190 305V411" stroke="#B33E32" stroke-dasharray="9 7" marker-end="url(#stop)"/>
+    <path d="M930 305V411" stroke="#B33E32" stroke-dasharray="9 7" marker-end="url(#stop)"/>
+  </g>
+  <g text-anchor="middle" font-size="29" font-weight="700" fill="#102941">
+    <text x="190" y="169">填写显示名</text>
+    <text x="560" y="169">填写城市</text>
+    <text x="930" y="169">保存一次</text>
+    <text x="1305" y="169" fill="#00735F">汇总反馈</text>
+  </g>
+  <g text-anchor="middle" font-size="24" font-weight="500" fill="#30485F">
+    <text x="190" y="224">读回值与预期一致</text>
+    <text x="190" y="264">确认城市字段可写</text>
+    <text x="560" y="224">复查两个字段</text>
+    <text x="560" y="264">确认仍是同一表单</text>
+    <text x="930" y="224">核对授权与按钮状态</text>
+    <text x="930" y="264">提交并记录回执</text>
+    <text x="1305" y="224">合并回执与新观测</text>
+    <text x="1305" y="264">核验修改是否生效</text>
+  </g>
+  <g font-size="25" font-weight="600" fill="#B33E32">
+    <text x="214" y="367">出现弹窗，无法确认目标</text>
+    <text x="954" y="367">已提交，但回执超时</text>
+  </g>
+  <g font-size="28" font-weight="700" fill="#102941">
+    <text x="73" y="469">中途截停</text>
+    <text x="813" y="469">结果未知</text>
+  </g>
+  <g font-size="24" font-weight="500" fill="#30485F">
+    <text x="73" y="514">保留显示名的读回记录。城市和保存均未执行。</text>
+    <text x="73" y="553">SubAgent 根据新观测重新判断。</text>
+    <text x="813" y="514">保留保存操作的编号。禁止重试或换通道补点。</text>
+    <text x="813" y="553">交回 Planner，只读核实本次保存的结果。</text>
+  </g>
+</svg>

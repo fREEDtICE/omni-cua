@@ -3,33 +3,30 @@ layer: K0
 authority: constitution
 ---
 
-# 00. 分层知识库治理与冲突仲裁规范
+# 00. 知识分层、定稿与冲突处理
 
-> 版本：`v1.0`  
-> 定位：本仓库所有文档、契约、代码与 AI Coding Agent / Review 流程的**元规范（宪法层）**。
-
----
-
-## 1. 核心理念：分层权威与单向约束
-
-本仓库的所有知识与产物按**稳定性**与**权威等级**划分为 **K0–K4 五层**（Knowledge Authority Layers），**数字越低权威越高**：
-- **底层是地基**：记录愿景、架构边界、领域红线与稳定契约，变动极少；
-- **上层是实现**：变动频繁，必须严格服从并兑现底层知识；
-- **单向约束**：修改代码或验证时，必须以底层为标尺，严禁逆向削弱底层。
-
-> **术语边界说明**：
-> - **`K0–K4`**：本仓库文档与代码的**知识权威治理层**（本文定义）；
-> - **`L1 / L2 / L3`**：`omni-cua` 的**三层增量视觉加速体系**（L1 瓦片差分门控 / L2 Prefix KV Cache / L3 ViT Patch 级增量，见 `docs/01-architecture-design.md` §3）。
-
-| 层级 | 名称 | 对应仓库资产 | 变动频率 | 变更门禁 |
-| :--- | :--- | :--- | :--- | :--- |
-| **K0** | 宪法与愿景层 | `docs/00-knowledge-governance.md`<br>`AGENTS.md` | 极低 | 核心决策者显式审批 |
-| **K1** | 架构与工程治理层 | `docs/01-architecture-design.md`<br>`docs/03-engineering-harness.md` | 低 | 架构评审 |
-| **K2** | 契约与验收基线层 | `docs/02-e2e-test-plan.md`<br>`crates/omni-cua-protocol/**`<br>`contracts/**` | 中（按里程碑/Wave） | **编码与 Review 的直接标尺** |
-| **K3** | 实现与验证层 | 其余 `crates/**`、`tests/**`、`scripts/**`、`.agents/**`、`.github/**`、`.githooks/**` | 高（按 PR） | 必须 100% 服从 K0–K2 |
-| **K4** | 经验与待办层 | `docs/BACKLOG.md`、排障记录、复盘 | 极高 | 仅作参考，严禁覆盖 K0–K2 |
+本规范约束仓库文档、契约、实现、自动检查和审查流程。架构版本、软件版本和契约版本分别管理。
 
 ---
+
+## 1. 权威层级
+
+数字越小，权威越高。决定适用规则时，先看文档覆盖的版本和范围，再按层级处理冲突。HLD、LLD 描述设计粒度，K0～K4 描述权威。设计稿移入正式目录并通过对应评审后，才具有该层的约束力。
+
+| 层级 | 负责的问题 | 文件与目录 | 生效条件 |
+|---|---|---|---|
+| K0 · 治理 | 决策权限、协作纪律与冲突处理 | 本文、[AGENTS.md](../AGENTS.md) | 核心决策者显式审批 |
+| K1 · 架构与工程规范 | 系统职责、设计边界、模块内部设计与工程约束 | [总体设计](01-architecture-design.md)、定稿的 `docs/architecture/` 模块设计、[工程规范](03-engineering-harness.md) | 架构评审通过 |
+| K2 · 契约与验收 | 版本化的可观察行为、类型、协议快照与通过条件 | [端到端验收基线](02-e2e-test-plan.md)、定稿的 `docs/contracts/` 协议文档、`crates/omni-cua-protocol/`、`contracts/` | 独立契约评审 |
+| K3 · 实现与验证 | 实现、测试、检查脚本与自动化 | 其余 `crates/`、`tests/`、`scripts/`、`.agents/`、`.github/`、`.githooks/` 等 | 工程门禁和独立审查 |
+| K4 · 参考 | 评审稿、实施计划、待办与历史记录 | `docs/plans/`、`docs/archive/`、[待办](BACKLOG.md)、排障与复盘记录 | 仅供参考 |
+
+### 1.1 从评审稿到正式文档
+
+- **总体架构设计（HLD）。** 评审稿放在 `docs/plans/`。定稿时以 `docs/01-architecture-design.md` 作为唯一正式入口，标记版本和适用范围。前一版移入 `docs/archive/` 并标为 K4，保留历史内容与版本说明。同步更新入口、图示和引用，避免两份正文并列。
+- **模块详细设计（LLD）。** 评审通过后以 K1 归入 `docs/architecture/`，由总体设计索引。模块文档细化已确定的职责和依赖。若需改变跨模块边界，先修订总体设计。未定稿的专题在索引中注明范围，不建立空文档。
+- **公开协议与验收。** 总体设计中的调用示例解释交互语义。对外字段、兼容性、错误与验收要求以相应版本的 K2 为准。需要演进时独立更新契约、快照和验收依据，不能依靠示例改变已发布行为。
+- **实现与使用说明。** 新版 HLD 定稿后，旧版本仍按原有 K2 验收，直到对应契约正式切换。新设计与旧契约不一致时，不得把新设计直接套入旧版接口，也不得用旧实现否定新架构。README 说明当前可用范围并链接正式设计，计划与历史记录保持 K4。
 
 ## 2. 三条不可违背的铁律
 
@@ -53,7 +50,7 @@ authority: constitution | architecture | contract | implementation | reference
 ---
 ```
 
-核心文档固定层级锁定如下（`scripts/check-knowledge-layers.sh` 机械校验）：
+`scripts/check-knowledge-layers.sh` 校验所有文档的层级配对，并对以下核心路径锁定层级。其他目录的归属由第 1 节规定，评审时按实际内容和路径核对。
 - `docs/00-*.md` → `K0 / constitution`
 - `docs/01-*.md`、`docs/03-*.md` → `K1 / architecture`
 - `docs/02-*.md` → `K2 / contract`

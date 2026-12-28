@@ -127,6 +127,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    crate::archive::startup();
     let state = Arc::new(McpState {
         device_factory,
         sessions: Arc::new(RwLock::new(HashMap::new())),

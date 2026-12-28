@@ -1,0 +1,211 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1188" style="width:100%;height:auto;display:block" viewBox="0 0 1680 1188" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" xml:lang="zh-CN" role="img" aria-labelledby="title desc">
+<title id="title">omni-cua · 一次点击如何走完整个任务</title>
+<desc id="desc">以 HTTP 会话中的 Playbook 成功路径为例。截图为 1280 × 720，模型选择中心点。实线表示调用或指令，虚线表示回传的数据和事件。</desc>
+<g id="s2-sequence">
+<rect x="0" y="0" width="1680" height="1188" rx="0" fill="#F7F9FC" stroke="none" stroke-width="1.5"/>
+<g id="s2-heading">
+<path d="M61 41H73L84 29H98 M73 41L84 53H98" fill="none" stroke="#1B58CC" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="61" cy="41" r="4.5" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="29" r="4.5" fill="#6741B6" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="53" r="4.5" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="114" y="49" font-size="26" fill="#102941" font-weight="720" text-anchor="start">omni-cua</text>
+<path d="M248 28v26" fill="none" stroke="#C8D6E3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="267" y="48" font-size="19" fill="#50677E" font-weight="500" text-anchor="start">运行时调用图谱</text>
+<a href="01-architecture.svg">
+<text x="835" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">01</text>
+<text x="865" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">系统架构</text>
+</a>
+<a href="02-sequence.svg">
+<text x="996" y="47" font-size="16" fill="#1B58CC" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">02</text>
+<text x="1026" y="48" font-size="18" fill="#1B58CC" font-weight="700" text-anchor="start">任务时序</text>
+</a>
+<rect x="996" y="60" width="103" height="3" rx="1.5" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<a href="03-model.svg">
+<text x="1157" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">03</text>
+<text x="1187" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">模型调用</text>
+</a>
+<a href="04-device.svg">
+<text x="1318" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">04</text>
+<text x="1348" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">设备链路</text>
+</a>
+<a href="05-termination.svg">
+<text x="1479" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">05</text>
+<text x="1509" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">终态与控制</text>
+</a>
+<text x="58" y="105" font-size="39" fill="#102941" font-weight="720" text-anchor="start">一次点击如何走完整个任务</text>
+<text x="60" y="143" font-size="21" fill="#344E67" font-weight="400" text-anchor="start">以 HTTP 会话中的 Playbook 成功路径为例。截图为 1280 × 720，模型选择中心点。实线表示调用或指令，虚线表示回传的数据和事件。</text>
+</g>
+<g id="s2-lifelines">
+<rect x="60" y="239" width="1560" height="211" rx="11" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<rect x="60" y="239" width="100" height="211" rx="9" fill="#EAF1FF" stroke="none" stroke-width="1.5"/>
+<text x="110" y="338.5" font-size="18.5" fill="#1B58CC" font-weight="650" text-anchor="middle">接收任务</text>
+<text x="110" y="366.5" font-size="18.5" fill="#1B58CC" font-weight="650" text-anchor="middle">初始化</text>
+<rect x="60" y="454" width="1560" height="254" rx="11" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<rect x="60" y="454" width="100" height="254" rx="9" fill="#FFF0E0" stroke="none" stroke-width="1.5"/>
+<text x="110" y="575" font-size="18.5" fill="#A54A0B" font-weight="650" text-anchor="middle">第 1 轮</text>
+<text x="110" y="603" font-size="18.5" fill="#A54A0B" font-weight="650" text-anchor="middle">执行点击</text>
+<rect x="60" y="712" width="1560" height="168" rx="11" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<rect x="60" y="712" width="100" height="168" rx="9" fill="#E1F5F0" stroke="none" stroke-width="1.5"/>
+<text x="110" y="790" font-size="18.5" fill="#007965" font-weight="650" text-anchor="middle">第 2 轮</text>
+<text x="110" y="818" font-size="18.5" fill="#007965" font-weight="650" text-anchor="middle">观察结果</text>
+<rect x="60" y="884" width="1560" height="168" rx="11" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<rect x="60" y="884" width="100" height="168" rx="9" fill="#F1EDFE" stroke="none" stroke-width="1.5"/>
+<text x="110" y="962" font-size="18.5" fill="#6741B6" font-weight="650" text-anchor="middle">只读核验</text>
+<text x="110" y="990" font-size="18.5" fill="#6741B6" font-weight="650" text-anchor="middle">发送终态</text>
+<rect x="111" y="168" width="320" height="63" rx="10" fill="#EAF1FF" stroke="#ACC7FA" stroke-width="1.5"/>
+<text x="271" y="194" font-size="22" fill="#102941" font-weight="650" text-anchor="middle">调用方</text>
+<text x="271" y="218" font-size="17.5" fill="#1B58CC" font-weight="550" text-anchor="middle">HTTP / SSE</text>
+<path d="M271 232V1050" fill="none" stroke="#ACC7FA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 6"/>
+<rect x="494" y="168" width="320" height="63" rx="10" fill="#EAF1FF" stroke="#ACC7FA" stroke-width="1.5"/>
+<text x="654" y="194" font-size="22" fill="#102941" font-weight="650" text-anchor="middle">SessionBrain</text>
+<text x="654" y="218" font-size="17.5" fill="#1B58CC" font-weight="550" text-anchor="middle">runtime</text>
+<path d="M654 232V1050" fill="none" stroke="#ACC7FA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 6"/>
+<rect x="887" y="168" width="320" height="63" rx="10" fill="#E1F5F0" stroke="#9CD6CB" stroke-width="1.5"/>
+<text x="1047" y="194" font-size="22" fill="#102941" font-weight="650" text-anchor="middle">DeviceNode</text>
+<text x="1047" y="218" font-size="17.5" fill="#007965" font-weight="550" text-anchor="middle">本机或远端</text>
+<path d="M1047 232V1050" fill="none" stroke="#9CD6CB" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 6"/>
+<rect x="1280" y="168" width="320" height="63" rx="10" fill="#F1EDFE" stroke="#C3B4EF" stroke-width="1.5"/>
+<text x="1440" y="194" font-size="22" fill="#102941" font-weight="650" text-anchor="middle">模型服务</text>
+<text x="1440" y="218" font-size="17.5" fill="#6741B6" font-weight="550" text-anchor="middle">ModelTransport</text>
+<path d="M1440 232V1050" fill="none" stroke="#C3B4EF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 6"/>
+</g>
+<g id="s2-admission">
+<rect x="286" y="241" width="353" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M271 272 L645 272" fill="none" stroke="#1B58CC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M654,272 L643,277.83 L643,266.17 Z"/>
+<circle cx="271" cy="272" r="4.4" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<text x="462.5" y="263" font-size="18.5" fill="#1B58CC" font-weight="560" text-anchor="middle">POST /v1/sessions/{id}/tasks</text>
+<rect x="678" y="244" width="738" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1047" y="266" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">会话已创建。try_spawn_task 取得任务槽，激活 SteerHub，随后创建 TaskContext。</text>
+<rect x="669" y="284" width="363" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 315 L1038 315" fill="none" stroke="#007965" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M1047,315 L1036,320.83 L1036,309.17 Z"/>
+<circle cx="654" cy="315" r="4.4" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="850.5" y="306" font-size="18.5" fill="#007965" font-weight="560" text-anchor="middle">scan  →  subscribe_frames</text>
+<rect x="1071" y="287" width="345" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1243.5" y="309" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">先扫描并初始化静态前缀，再订阅帧流</text>
+<rect x="286" y="327" width="353" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 358 L280 358" fill="none" stroke="#1B58CC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#1B58CC" d="M271,358 L282,352.17 L282,363.83 Z"/>
+<circle cx="654" cy="358" r="4.4" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<text x="462.5" y="349" font-size="18.5" fill="#1B58CC" font-weight="560" text-anchor="middle">session_ready</text>
+<rect x="678" y="330" width="738" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1047" y="352" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">携带 session_id、设备画像和部署方式。随后写入用户目标与当前前台信息。</text>
+<rect x="669" y="370" width="363" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M1047 401 L663 401" fill="none" stroke="#007965" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M654,401 L665,395.17 L665,406.83 Z"/>
+<circle cx="1047" cy="401" r="4.4" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="850.5" y="392" font-size="18.5" fill="#007965" font-weight="560" text-anchor="middle">首帧元数据  +  按帧号取图</text>
+<rect x="1071" y="373" width="345" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1243.5" y="395" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">可复用最新槽中已有的有效首张图像</text>
+<rect x="286" y="413" width="353" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 444 L280 444" fill="none" stroke="#1B58CC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#1B58CC" d="M271,444 L282,438.17 L282,449.83 Z"/>
+<circle cx="654" cy="444" r="4.4" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<text x="462.5" y="435" font-size="18.5" fill="#1B58CC" font-weight="560" text-anchor="middle">frame_delta  ·  首次观测</text>
+<rect x="678" y="416" width="738" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1047" y="438" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">对外发送帧号、时间、关键帧标记、变化率和脏矩形。图像进入模型上下文。</text>
+</g>
+<g id="s2-click">
+<rect x="669" y="456" width="756" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 487 L1431 487" fill="none" stroke="#6741B6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1440,487 L1429,492.83 L1429,481.17 Z"/>
+<circle cx="654" cy="487" r="4.4" fill="#6741B6" stroke="none" stroke-width="1"/>
+<text x="1047" y="478" font-size="18.5" fill="#6741B6" font-weight="560" text-anchor="middle">prepare_turn_request  →  stream_turn  ·  目标、历史和当前屏幕</text>
+<rect x="669" y="499" width="756" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M1440 530 L663 530" fill="none" stroke="#6741B6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#6741B6" d="M654,530 L665,524.17 L665,535.83 Z"/>
+<circle cx="1440" cy="530" r="4.4" fill="#6741B6" stroke="none" stroke-width="1"/>
+<text x="1047" y="521" font-size="18.5" fill="#6741B6" font-weight="560" text-anchor="middle">#click 640 360  换行提交，随后 #look 结束本轮输入</text>
+<rect x="286" y="542" width="353" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 573 L280 573" fill="none" stroke="#1B58CC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#1B58CC" d="M271,573 L282,567.17 L282,578.83 Z"/>
+<circle cx="654" cy="573" r="4.4" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<text x="462.5" y="564" font-size="18.5" fill="#1B58CC" font-weight="560" text-anchor="middle">action_planned  ·  step = 1</text>
+<rect x="678" y="545" width="738" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1047" y="567" font-size="17.5" fill="#A54A0B" font-weight="450" text-anchor="middle">坐标归一化为 (0.5, 0.5)，再由 commands::compile 调用 AtomComposer::click。</text>
+<rect x="669" y="585" width="363" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 616 L1038 616" fill="none" stroke="#A54A0B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M1047,616 L1036,621.83 L1036,610.17 Z"/>
+<circle cx="654" cy="616" r="4.4" fill="#A54A0B" stroke="none" stroke-width="1"/>
+<text x="850.5" y="607" font-size="18.5" fill="#A54A0B" font-weight="560" text-anchor="middle">execute_atoms  ·  1 个批次</text>
+<rect x="1071" y="588" width="345" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1243.5" y="610" font-size="17.5" fill="#A54A0B" font-weight="450" text-anchor="middle">移动 → 按下 → 等待 30 ms → 抬起</text>
+<rect x="669" y="628" width="363" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M1047 659 L663 659" fill="none" stroke="#007965" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M654,659 L665,653.17 L665,664.83 Z"/>
+<circle cx="1047" cy="659" r="4.4" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="850.5" y="650" font-size="18.5" fill="#007965" font-weight="560" text-anchor="middle">Vec&lt;AtomReceipt&gt;  ·  4 条回执</text>
+<rect x="1071" y="631" width="345" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1243.5" y="653" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">核对条数、索引、操作名及成功状态</text>
+<rect x="286" y="671" width="353" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 702 L280 702" fill="none" stroke="#1B58CC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#1B58CC" d="M271,702 L282,696.17 L282,707.83 Z"/>
+<circle cx="654" cy="702" r="4.4" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<text x="462.5" y="693" font-size="18.5" fill="#1B58CC" font-weight="560" text-anchor="middle">action_executed  ·  回执与耗时</text>
+<rect x="678" y="674" width="738" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1047" y="696" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">本轮有写操作。即使同时收到完成申请，也要先观察操作后的屏幕。</text>
+</g>
+<g id="s2-sampling">
+<rect x="669" y="714" width="363" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M1047 745 L663 745" fill="none" stroke="#007965" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M654,745 L665,739.17 L665,750.83 Z"/>
+<circle cx="1047" cy="745" r="4.4" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="850.5" y="736" font-size="18.5" fill="#007965" font-weight="560" text-anchor="middle">动作后采样  ·  等待画面稳定</text>
+<rect x="1071" y="717" width="345" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1243.5" y="739" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">普通动作静默窗口 120 ms，上限 350 ms</text>
+<rect x="286" y="757" width="353" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 788 L280 788" fill="none" stroke="#1B58CC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#1B58CC" d="M271,788 L282,782.17 L282,793.83 Z"/>
+<circle cx="654" cy="788" r="4.4" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<text x="462.5" y="779" font-size="18.5" fill="#1B58CC" font-weight="560" text-anchor="middle">frame_delta  ·  本例有新帧</text>
+<rect x="678" y="760" width="738" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1047" y="782" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">observe_post_turn_delta 将观测状态追加到历史。若沿用已交付帧，只追加说明。</text>
+<rect x="669" y="800" width="756" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 831 L1431 831" fill="none" stroke="#6741B6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1440,831 L1429,836.83 L1429,825.17 Z"/>
+<circle cx="654" cy="831" r="4.4" fill="#6741B6" stroke="none" stroke-width="1"/>
+<text x="1047" y="822" font-size="18.5" fill="#6741B6" font-weight="560" text-anchor="middle">下一轮 stream_turn  ·  携带本次回执、观测状态和最新画面</text>
+<rect x="669" y="843" width="756" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M1440 874 L663 874" fill="none" stroke="#6741B6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#6741B6" d="M654,874 L665,868.17 L665,879.83 Z"/>
+<circle cx="1440" cy="874" r="4.4" fill="#6741B6" stroke="none" stroke-width="1"/>
+<text x="1047" y="865" font-size="18.5" fill="#6741B6" font-weight="560" text-anchor="middle">#done &quot;已完成点击&quot;  ·  提交完成申请，绑定本次请求的图像帧号</text>
+</g>
+<g id="s2-review">
+<rect x="669" y="886" width="756" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 917 L1431 917" fill="none" stroke="#6741B6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1440,917 L1429,922.83 L1429,911.17 Z"/>
+<circle cx="654" cy="917" r="4.4" fill="#6741B6" stroke="none" stroke-width="1"/>
+<text x="1047" y="908" font-size="18.5" fill="#6741B6" font-weight="560" text-anchor="middle">verification::verify  ·  先校验目标与帧，再用同一份快照发起只读核验</text>
+<rect x="669" y="929" width="756" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M1440 960 L663 960" fill="none" stroke="#6741B6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#6741B6" d="M654,960 L665,954.17 L665,965.83 Z"/>
+<circle cx="1440" cy="960" r="4.4" fill="#6741B6" stroke="none" stroke-width="1"/>
+<text x="1047" y="951" font-size="18.5" fill="#6741B6" font-weight="560" text-anchor="middle">#verify  帧号  verified  &quot;画面依据&quot;  ·  核验通过</text>
+<rect x="669" y="972" width="363" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 1003 L1038 1003" fill="none" stroke="#A54A0B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M1047,1003 L1036,1008.83 L1036,997.17 Z"/>
+<circle cx="654" cy="1003" r="4.4" fill="#A54A0B" stroke="none" stroke-width="1"/>
+<text x="850.5" y="994" font-size="18.5" fill="#A54A0B" font-weight="560" text-anchor="middle">emergency_stop  ·  确认输入释放</text>
+<rect x="1071" y="975" width="345" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1243.5" y="997" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">最终校验通过，且没有等待接续的目标</text>
+<rect x="286" y="1015" width="353" height="27" rx="3" fill="#FFFFFF" stroke="none" stroke-width="1.5"/>
+<path d="M654 1046 L280 1046" fill="none" stroke="#1B58CC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#1B58CC" d="M271,1046 L282,1040.17 L282,1051.83 Z"/>
+<circle cx="654" cy="1046" r="4.4" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<text x="462.5" y="1037" font-size="18.5" fill="#1B58CC" font-weight="560" text-anchor="middle">task_completed  ·  唯一终态</text>
+<rect x="678" y="1018" width="738" height="30" rx="5" fill="#F2F5F9" stroke="none" stroke-width="1.5"/>
+<text x="1047" y="1040" font-size="17.5" fill="#344E67" font-weight="450" text-anchor="middle">记录结果、归还会话记忆并释放任务槽。会话可继续接收任务。</text>
+</g>
+<text x="60" y="1099" font-size="19" fill="#1B58CC" font-weight="650" text-anchor="start">事件补充</text>
+<text x="173" y="1099" font-size="19" fill="#344E67" font-weight="400" text-anchor="start">模型若返回用量，Runtime 还会在相应轮次发送 usage_update。动作已注入只证明批次执行成功，任务完成仍需核对目标。</text>
+<g id="s2-sources">
+<path d="M60 1128H1620" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="60" y="1162" font-size="16" fill="#50677E" font-weight="600" text-anchor="start">源码</text>
+<text x="119" y="1162" font-size="15" fill="#50677E" font-weight="400" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">crates/omni-cua-runtime/src/{session_brain,turn_runner,display_switch,verification,task_context}.rs · crates/omni-cua-action/src/composer.rs</text>
+<text x="1620" y="1162" font-size="17" fill="#102941" font-weight="600" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">02  /  05</text>
+</g>
+</g>
+</svg>

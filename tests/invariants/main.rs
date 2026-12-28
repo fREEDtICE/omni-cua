@@ -204,6 +204,20 @@ proptest! {
             AtomComposer::paste_text("你好 omni-cua 测试 123"),
         ];
 
+        for (idx, button, ms) in [
+            (0, PointerButton::Left, 30),
+            (2, PointerButton::Right, 30),
+            (3, PointerButton::Touch, duration_ms),
+        ] {
+            let expected = [
+                AtomOp::PointerMove { x: x0.get(), y: y0.get(), pointer_id: 0 },
+                AtomOp::PointerDown { button, pointer_id: 0 },
+                AtomOp::Sleep { ms },
+                AtomOp::PointerUp { button, pointer_id: 0 },
+            ];
+            prop_assert_eq!(batches[idx].as_slice(), expected.as_slice());
+        }
+
         for batch in batches {
             let mut state = ActiveState::new();
             for op in &batch {
@@ -300,18 +314,17 @@ fn l2_prefix_rejects_volatile_markers_and_strips_live_foreground_title() {
 }
 
 #[test]
-fn stagnation_guard_emits_task_stagnated_and_never_task_completed() {
-    let mut guard = StagnationGuard::new(3, 0.0025);
-    assert!(guard.observe_step(0.0, 1, 100).is_none());
+fn quiet_threshold_emits_a_single_advisory_until_motion_resets_it() {
+    let mut guard = StagnationGuard::new(3);
+    assert!(!guard.observe_step(true));
     assert_eq!(guard.consecutive_stagnant(), 1);
-    assert!(guard.observe_step(0.001, 2, 200).is_none());
+    assert!(!guard.observe_step(true));
     assert_eq!(guard.consecutive_stagnant(), 2);
-    let tripped = guard.observe_step(0.0, 3, 300).unwrap();
-    assert!(matches!(
-        tripped,
-        SseEvent::TaskStagnated { total_steps: 3, .. }
-    ));
-    assert!(!matches!(tripped, SseEvent::TaskCompleted { .. }));
+    assert!(guard.observe_step(true));
+    assert!(!guard.observe_step(true));
+    assert_eq!(guard.consecutive_stagnant(), 4);
+    assert!(!guard.observe_step(false));
+    assert_eq!(guard.consecutive_stagnant(), 0);
 }
 
 #[test]

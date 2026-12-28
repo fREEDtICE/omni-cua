@@ -8,6 +8,9 @@
 //! - Single-trunk `SessionBrain` execute-while-streaming + HTTP/SSE API (`docs/01` §8)
 //! - Secret redaction (`redact_secrets`)
 
+mod archive;
+pub mod commands;
+mod completion;
 pub mod config;
 pub mod device_node;
 mod display_switch;
@@ -15,6 +18,7 @@ mod frame_wait;
 pub mod http_server;
 pub mod mcp_server;
 pub mod perf_trace;
+mod playbook;
 pub mod prefix_cache;
 pub mod remote_node;
 pub mod session_brain;
@@ -23,12 +27,16 @@ pub mod sse_guard;
 pub mod stagnation;
 pub mod steer;
 mod task_context;
+mod tool_dispatch;
+mod tool_schema;
 mod turn_runner;
+mod verification;
 
 pub use config::parse_model_config_toml;
 pub use device_node::{
     DeviceNode, DeviceNodeError, FrameReceiver, LocalDeviceNode, LocalDisplayController,
 };
+pub use frame_wait::wait_disconnected;
 pub use http_server::{
     DeviceFactory, DeviceFactoryError, NativeDesktopDeviceFactory, build_router,
     validate_atoms_batch,

@@ -1,0 +1,216 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1540" viewBox="0 0 1680 1540"
+     xml:lang="zh-CN" role="img" aria-labelledby="title desc"
+     font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+  <title id="title">omni-cua 全系统目标架构</title>
+  <desc id="desc">调用方通过统一任务接口提交目标。Planner 每轮选择一个工具，委派执行、只读补证或汇报结果。SubAgent 用 report 交还委派，Planner 独立核验。模型服务整体验证 Planner 的 JSON 工具调用，逐行解析 SubAgent 的 Playbook JSONL。Runtime 管理权限、证据、运行保护、急停和终态。工具调用经统一设备接口到同进程或远端节点，设备在五种操作系统上采集画面与控件状态、执行物理输入或语义动作，观测和回执逐层返回。停止指令直接进入设备急停路径。</desc>
+  <defs>
+    <marker id="go" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#1857C6"/></marker>
+    <marker id="back" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#00735F"/></marker>
+    <marker id="stop" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#B33E32"/></marker>
+    <marker id="service" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#6B8197"/></marker>
+    <marker id="start-service" markerWidth="13" markerHeight="13" refX="1" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M13 0L0 6.5 13 13Z" fill="#6B8197"/></marker>
+    <marker id="model" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#6443A9"/></marker>
+    <marker id="start-model" markerWidth="13" markerHeight="13" refX="1" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M13 0L0 6.5 13 13Z" fill="#6443A9"/></marker>
+  </defs>
+    <rect x="0" y="0" width="1680" height="1540" rx="0" fill="#F5F8FC" stroke="none" stroke-width="2"/>
+  <g id="title-and-key">
+    <path d="M46 49H60L74 35H89M60 49L74 63H89" stroke="#1857C6" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="46" cy="49" r="5" fill="#1857C6"/>
+    <circle cx="89" cy="35" r="5" fill="#6443A9"/>
+    <circle cx="89" cy="63" r="5" fill="#00735F"/>
+    <text x="107" y="60" font-size="35" fill="#102941" font-weight="700" text-anchor="start">omni-cua</text>
+    <path d="M287 33V64" stroke="#C8D7E6" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="312" y="61" font-size="36" fill="#102941" font-weight="700" text-anchor="start">全系统架构</text>
+    <rect x="519" y="28" width="122" height="41" rx="8" fill="#E5EDF8" stroke="none" stroke-width="2"/>
+    <text x="580" y="56" font-size="21" fill="#385470" font-weight="600" text-anchor="middle">目标设计</text>
+    <path d="M690 49h44" stroke="#6B8197" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#service)" marker-start="url(#start-service)"/>
+    <text x="745" y="56" font-size="21" fill="#496279" font-weight="600" text-anchor="start">控制与记录</text>
+    <path d="M883 49h44" stroke="#6443A9" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#model)" marker-start="url(#start-model)"/>
+    <text x="938" y="56" font-size="21" fill="#6443A9" font-weight="600" text-anchor="start">模型推理</text>
+    <path d="M1052 49h44" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="1108" y="56" font-size="21" fill="#1857C6" font-weight="600" text-anchor="start">目标与动作</text>
+    <path d="M1294 49h-44" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="1305" y="56" font-size="21" fill="#00735F" font-weight="600" text-anchor="start">观测与结果</text>
+    <path d="M1445 49h44" stroke="#B33E32" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#stop)" stroke-dasharray="9 7"/>
+    <text x="1500" y="56" font-size="21" fill="#B33E32" font-weight="600" text-anchor="start">停止与撤权</text>
+  </g>
+  <g id="task-entry">
+    <rect x="1330" y="96" width="310" height="90" rx="14" fill="#FFFFFF" stroke="#C8D7E6" stroke-width="2"/>
+    <path d="M1359 131a10 10 0 1 0 20 0a10 10 0 1 0-20 0M1351 157Q1352 144 1369 144T1387 157" stroke="#30485F" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1403" y="150" font-size="27" fill="#102941" font-weight="700" text-anchor="start">用户与上层应用</text>
+    <rect x="40" y="96" width="938" height="90" rx="14" fill="#FFFFFF" stroke="#C8D7E6" stroke-width="2"/>
+    <text x="68" y="151" font-size="29" fill="#102941" font-weight="700" text-anchor="start">统一任务接口</text>
+    <path d="M292 119V163" stroke="#C8D7E6" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="331" y="150" font-size="24" fill="#30485F" font-weight="600" text-anchor="start">HTTP + SSE</text>
+    <text x="548" y="150" font-size="24" fill="#30485F" font-weight="600" text-anchor="start">MCP</text>
+    <text x="695" y="150" font-size="24" fill="#30485F" font-weight="600" text-anchor="start">SDK</text>
+    <text x="836" y="150" font-size="24" fill="#30485F" font-weight="600" text-anchor="start">CLI</text>
+    <path d="M1316 128H992" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="1154" y="115" font-size="22" fill="#1857C6" font-weight="600" text-anchor="middle">目标、改向、停止</text>
+    <path d="M992 152H1316" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="1154" y="181" font-size="22" fill="#00735F" font-weight="600" text-anchor="middle">进度、用量、最终结果</text>
+    <path d="M67 188V256" stroke="#B33E32" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#stop)" stroke-dasharray="9 7"/>
+    <text x="84" y="231" font-size="21" fill="#B33E32" font-weight="600" text-anchor="start">控制指令</text>
+    <path d="M213 256V188" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="230" y="231" font-size="21" fill="#00735F" font-weight="600" text-anchor="start">任务事件与终态</text>
+    <path d="M500 188V256" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="522" y="231" font-size="22" fill="#1857C6" font-weight="600" text-anchor="start">用户目标与约束</text>
+  </g>
+  <g id="agent-decisions">
+    <rect x="410" y="260" width="860" height="156" rx="15" fill="#EAF1FF" stroke="#89ADEA" stroke-width="2.5"/>
+    <text x="439" y="305" font-size="33" fill="#1857C6" font-weight="700" text-anchor="start">Planner</text>
+    <text x="585" y="305" font-size="26" fill="#102941" font-weight="700" text-anchor="start">全局规划与核验</text>
+    <text x="1240" y="304" font-size="22" fill="#1857C6" font-weight="600" text-anchor="end">委派执行 · 只读补证 · 汇报结果</text>
+    <path d="M440 326H1240" stroke="#C4D7F6" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="585" y="378" font-size="24" fill="#102941" font-weight="600" text-anchor="middle">读取目标与观测</text>
+    <path d="M718 370h44" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="866" y="378" font-size="24" fill="#102941" font-weight="600" text-anchor="middle">核验已有进展</text>
+    <path d="M970 370h42" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="1135" y="378" font-size="24" fill="#102941" font-weight="600" text-anchor="middle">选择一个工具</text>
+    <path d="M500 418v70" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="523" y="461" font-size="23" fill="#1857C6" font-weight="600" text-anchor="start">dispatch_agent · 目标与验收条件</text>
+    <path d="M952 488v-70" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="975" y="461" font-size="23" fill="#00735F" font-weight="600" text-anchor="start">返回阶段结果与证据</text>
+    <rect x="410" y="491" width="860" height="224" rx="15" fill="#FFFFFF" stroke="#9DB8D6" stroke-width="2"/>
+    <text x="439" y="536" font-size="31" fill="#102941" font-weight="700" text-anchor="start">SubAgent</text>
+    <text x="629" y="536" font-size="25" fill="#30485F" font-weight="600" text-anchor="start">自主执行与纠错</text>
+    <text x="1240" y="535" font-size="22" fill="#496279" font-weight="500" text-anchor="end">每次选择一种</text>
+    <rect x="432" y="559" width="265" height="137" rx="10" fill="#EDF4FF" stroke="none" stroke-width="2"/>
+    <text x="564.5" y="597" font-size="27" fill="#1857C6" font-weight="700" text-anchor="middle">Vision</text>
+    <text x="564.5" y="638" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">画面定位</text>
+    <text x="564.5" y="673" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">物理输入与手势</text>
+    <rect x="707" y="559" width="265" height="137" rx="10" fill="#E5F6F0" stroke="none" stroke-width="2"/>
+    <text x="839.5" y="597" font-size="27" fill="#00735F" font-weight="700" text-anchor="middle">AX</text>
+    <text x="839.5" y="638" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">控件树定位</text>
+    <text x="839.5" y="673" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">语义动作与读回</text>
+    <rect x="982" y="559" width="265" height="137" rx="10" fill="#F0EBFC" stroke="none" stroke-width="2"/>
+    <text x="1114.5" y="597" font-size="27" fill="#6443A9" font-weight="700" text-anchor="middle">Hybrid</text>
+    <text x="1114.5" y="638" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">画面与控件联合定位</text>
+    <text x="1114.5" y="673" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">共用两套执行工具</text>
+    <path d="M500 717v68" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="523" y="759" font-size="23" fill="#1857C6" font-weight="600" text-anchor="start">逐项提交批次内的调用</text>
+    <path d="M952 785v-68" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="975" y="759" font-size="23" fill="#00735F" font-weight="600" text-anchor="start">批次反馈与证据</text>
+    <rect x="410" y="788" width="860" height="120" rx="14" fill="#FFFFFF" stroke="#AFC4DC" stroke-width="2"/>
+    <text x="437" y="832" font-size="26" fill="#1857C6" font-weight="700" text-anchor="start">工具调用</text>
+    <text x="602" y="832" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">逐项检查授权与条件，执行物理输入或语义动作</text>
+    <path d="M437 848H1242" stroke="#DDE6EF" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="437" y="885" font-size="26" fill="#00735F" font-weight="700" text-anchor="start">观测处理</text>
+    <text x="602" y="885" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">持续采样，按需校验状态，在反馈边界汇总结果</text>
+  </g>
+  <g id="execution-control">
+    <rect x="40" y="260" width="310" height="648" rx="15" fill="#FFFFFF" stroke="#A8BDD3" stroke-width="2"/>
+    <text x="64" y="308" font-size="29" fill="#102941" font-weight="700" text-anchor="start">任务控制</text>
+    <text x="327" y="307" font-size="23" fill="#496279" font-weight="600" text-anchor="end">Runtime</text>
+    <path d="M64 327H326" stroke="#CFDCE9" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="65" y="374" font-size="24" fill="#102941" font-weight="700" text-anchor="start">会话与任务</text>
+    <text x="65" y="412" font-size="22" fill="#30485F" font-weight="400" text-anchor="start">保存目标和用户修订</text>
+    <text x="65" y="446" font-size="22" fill="#30485F" font-weight="400" text-anchor="start">调用超时与可选任务限制</text>
+    <text x="65" y="511" font-size="24" fill="#102941" font-weight="700" text-anchor="start">委派与执行权</text>
+    <text x="65" y="549" font-size="22" fill="#30485F" font-weight="400" text-anchor="start">按规划启动执行方</text>
+    <text x="65" y="583" font-size="22" fill="#30485F" font-weight="400" text-anchor="start">同时只授权一个执行方</text>
+    <text x="65" y="648" font-size="24" fill="#102941" font-weight="700" text-anchor="start">终态与事件</text>
+    <text x="65" y="686" font-size="22" fill="#30485F" font-weight="400" text-anchor="start">复查证据与待办</text>
+    <text x="65" y="720" font-size="22" fill="#30485F" font-weight="400" text-anchor="start">对外提交唯一终态</text>
+    <rect x="56" y="761" width="278" height="130" rx="11" fill="#FFF1EE" stroke="none" stroke-width="2"/>
+    <text x="75" y="798" font-size="24" fill="#B33E32" font-weight="700" text-anchor="start">中断控制</text>
+    <text x="75" y="835" font-size="22" fill="#853823" font-weight="500" text-anchor="start">撤权并取消模型调用</text>
+    <text x="75" y="869" font-size="22" fill="#853823" font-weight="500" text-anchor="start">立即请求设备急停</text>
+    <path d="M355 374H405" stroke="#6B8197" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#service)" marker-start="url(#start-service)"/>
+    <path d="M355 512H405" stroke="#6B8197" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#service)" marker-start="url(#start-service)"/>
+    <path d="M355 832H405" stroke="#6B8197" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#service)" marker-start="url(#start-service)"/>
+  </g>
+  <g id="model-inference">
+    <rect x="1330" y="260" width="310" height="648" rx="14" fill="#FFFFFF" stroke="#C4B4E4" stroke-width="2"/>
+    <text x="1354" y="307" font-size="29" fill="#102941" font-weight="700" text-anchor="start">共享服务</text>
+    <path d="M1354 326H1615" stroke="#D5C9F0" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1354" y="366" font-size="24" fill="#6443A9" font-weight="700" text-anchor="start">按角色调用模型</text>
+    <text x="1354" y="404" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">Planner · 完整 JSON</text>
+    <text x="1354" y="440" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">SubAgent · 逐行 JSONL</text>
+    <rect x="1348" y="463" width="274" height="104" rx="10" fill="#F2EDFD" stroke="none" stroke-width="2"/>
+    <text x="1485" y="504" font-size="23" fill="#6443A9" font-weight="700" text-anchor="middle">本地或云端推理</text>
+    <text x="1485" y="543" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">LLM　/　VLM</text>
+    <path d="M1326 647H1300V405H1275" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <path d="M1273 515H1327" stroke="#F5F8FC" stroke-width="10" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M1275 354H1325" stroke="#6443A9" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#model)" marker-start="url(#start-model)"/>
+    <path d="M1275 515H1325" stroke="#6443A9" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#model)" marker-start="url(#start-model)"/>
+    <path d="M1354 600H1615" stroke="#CFDCE9" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1354" y="646" font-size="25" fill="#00735F" font-weight="700" text-anchor="start">记忆与证据</text>
+    <text x="1354" y="688" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">全局目标与已核实进展</text>
+    <text x="1354" y="727" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">各委派的局部上下文</text>
+    <text x="1354" y="766" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">截图、控件快照、回执</text>
+    <rect x="1348" y="791" width="274" height="100" rx="10" fill="#EAF8F4" stroke="none" stroke-width="2"/>
+    <text x="1485" y="830" font-size="22" fill="#00735F" font-weight="600" text-anchor="middle">按引用回看与核验</text>
+    <text x="1485" y="868" font-size="22" fill="#00735F" font-weight="600" text-anchor="middle">敏感信息脱敏留存</text>
+    <path d="M1275 875H1325" stroke="#6B8197" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#service)" marker-start="url(#start-service)"/>
+  </g>
+  <g id="device-boundary">
+    <path d="M500 910v70" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="523" y="953" font-size="23" fill="#1857C6" font-weight="600" text-anchor="start">授权后的查询与动作</text>
+    <path d="M952 980v-70" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="975" y="953" font-size="23" fill="#00735F" font-weight="600" text-anchor="start">画面、控件状态与回执</text>
+    <path d="M195 910V980" stroke="#B33E32" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#stop)" stroke-dasharray="9 7"/>
+    <text x="214" y="953" font-size="22" fill="#B33E32" font-weight="600" text-anchor="start">急停</text>
+    <rect x="40" y="983" width="1600" height="86" rx="14" fill="#112F4B" stroke="none" stroke-width="2"/>
+    <text x="68" y="1036" font-size="29" fill="#FFFFFF" font-weight="700" text-anchor="start">统一设备接口</text>
+    <text x="286" y="1036" font-size="26" fill="#A9E7D9" font-weight="600" text-anchor="start">DeviceNode</text>
+    <path d="M497 1003V1049" stroke="#41637C" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="530" y="1035" font-size="24" fill="#FFFFFF" font-weight="600" text-anchor="start">同进程直连或远端节点</text>
+    <text x="1608" y="1035" font-size="23" fill="#D9E6F2" font-weight="500" text-anchor="end">协商设备能力　·　校验操作身份　·　拒绝过期输入</text>
+    <path d="M195 1070v54" stroke="#B33E32" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#stop)" stroke-dasharray="9 7"/>
+    <text x="215" y="1106" font-size="21" fill="#B33E32" font-weight="600" text-anchor="start">停止输入</text>
+    <path d="M485 1070v54" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="505" y="1106" font-size="22" fill="#1857C6" font-weight="600" text-anchor="start">设备指令</text>
+    <path d="M706 1124v-54" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="727" y="1106" font-size="22" fill="#00735F" font-weight="600" text-anchor="start">回执</text>
+    <path d="M1145 1124v-54" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="1166" y="1106" font-size="22" fill="#00735F" font-weight="600" text-anchor="start">画面与设备状态</text>
+  </g>
+  <g id="device-io">
+    <rect x="40" y="1127" width="770" height="190" rx="14" fill="#EFF5FF" stroke="#A7C3EF" stroke-width="2"/>
+    <text x="67" y="1171" font-size="28" fill="#1857C6" font-weight="700" text-anchor="start">设备执行</text>
+    <text x="781" y="1170" font-size="22" fill="#496279" font-weight="500" text-anchor="end">校验授权后执行</text>
+    <path d="M68 1190H780" stroke="#CADBF4" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="68" y="1223" font-size="22" fill="#1857C6" font-weight="700" text-anchor="start">物理输入</text>
+    <text x="197" y="1223" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">13 个 AtomOp、坐标映射、按键与触点释放</text>
+    <text x="68" y="1259" font-size="22" fill="#1857C6" font-weight="700" text-anchor="start">语义动作</text>
+    <text x="197" y="1259" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">激活控件、设置属性、选择、滚动</text>
+    <text x="68" y="1295" font-size="22" fill="#1857C6" font-weight="700" text-anchor="start">执行回执</text>
+    <text x="197" y="1295" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">记录实际执行范围，标记结果未知的写入</text>
+    <rect x="870" y="1127" width="770" height="190" rx="14" fill="#EAF8F3" stroke="#97CDBF" stroke-width="2"/>
+    <text x="898" y="1171" font-size="28" fill="#00735F" font-weight="700" text-anchor="start">设备感知</text>
+    <text x="1612" y="1170" font-size="22" fill="#496279" font-weight="500" text-anchor="end">按需读取，持续采样</text>
+    <path d="M898 1190H1611" stroke="#B6DFD2" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="898" y="1223" font-size="22" fill="#00735F" font-weight="700" text-anchor="start">画面</text>
+    <text x="1003" y="1223" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">常驻视频流、帧差分、静止过滤与最新帧</text>
+    <text x="898" y="1259" font-size="22" fill="#00735F" font-weight="700" text-anchor="start">控件</text>
+    <text x="1003" y="1259" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">AX 子树、可用动作、属性读回与事件</text>
+    <text x="898" y="1295" font-size="22" fill="#00735F" font-weight="700" text-anchor="start">环境</text>
+    <text x="1003" y="1295" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">前台应用、窗口、屏幕、缩放与旋转</text>
+    <path d="M423 1319v55" stroke="#1857C6" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
+    <text x="444" y="1354" font-size="22" fill="#1857C6" font-weight="600" text-anchor="start">作用于目标应用</text>
+    <path d="M1255 1374v-55" stroke="#00735F" stroke-width="3.3" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>
+    <text x="1277" y="1354" font-size="22" fill="#00735F" font-weight="600" text-anchor="start">读取真实状态</text>
+  </g>
+  <g id="target-platforms">
+    <rect x="40" y="1377" width="1600" height="135" rx="14" fill="#FFFFFF" stroke="#C8D7E6" stroke-width="2"/>
+    <text x="64" y="1433" font-size="27" fill="#102941" font-weight="700" text-anchor="start">目标设备</text>
+    <text x="64" y="1476" font-size="21" fill="#496279" font-weight="500" text-anchor="start">每次绑定一台</text>
+    <path d="M234 1400V1489" stroke="#D9E3ED" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="374" y="1434" font-size="26" fill="#102941" font-weight="700" text-anchor="middle">macOS</text>
+    <text x="374" y="1476" font-size="21" fill="#496279" font-weight="500" text-anchor="middle">CGEvent · AXUIElement</text>
+    <path d="M514 1400V1489" stroke="#D9E3ED" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="654" y="1434" font-size="26" fill="#102941" font-weight="700" text-anchor="middle">Windows</text>
+    <text x="654" y="1476" font-size="21" fill="#496279" font-weight="500" text-anchor="middle">SendInput · UIA</text>
+    <path d="M794 1400V1489" stroke="#D9E3ED" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="934" y="1434" font-size="26" fill="#102941" font-weight="700" text-anchor="middle">Linux</text>
+    <text x="934" y="1476" font-size="21" fill="#496279" font-weight="500" text-anchor="middle">X11 / Wayland · AT-SPI</text>
+    <path d="M1074 1400V1489" stroke="#D9E3ED" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1214" y="1434" font-size="26" fill="#102941" font-weight="700" text-anchor="middle">Android</text>
+    <text x="1214" y="1476" font-size="21" fill="#496279" font-weight="500" text-anchor="middle">scrcpy · UiAutomation</text>
+    <path d="M1354 1400V1489" stroke="#D9E3ED" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1494" y="1434" font-size="26" fill="#102941" font-weight="700" text-anchor="middle">iOS</text>
+    <text x="1494" y="1476" font-size="21" fill="#496279" font-weight="500" text-anchor="middle">XCTest / WDA</text>
+  </g>
+</svg>

@@ -3,6 +3,10 @@
 //! Zero dependencies on `omni-cua-capture`, `omni-cua-action`, or OS GUI FFI crates.
 
 mod action_parser;
+mod command_stream;
+mod tool_stream;
+pub use tool_stream::ToolCall;
+pub mod diagnostics;
 pub mod http_transport;
 pub mod redact;
 
@@ -152,13 +156,31 @@ pub enum ModelTransportError {
     InvalidConfig(String),
     #[error("coordinate conversion failed: {0}")]
     InvalidCoord(#[from] CoordError),
+    /// A clean end of the SSE stream left one uncommitted Playbook record.
+    #[error("missing final newline in playbook command")]
+    MissingPlaybookNewline,
     #[error("model stream aborted mid-turn: {0}")]
     StreamAborted(String),
+}
+
+/// Selected once per session. No protocol auto-detection or fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionFormat {
+    Json,
+    Native,
+    Playbook,
 }
 
 /// Normalized streaming events produced by any `ModelTransport` implementation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
+    /// One complete LF-delimited record. The bound runtime validates its grammar.
+    CommandLine(String),
+    ToolCalls {
+        calls: Vec<ToolCall>,
+        content: String,
+        reasoning: String,
+    },
     ActionBatch {
         atoms: Vec<AtomOp>,
         raw_macro: Option<String>,
@@ -170,6 +192,9 @@ pub enum ModelEvent {
         reasoning_tokens: Option<u64>,
         ttft_ms: u64,
     },
+    Stagnated {
+        reason: String,
+    },
     Done {
         summary: Option<String>,
     },
@@ -179,6 +204,17 @@ pub enum ModelEvent {
 #[async_trait]
 pub trait ModelTransport: Send + Sync {
     fn config(&self) -> &ModelConfig;
+    fn native_tools(&self) -> bool {
+        false
+    }
+
+    fn action_format(&self) -> ActionFormat {
+        if self.native_tools() {
+            ActionFormat::Native
+        } else {
+            ActionFormat::Json
+        }
+    }
 
     /// Returns the per-request HTTP/SSE timeout configured for this transport.
     fn request_timeout(&self) -> Duration {

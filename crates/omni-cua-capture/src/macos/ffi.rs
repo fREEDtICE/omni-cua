@@ -191,7 +191,7 @@ impl CaptureOutputDelegate {
         control: Arc<CaptureControl>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
-            processor: Mutex::new(BgraFrameProcessor::with_encoding(stream_config, encoding)),
+            processor: Mutex::new(BgraFrameProcessor::for_slot(&slot, stream_config, encoding)),
             slot,
             started_at: Instant::now(),
             control,
@@ -266,21 +266,15 @@ impl CaptureOutputDelegate {
         let ts_ms =
             u64::try_from(self.ivars().started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let result = {
+        let result = self.ivars().slot.capture_and_publish(|| {
             let mut proc_guard = match self.ivars().processor.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
             proc_guard.process_bgra(bgra, w_u32, h_u32, bytes_per_row, ts_ms)
-        };
-
-        match result {
-            Ok(Some(captured)) => {
-                let _ = self.ivars().slot.publish_captured(captured);
-            }
-            Ok(None) => {}
-            Err(CaptureError::Disconnected(_)) => self.signal_disconnect(),
-            Err(_) => {}
+        });
+        if let Err(CaptureError::Disconnected(_)) = result {
+            self.signal_disconnect();
         }
     }
 }

@@ -1,11 +1,13 @@
-use crate::device_node::{DeviceNode, DeviceNodeError};
-use crate::frame_wait::wait_cancelled;
+mod pixels;
+pub(crate) use pixels::PixelInterrupt;
+
+use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
+use crate::frame_wait::{wait_cancelled, wait_disconnected};
 use crate::perf_trace::PerfTracer;
 use crate::session_brain::TaskRequest;
 use crate::session_memory::{CompactionReport, SentTurnSnapshot, WorkingMemory};
 use crate::steer::{SteerHub, deactivate_steer_hub};
 use omni_cua_action::ActionExecError;
-use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_model::{ContextConfig, ModelImage, ModelTurnRequest, redact_secrets};
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, FramePacket, ScanRequest, ScanResult, SseEvent,
@@ -96,6 +98,8 @@ impl TurnPerfAcc {
 }
 
 pub(crate) struct TaskContext<'a> {
+    pub(crate) video: Option<FrameReceiver>,
+    pub(crate) model_abort: Option<tokio::task::AbortHandle>,
     pub(crate) session_id: &'a str,
     pub(crate) tracer: &'a PerfTracer,
     pub(crate) req: &'a TaskRequest,
@@ -107,9 +111,12 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) started: Instant,
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) total_steps: u32,
+    pub(crate) completion: crate::completion::Completion,
+    pixel_cache: Option<pixels::Sample>,
+    pub(crate) tools: crate::tool_dispatch::Limits,
+    pub(crate) diagnostics: Option<omni_cua_model::diagnostics::TaskTrace>,
     pub(crate) turn_count: u32,
     pub(crate) last_frame_seq: u64,
-    pub(crate) last_frame_size: (u32, u32),
     pub(crate) active_display_id: Option<String>,
     pub(crate) latest_image_bytes: usize,
     pub(crate) images_in_context: usize,
@@ -127,7 +134,6 @@ pub(crate) struct TaskContextInit<'a> {
     pub(crate) device: &'a dyn DeviceNode,
     pub(crate) steer_hub: &'a Mutex<SteerHub>,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
-    pub(crate) default_edge: u32,
     pub(crate) context_config: ContextConfig,
     pub(crate) request_timeout_ms: u64,
     pub(crate) exact_secrets: Vec<String>,
@@ -142,8 +148,11 @@ impl<'a> TaskContext<'a> {
         let now = Instant::now();
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(init.req.timeout_ms.max(1));
-        let edge = init.default_edge.max(1);
+        let mut completion = crate::completion::Completion::default();
+        completion.replace_goal(&init.req.goal);
         Self {
+            video: None,
+            model_abort: None,
             session_id: init.session_id,
             tracer: init.tracer,
             req: init.req,
@@ -155,9 +164,12 @@ impl<'a> TaskContext<'a> {
             started: now,
             deadline,
             total_steps: 0,
+            completion,
+            pixel_cache: None,
+            tools: Default::default(),
+            diagnostics: omni_cua_model::diagnostics::TaskTrace::from_env(),
             turn_count: 0,
             last_frame_seq: 0,
-            last_frame_size: (edge, edge),
             active_display_id: None,
             latest_image_bytes: 0,
             images_in_context: 0,
@@ -167,6 +179,45 @@ impl<'a> TaskContext<'a> {
             terminated: false,
             terminal_record: None,
         }
+    }
+
+    fn append_observation(
+        &mut self,
+        memory: &mut WorkingMemory,
+        frame: &FramePacket,
+        text: String,
+        image: Option<omni_cua_capture::EncodedFrameImage>,
+    ) {
+        let reused = image
+            .as_ref()
+            .and_then(|im| self.reusable_image(memory, frame, im));
+        let image = if let Some(prev) = reused {
+            memory.append_turn("user", format!("{text} (reuse previous image pixels)"));
+            Some(prev)
+        } else {
+            let image = image.map(|img| ModelImage {
+                mime_type: img.mime_type.to_string(),
+                bytes: img.bytes,
+            });
+            let entry = memory.append_turn("user", text);
+            if let Some(img) = &image {
+                self.latest_image_bytes = img.bytes.len();
+                memory.turn_images.insert(entry, img.clone());
+            }
+            image
+        };
+        memory.archive.frame(
+            frame,
+            &self.active_display_id,
+            image.clone(),
+            self.total_steps,
+        );
+        self.images_in_context = memory.turn_images.len();
+        self.completion.observe(
+            frame,
+            &self.active_display_id,
+            image.filter(|im| !im.bytes.is_empty()),
+        );
     }
 
     pub(crate) fn trace(&self, span: &str, fields: serde_json::Value) {
@@ -250,27 +301,14 @@ impl<'a> TaskContext<'a> {
         redact_secrets(raw, &refs)
     }
 
-    pub(crate) async fn emit(&mut self, event: SseEvent) -> bool {
-        if self.terminated {
-            return false;
-        }
-        if let Some(reason) = omni_fail_point_return!(
-            "runtime::session::sse_emit_error",
-            "simulated SSE emit channel failure"
-        ) {
-            self.fail_and_emit(AtomErrorCode::InternalError, reason)
-                .await;
-            return false;
-        }
-        let event = crate::sse_guard::redact_event(event, &self.exact_secrets);
-        self.sse_tx.send(event).await.is_ok()
-    }
-
     pub(crate) async fn finish_terminal(&mut self, mut event: SseEvent) {
         if self.terminated {
             return;
         }
         deactivate_steer_hub(self.steer_hub);
+        if let Some(model) = self.model_abort.take() {
+            model.abort();
+        }
         if let Err(err) = self.device.emergency_stop().await {
             let (code, reason) = map_device_error(&err);
             let failure = format!("emergency_stop failed: {reason}");
@@ -293,6 +331,9 @@ impl<'a> TaskContext<'a> {
             }
         }
         let event = crate::sse_guard::redact_event(event, &self.exact_secrets);
+        if let Some(trace) = &self.diagnostics {
+            trace.record(self.turn_count, &event, &self.exact_secrets);
+        }
         let outcome = event.terminal_outcome();
         let record = match &event {
             SseEvent::TaskCompleted {
@@ -326,6 +367,38 @@ impl<'a> TaskContext<'a> {
             total_steps: self.total_steps,
             total_elapsed_ms: self.elapsed_ms(),
         })
+        .await;
+    }
+
+    /// Guard a wait after video subscription, including delays between device requests.
+    /// Terminal delivery is deliberately outside this guard so cleanup happens first.
+    pub(crate) async fn while_connected<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        operation: &str,
+    ) -> Option<T> {
+        let Some(video) = &self.video else {
+            self.video_disconnected().await;
+            return None;
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(self.cancel_rx, self.sdk_cancel_rx) => self.cancel_and_emit().await,
+            _ = wait_disconnected(video) => self.video_disconnected().await,
+            _ = tokio::time::sleep_until(self.deadline) => {
+                self.fail_and_emit(AtomErrorCode::InternalError,
+                    format!("task exceeded timeout_ms during {operation}")).await;
+            }
+            value = work => return Some(value),
+        }
+        None
+    }
+
+    pub(crate) async fn video_disconnected(&mut self) {
+        self.fail_and_emit(
+            AtomErrorCode::DeviceDisconnected,
+            "device video frame stream closed",
+        )
         .await;
     }
 
@@ -369,33 +442,23 @@ pub(crate) async fn append_scan_feedback(
             ),
             _ => continue,
         };
-        let scan_res = tokio::select! {
-            biased;
-            _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
-                ctx.cancel_and_emit().await;
-                return false;
-            }
-            _ = tokio::time::sleep_until(ctx.deadline) => {
-                ctx.fail_and_emit(
-                    AtomErrorCode::InternalError,
-                    "task exceeded timeout_ms during scan feedback",
-                )
-                .await;
-                return false;
-            }
-            res = ctx.device.scan(req) => res,
+        let Some(scan_res) = ctx
+            .while_connected(ctx.device.scan(req), "scan feedback")
+            .await
+        else {
+            return false;
         };
         match scan_res {
             Ok(res) => match label {
                 Some(q) => {
                     let payload = serde_json::to_string(&res.profile.installed_apps)
                         .unwrap_or_else(|_| "[]".to_string());
-                    memory.append_turn("user", format!("scan_apps_result({q}): {payload}"));
+                    memory.feedback(format!("scan_apps_result({q}): {payload}"));
                 }
                 None => {
                     let payload =
                         serde_json::to_string(&res.profile).unwrap_or_else(|_| "{}".to_string());
-                    memory.append_turn("user", format!("scan_device_result: {payload}"));
+                    memory.feedback(format!("scan_device_result: {payload}"));
                 }
             },
             Err(err) => {
@@ -413,25 +476,49 @@ pub(crate) async fn emit_frame_delta(
     memory: &mut WorkingMemory,
     frame: &FramePacket,
 ) -> bool {
+    let lookup = ctx.device.latest_frame_image(frame.frame_seq);
+    let Some(image) = ctx.while_connected(lookup, "frame lookup").await else {
+        return false;
+    };
+    emit_frame_with_image(ctx, memory, frame, image, None).await
+}
+
+pub(crate) async fn emit_frame_with_image(
+    ctx: &mut TaskContext<'_>,
+    memory: &mut WorkingMemory,
+    frame: &FramePacket,
+    image: Option<omni_cua_capture::EncodedFrameImage>,
+    observation: Option<String>,
+) -> bool {
     let serialized = serde_json::to_string(frame).unwrap_or_default();
-    let entry_seq = memory.append_turn("user", format!("frame_delta: {serialized}"));
-    let mut mime_type: Option<&'static str> = None;
-    let mut image_bytes: usize = 0;
-    if let Some(img) = ctx.device.latest_frame_image(frame.frame_seq).await {
-        mime_type = Some(img.mime_type);
-        image_bytes = img.bytes.len();
-        ctx.latest_image_bytes = image_bytes;
-        memory.turn_images.insert(
-            entry_seq,
-            ModelImage {
-                mime_type: img.mime_type.to_string(),
-                bytes: img.bytes,
-            },
-        );
+    if image.as_ref().is_none_or(|img| img.bytes.is_empty())
+        && !memory.turn_images.is_empty()
+        && ctx.completion.frame_size(&ctx.active_display_id) != Some((frame.width, frame.height))
+    {
+        ctx.fail_and_emit(
+            AtomErrorCode::InternalError,
+            "no image for the new display or frame size",
+        )
+        .await;
+        return false;
     }
-    ctx.images_in_context = memory.turn_images.len();
+    let mime_type = image.as_ref().map(|img| img.mime_type);
+    let image_bytes = image.as_ref().map_or(0, |img| img.bytes.len());
+    ctx.append_observation(
+        memory,
+        frame,
+        match observation {
+            Some(note) => format!("frame_delta: {serialized}\n{note}"),
+            None => format!("frame_delta: {serialized}"),
+        },
+        image,
+    );
     let perf = if ctx.tracer.is_enabled() {
-        ctx.device.latest_frame_perf(frame.frame_seq).await
+        let lookup = ctx.device.latest_frame_perf(frame.frame_seq);
+        let Some(perf) = ctx.while_connected(lookup, "frame metrics").await else {
+            return false;
+        };
+        perf
     } else {
         None
     };
@@ -479,14 +566,11 @@ pub(crate) async fn emit_dry_run_receipts(
             clipboard_text: None,
         })
         .collect();
-    memory.append_turn(
-        "user",
-        format!(
-            "dry_run_receipts: step={} count={}",
-            ctx.total_steps,
-            receipts.len()
-        ),
-    );
+    memory.feedback(format!(
+        "dry_run_receipts: step={} count={}",
+        ctx.total_steps,
+        receipts.len()
+    ));
     memory.push_ledger_note(format!(
         "step {} (dry_run): ok ({} ops)",
         ctx.total_steps,
@@ -511,19 +595,24 @@ pub(crate) async fn handle_batch_result(
 ) -> bool {
     match exec_result {
         Ok(receipts) => {
+            if !crate::completion::valid_receipts(atoms, &receipts) {
+                ctx.fail_and_emit(
+                    AtomErrorCode::InternalError,
+                    "device did not confirm the complete action batch",
+                )
+                .await;
+                return false;
+            }
             let summary = serde_json::to_string(&receipts).unwrap_or_default();
             let macro_tag = raw_macro
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(|m| format!(" ({m})"))
                 .unwrap_or_default();
-            memory.append_turn(
-                "user",
-                format!(
-                    "action_receipts step={}{macro_tag}: {summary}",
-                    ctx.total_steps
-                ),
-            );
+            memory.feedback(format!(
+                "action_receipts step={}{macro_tag}: {summary}",
+                ctx.total_steps
+            ));
             memory.push_ledger_note(format!(
                 "step {}{}: ok ({} ops)",
                 ctx.total_steps,
@@ -556,13 +645,10 @@ pub(crate) async fn handle_batch_result(
                 error_message: Some(clean.clone()),
                 clipboard_text: None,
             };
-            memory.append_turn(
-                "user",
-                format!(
-                    "action_error step={}: APP_NOT_FOUND {clean}",
-                    ctx.total_steps
-                ),
-            );
+            memory.feedback(format!(
+                "action_error step={}: APP_NOT_FOUND {clean}",
+                ctx.total_steps
+            ));
             memory.push_ledger_note(format!("step {}: APP_NOT_FOUND {clean}", ctx.total_steps));
             ctx.emit(SseEvent::ActionExecuted {
                 step: ctx.total_steps,
@@ -626,8 +712,24 @@ pub(crate) fn map_device_error(err: &DeviceNodeError) -> (AtomErrorCode, String)
 pub(crate) async fn prepare_turn_request(
     mem: &mut crate::session_memory::WorkingMemoryGuard,
     ctx: &mut TaskContext<'_>,
+    coords: omni_cua_protocol::CoordSpace,
+    managed: bool,
 ) -> Option<(ModelTurnRequest, SentTurnSnapshot)> {
-    let (messages, compaction) = match mem.working_mut().prepare_turn_messages(ctx.context_config) {
+    let Some((resized_width, resized_height)) = ctx.completion.request_size(
+        &ctx.active_display_id,
+        coords == omni_cua_protocol::CoordSpace::PixelResized,
+    ) else {
+        ctx.fail_and_emit(
+            AtomErrorCode::InternalError,
+            "missing observation or invalid image dimensions for the active display",
+        )
+        .await;
+        return None;
+    };
+    let (messages, compaction) = match mem
+        .working_mut()
+        .prepare_turn_messages(ctx.context_config, ctx.tools.correction_after)
+    {
         Ok(pair) => pair,
         Err(err) => {
             ctx.fail_and_emit(AtomErrorCode::InternalError, err.to_string())
@@ -638,6 +740,17 @@ pub(crate) async fn prepare_turn_request(
     if let Some(report) = compaction {
         ctx.trace_compaction(&report);
     }
+    if managed
+        && let Some(window) = ctx.context_config.context_window
+        && mem.working_mut().estimate_prompt_tokens() > u64::from(window)
+    {
+        ctx.fail_and_emit(
+            AtomErrorCode::InternalError,
+            "managed request exceeds context_window",
+        )
+        .await;
+        return None;
+    }
     let snapshot = mem.working_mut().snapshot_sent_turn();
     ctx.images_in_context = snapshot.image_count;
     mem.sync_status();
@@ -645,8 +758,8 @@ pub(crate) async fn prepare_turn_request(
         ModelTurnRequest {
             static_prefix_json: mem.working_mut().prefix_json().unwrap_or_default(),
             messages,
-            resized_width: ctx.last_frame_size.0,
-            resized_height: ctx.last_frame_size.1,
+            resized_width,
+            resized_height,
         },
         snapshot,
     ))

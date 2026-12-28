@@ -19,6 +19,8 @@ type Turn = (Value, oneshot::Sender<String>);
 
 #[derive(Clone)]
 pub(super) struct Fault {
+    pub(super) extra_delta: Option<&'static str>,
+    pub(super) model_tail_delay: Duration,
     pub(super) delay: &'static str,
     pub(super) stop_error: Option<StatusCode>,
     pub(super) stopping: Arc<Notify>,
@@ -28,6 +30,8 @@ pub(super) struct Fault {
 impl Default for Fault {
     fn default() -> Self {
         Self {
+            extra_delta: None,
+            model_tail_delay: Duration::ZERO,
             delay: "",
             stop_error: None,
             stopping: Arc::default(),
@@ -59,6 +63,17 @@ impl Session {
     }
 
     pub(super) async fn attach(router: Router, fault: Fault) -> Self {
+        Self::attach_model(router, fault, "normalized_1", json!({})).await
+    }
+
+    pub(super) async fn attach_model(
+        router: Router,
+        fault: Fault,
+        coords: &str,
+        options: Value,
+    ) -> Self {
+        let tail = fault.model_tail_delay;
+        let extra = fault.extra_delta;
         let node_router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let fault = fault.clone();
             async move {
@@ -92,11 +107,18 @@ impl Session {
                     let (reply, rx) = oneshot::channel();
                     tx.send((body, reply)).unwrap();
                     let data = rx.await.unwrap_or_default();
-                    Sse::new(tokio_stream::iter(
-                        openai_sse_events(&data, 1000)
-                            .into_iter()
-                            .map(Ok::<_, Infallible>),
-                    ))
+                    use tokio_stream::StreamExt;
+                    let mut events = openai_sse_events(&data, 1000);
+                    if let Some(content) = extra {
+                        events.insert(1, openai_sse_events(content, 0).remove(0));
+                    }
+                    let events = tokio_stream::iter(events.into_iter().enumerate());
+                    Sse::new(events.then(move |(i, event)| async move {
+                        if i == 2 && !tail.is_zero() {
+                            tokio::time::sleep(tail).await;
+                        }
+                        Ok::<_, Infallible>(event)
+                    }))
                 }
             }),
         );
@@ -110,11 +132,14 @@ impl Session {
         );
         let (api, _server) = spawn_with_env(None, &[("TEST_SESSION_TOKEN", &token)]);
         let client = Client::builder().timeout(LIMIT).build().unwrap();
-        let config = json!({
+        let mut config = json!({
             "remote_node_url":node_url,
             "model":{"provider":"openai_compatible","model":"test","base_url":format!("{model_url}/v1"),
-                "api_key_env":"TEST_SESSION_TOKEN","coord_space":"normalized_1","image_max_long_edge":640,"stream":true}
+                "api_key_env":"TEST_SESSION_TOKEN","coord_space":coords,"image_max_long_edge":640,"stream":true}
         });
+        for (key, value) in options.as_object().unwrap() {
+            config["model"][key] = value.clone();
+        }
         let session: Value = client
             .post(format!("{api}/v1/sessions"))
             .json(&config)
@@ -190,6 +215,33 @@ fn done() -> String {
     json!({"done":true,"summary":"ready"}).to_string()
 }
 
+// E2E-01 and 16 field failures. Even the valid prefix of a malformed batch
+// must stay on the model side of the device boundary.
+#[tokio::test]
+async fn e2e_01_16_invalid_multi_character_keys_do_not_execute_a_partial_batch() {
+    for key in ["end", "home"] {
+        let dev = MockRemoteDevice::new();
+        let mut session = Session::new(dev.clone(), Fault::default()).await;
+        let task = session.task("use a shortcut", 4000);
+        let batch = json!({"atoms":[
+            {"op":"key_down","key":"primary"},
+            {"op":"key_down","key":{"char":key}},
+            {"op":"key_up","key":{"char":key}},
+            {"op":"key_up","key":"primary"}
+        ]});
+        session.turn().await.1.send(batch.to_string()).unwrap();
+        let events = assert_terminal(&task.await.unwrap(), "task_failed");
+        assert!(
+            events.last().unwrap()["reason"]
+                .as_str()
+                .unwrap()
+                .contains("malformed action")
+        );
+        assert!(dev.received.lock().unwrap().is_empty());
+        assert_eq!(session.status().await["completed_tasks"], 0);
+    }
+}
+
 #[tokio::test]
 async fn e2e_08_sse_scrubs_actions_and_completion_without_changing_device_input() {
     let dev = MockRemoteDevice::new();
@@ -201,6 +253,9 @@ async fn e2e_08_sse_scrubs_actions_and_completion_without_changing_device_input(
     let batch = json!({"atoms":[{"op":"text_input","text":text}],"raw_macro":text});
     let summary = json!({"done":true,"summary":text});
     reply.send(format!("{batch}\n{summary}")).unwrap();
+    let (observed, decision) = session.turn().await;
+    assert!(observed.to_string().contains("post_action_observation"));
+    decision.send(summary.to_string()).unwrap();
     let stream = task.await.unwrap();
     assert_eq!(dev.executed_ops.lock().unwrap().as_slice(), ["text_input"]);
     assert_eq!(dev.received.lock().unwrap()[0]["text"], text);
@@ -479,14 +534,33 @@ async fn e2e_14_stop_error_keeps_stagnation_and_original_reason() {
     )
     .await;
     let task = session.task("repeat on stationary screen", 4500);
-    for _ in 0..3 {
-        session
-            .turn()
-            .await
-            .1
+    for step in 0..3 {
+        let (body, reply) = session.turn().await;
+        let texts = message_texts(&body);
+        let observations: Vec<_> = texts
+            .iter()
+            .filter(|s| s.starts_with("post_action_observation: latest_available"))
+            .collect();
+        assert_eq!(observations.len(), step);
+        for observation in observations {
+            assert!(observation.contains("may predate"));
+            assert!(observation.contains("frame_seq=1"));
+        }
+        reply
             .send(json!({"op":"text_input","text":"try"}).to_string())
             .unwrap();
     }
+    let (after, reply) = session.turn().await;
+    assert_eq!(
+        message_texts(&after)
+            .iter()
+            .filter(|s| s.starts_with("post_action_observation:"))
+            .count(),
+        3
+    );
+    reply
+        .send(json!({"stagnated":"unchanged submit screen"}).to_string())
+        .unwrap();
     let events = assert_terminal(&task.await.unwrap(), "task_stagnated");
     let end = events.last().unwrap();
     assert_eq!(end["total_steps"], 3);

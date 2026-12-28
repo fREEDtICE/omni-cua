@@ -28,8 +28,17 @@ pub(crate) struct MockRemoteDevice {
     block_atoms: Arc<AtomicBool>,
     pub(crate) atom_started: Arc<Notify>,
     pub(crate) atom_release: Arc<Notify>,
+    pub(crate) end_stream: Arc<Notify>,
     pub(crate) received: Arc<Mutex<Vec<Value>>>,
+    pub(crate) scans: Arc<Mutex<Vec<Value>>>,
+    pub(crate) find_apps: fn(&str) -> Vec<Value>,
     pub(crate) executed_ops: Arc<Mutex<Vec<String>>>,
+    pub(crate) png_frame: Option<fn(u64) -> Option<String>>,
+    pub(crate) frame_ratio: fn(u64) -> f32,
+    pub(crate) frame_size: fn(u64) -> (u32, u32),
+    pub(crate) is_keyframe: fn(u64) -> bool,
+    pub(crate) clipboard_read: Option<&'static str>,
+    pub(crate) pause_readback: bool,
 }
 
 impl MockRemoteDevice {
@@ -46,8 +55,17 @@ impl MockRemoteDevice {
             block_atoms: Arc::new(AtomicBool::new(block_atoms)),
             atom_started: Arc::new(Notify::new()),
             atom_release: Arc::new(Notify::new()),
+            end_stream: Arc::new(Notify::new()),
             received: Arc::default(),
+            scans: Arc::default(),
+            find_apps: |_| Vec::new(),
             executed_ops: Arc::new(Mutex::new(Vec::new())),
+            png_frame: None,
+            frame_ratio: |_| 0.5,
+            frame_size: |_| (640, 400),
+            is_keyframe: |n| n == 1,
+            clipboard_read: None,
+            pause_readback: false,
         }
     }
 
@@ -60,6 +78,8 @@ impl MockRemoteDevice {
 
 pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
     let dev_stop = dev.clone();
+    let scans = dev.scans.clone();
+    let find_apps = dev.find_apps;
     let dev_atoms = dev.clone();
     let dev_frames = dev.clone();
     Router::new()
@@ -80,7 +100,10 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
         )
         .route(
             "/node/v1/sessions/{id}/scan",
-            post(|| async {
+            post(move |Json(body): Json<Value>| {
+                let apps = body["app_query"].as_str().map(find_apps).unwrap_or_default();
+                scans.lock().unwrap().push(body);
+                async move {
                 Json(json!({
                     "profile": {
                         "os": "macos",
@@ -93,9 +116,10 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                             "scale_factor": 1.0,
                             "rotation": 0
                         },
-                        "installed_apps": []
+                        "installed_apps": apps
                     }
                 }))
+                }
             }),
         )
         .route(
@@ -131,7 +155,8 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                 async move {
                     let atoms = body["atoms"].as_array().cloned().unwrap_or_default();
                     dev.received.lock().unwrap().extend_from_slice(&atoms);
-                    if dev.block_atoms.swap(false, Ordering::SeqCst) {
+                    if dev.block_atoms.swap(false, Ordering::SeqCst)
+                        || (dev.pause_readback && atoms.iter().any(|op| op["op"]=="clipboard_get")) {
                         dev.atom_started.notify_one();
                         dev.atom_release.notified().await;
                     }
@@ -140,12 +165,16 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                     for (idx, atom) in atoms.iter().enumerate() {
                         let op = atom["op"].as_str().unwrap_or("unknown").to_string();
                         ops.push(op.clone());
-                        receipts.push(json!({
+                        let mut receipt = json!({
                             "index": idx,
                             "op": op,
                             "ok": true,
                             "elapsed_ms": 1
-                        }));
+                        });
+                        if op == "clipboard_get" {
+                            receipt["clipboard_text"] = json!(dev.clipboard_read);
+                        }
+                        receipts.push(receipt);
                     }
                     Json(json!({ "receipts": receipts }))
                 }
@@ -164,19 +193,27 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                             let seq = *rx.borrow_and_update();
                             if seq > last_sent {
                                 last_sent = seq;
-                                let env = json!({
+                                let (width,height)=(dev.frame_size)(seq);
+                                let mut env = json!({
                                     "packet": {
                                         "frame_seq": seq,
                                         "ts_ms": seq * 100,
-                                        "is_keyframe": seq == 1,
-                                        "width": 640,
-                                        "height": 400,
-                                        "changed_ratio": 0.5,
+                                        "is_keyframe": (dev.is_keyframe)(seq),
+                                        "width": width,
+                                        "height": height,
+                                        "changed_ratio": (dev.frame_ratio)(seq),
                                         "dirty_rects": [{ "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 }]
                                     },
                                     "image_mime": "image/jpeg",
                                     "image_base64": "/9j/2w=="
                                 });
+                                if let Some(png) = dev.png_frame {
+                                    env["image_mime"] = json!("image/png");
+                                    env["image_base64"] = json!(png(seq));
+                                }
+                                if env["packet"]["changed_ratio"] == 0.0 {
+                                    env["packet"]["dirty_rects"] = json!([]);
+                                }
                                 if tx
                                     .send(Ok(Event::default().event("frame").data(env.to_string())))
                                     .await
@@ -185,8 +222,9 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                                     break;
                                 }
                             }
-                            if rx.changed().await.is_err() {
-                                break;
+                            tokio::select! {
+                                _ = dev.end_stream.notified() => break,
+                                changed = rx.changed() => if changed.is_err() { break; },
                             }
                         }
                     });
@@ -316,4 +354,17 @@ pub(crate) fn assert_terminal(stream: &str, expected: &str) -> Vec<Value> {
     );
     assert_eq!(names.last().copied(), Some(expected));
     events
+}
+
+pub(crate) fn grayscale(pixels: &[u8]) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 640, 400);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(pixels)
+        .unwrap();
+    Some(STANDARD.encode(png))
 }

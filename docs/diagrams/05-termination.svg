@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1188" style="width:100%;height:auto;display:block" viewBox="0 0 1680 1188" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" xml:lang="zh-CN" role="img" aria-labelledby="title desc">
+<title id="title">omni-cua · 何时继续，何时结束</title>
+<desc id="desc">模型根据观测决定下一步、申请完成或报告受阻。Runtime 核对证据和预算，处理用户改向与取消，并在发送终态前释放设备输入。</desc>
+<g id="s5-termination">
+<rect x="0" y="0" width="1680" height="1188" rx="0" fill="#F7F9FC" stroke="none" stroke-width="1.5"/>
+<g id="s5-heading">
+<path d="M61 41H73L84 29H98 M73 41L84 53H98" fill="none" stroke="#1B58CC" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="61" cy="41" r="4.5" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="29" r="4.5" fill="#6741B6" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="53" r="4.5" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="114" y="49" font-size="26" fill="#102941" font-weight="720" text-anchor="start">omni-cua</text>
+<path d="M248 28v26" fill="none" stroke="#C8D6E3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="267" y="48" font-size="19" fill="#50677E" font-weight="500" text-anchor="start">运行时调用图谱</text>
+<a href="01-architecture.svg">
+<text x="835" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">01</text>
+<text x="865" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">系统架构</text>
+</a>
+<a href="02-sequence.svg">
+<text x="996" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">02</text>
+<text x="1026" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">任务时序</text>
+</a>
+<a href="03-model.svg">
+<text x="1157" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">03</text>
+<text x="1187" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">模型调用</text>
+</a>
+<a href="04-device.svg">
+<text x="1318" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">04</text>
+<text x="1348" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">设备链路</text>
+</a>
+<a href="05-termination.svg">
+<text x="1479" y="47" font-size="16" fill="#1B58CC" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">05</text>
+<text x="1509" y="48" font-size="18" fill="#1B58CC" font-weight="700" text-anchor="start">终态与控制</text>
+</a>
+<rect x="1479" y="60" width="121" height="3" rx="1.5" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<text x="58" y="105" font-size="39" fill="#102941" font-weight="720" text-anchor="start">何时继续，何时结束</text>
+<text x="60" y="143" font-size="21" fill="#344E67" font-weight="400" text-anchor="start">模型根据观测决定下一步、申请完成或报告受阻。Runtime 核对证据和预算，处理用户改向与取消，并在发送终态前释放设备输入。</text>
+</g>
+<g id="s5-loop">
+<rect x="109" y="178" width="950" height="83" rx="13" fill="#15365D" stroke="none" stroke-width="1.5"/>
+<g transform="translate(132 202) scale(1.3333)">
+<path d="M4 10A8 8 0 0 1 18 6L20 9 M20 4V9H15 M20 14A8 8 0 0 1 6 18L4 15 M4 20V15H9" fill="none" stroke="#A9CBFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="180" y="218" font-size="21" fill="#FFFFFF" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">run_task_loop   →   run_single_turn   →   finalize_turn</text>
+<text x="180" y="245" font-size="18" fill="#DDEAFF" font-weight="450" text-anchor="start">只读查询返回结果后继续决策。若模型在写入当轮就申请完成或报告受阻，先观察结果再决定。</text>
+<path d="M227 262 L227 306" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M227,315 L221.17,304 L232.83,304 Z"/>
+<text x="245" y="295" font-size="18.5" fill="#007965" font-weight="550" text-anchor="start">本轮写入设备</text>
+<path d="M678 262 L678 306" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M678,315 L672.17,304 L683.83,304 Z"/>
+<text x="696" y="295" font-size="18.5" fill="#6741B6" font-weight="550" text-anchor="start">模型申请完成</text>
+<rect x="109" y="316" width="418" height="234" rx="13" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<rect x="130" y="337" width="5" height="21" rx="2" fill="#007965" stroke="none" stroke-width="1.5"/>
+<text x="147" y="354" font-size="22" fill="#007965" font-weight="650" text-anchor="start">等待稳定并反馈</text>
+<text x="130" y="389" font-size="17.5" fill="#007965" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">observe_post_turn_delta</text>
+<text x="130" y="424" font-size="18.2" fill="#344E67" font-weight="400" text-anchor="start">常规静默窗口 120 ms，上限 350 ms。</text>
+<text x="130" y="450" font-size="18.2" fill="#344E67" font-weight="400" text-anchor="start">os_open 分别为 180 ms 和 1500 ms，</text>
+<text x="130" y="476" font-size="18.2" fill="#344E67" font-weight="400" text-anchor="start">必要时跟随应用切屏，等待新屏关键帧。</text>
+<text x="130" y="502" font-size="18.2" fill="#344E67" font-weight="400" text-anchor="start">未等到稳定时，提示画面仍可能变化。</text>
+<text x="130" y="528" font-size="18.2" fill="#344E67" font-weight="400" text-anchor="start">没有新样本时，提示画面可能早于操作。</text>
+<rect x="579" y="316" width="480" height="234" rx="13" fill="#FFFFFF" stroke="#C3B4EF" stroke-width="1.5"/>
+<rect x="600" y="337" width="5" height="21" rx="2" fill="#6741B6" stroke="none" stroke-width="1.5"/>
+<text x="617" y="354" font-size="22" fill="#6741B6" font-weight="650" text-anchor="start">按任务类型核验证据</text>
+<text x="600" y="391" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">仅要求写入指定剪贴板文本时，读回并比对。</text>
+<text x="600" y="418" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">其他任务按协议检查，演练跳过设备核验。</text>
+<path d="M600 436H1038" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="601" y="467" font-size="17.5" fill="#6741B6" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">JSON</text>
+<text x="706" y="467" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">检查目标与观测，不另发视觉核验。</text>
+<text x="601" y="498" font-size="17.5" fill="#6741B6" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">Native</text>
+<text x="706" y="498" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">同一模型用新上下文只读核验。</text>
+<text x="601" y="529" font-size="17.5" fill="#6741B6" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">Playbook</text>
+<text x="706" y="529" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">复用申请时的快照，切换为只读提示。</text>
+<rect x="109" y="604" width="418" height="187" rx="13" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<rect x="130" y="624" width="5" height="21" rx="2" fill="#007965" stroke="none" stroke-width="1.5"/>
+<text x="147" y="641" font-size="21.5" fill="#007965" font-weight="650" text-anchor="start">回到模型继续处理</text>
+<text x="130" y="679" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">核验前画面已过期，可按条件刷新重判。</text>
+<text x="130" y="707" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">Playbook 有预算且目标与帧仍有效时，</text>
+<text x="130" y="735" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">unknown 只补证，unmet 可修正差异。</text>
+<text x="130" y="763" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">每个目标版本最多再核验一次。</text>
+<path d="M717 551 L717 594" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M717,603 L711.17,592 L722.83,592 Z"/>
+<text x="735" y="585" font-size="18.5" fill="#6741B6" font-weight="550" text-anchor="start">提交核验结果</text>
+<path d="M618 551 L618 577 L441 577 L441 594" fill="none" stroke="#007965" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M441,603 L435.17,592 L446.83,592 Z"/>
+<text x="220" y="585" font-size="18.5" fill="#007965" font-weight="550" text-anchor="start">允许补证或修正</text>
+<rect x="579" y="604" width="480" height="187" rx="13" fill="#FFFFFF" stroke="#ACC7FA" stroke-width="1.5"/>
+<rect x="600" y="624" width="5" height="21" rx="2" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<text x="617" y="641" font-size="21.5" fill="#1B58CC" font-weight="650" text-anchor="start">最终检查与目标接续</text>
+<text x="600" y="674" font-size="17.5" fill="#1B58CC" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">resolve_done_or_relay</text>
+<text x="600" y="709" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">排除取消、超时、断连，优先处理紧急改向。</text>
+<text x="600" y="737" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">检查目标版本、未确认写入、活动屏幕和帧号。</text>
+<text x="600" y="765" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">通过后先接子目标，再取排队目标。</text>
+<path d="M578 701 L537 701" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M528,701 L539,695.17 L539,706.83 Z"/>
+<path d="M108 701 L70 701 L70 219 L99 219" fill="none" stroke="#007965" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M108,219 L97,224.83 L97,213.17 Z"/>
+<path d="M108 414H70" fill="none" stroke="#007965" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<circle cx="70" cy="414" r="4" fill="#007965" stroke="none" stroke-width="1"/>
+<path d="M717 792 L717 833" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M717,842 L711.17,831 L722.83,831 Z"/>
+<text x="736" y="826" font-size="18" fill="#1B58CC" font-weight="550" text-anchor="start">无接续目标，或核验失败</text>
+</g>
+<g id="s5-interrupts">
+<rect x="1085" y="178" width="535" height="613" rx="14" fill="#FFFFFF" stroke="#C8D6E3" stroke-width="1.5"/>
+<rect x="1109" y="200" width="5" height="21" rx="2" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<text x="1126" y="217" font-size="23" fill="#1B58CC" font-weight="650" text-anchor="start">每轮检查预算与中断</text>
+<rect x="1108" y="237" width="489" height="79" rx="9" fill="#EAF1FF" stroke="none" stroke-width="1.5"/>
+<text x="1186" y="271" font-size="23.5" fill="#1B58CC" font-weight="680" text-anchor="middle">32 批</text>
+<text x="1186" y="299" font-size="16.5" fill="#50677E" font-weight="500" text-anchor="middle">默认动作上限</text>
+<path d="M1266 249v52" fill="none" stroke="#BDD0F1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1348" y="271" font-size="23.5" fill="#1B58CC" font-weight="680" text-anchor="middle">120 秒</text>
+<text x="1348" y="299" font-size="16.5" fill="#50677E" font-weight="500" text-anchor="middle">默认任务时限</text>
+<path d="M1428 249v52" fill="none" stroke="#BDD0F1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1510" y="271" font-size="23.5" fill="#1B58CC" font-weight="680" text-anchor="middle">3 轮</text>
+<text x="1510" y="299" font-size="16.5" fill="#50677E" font-weight="500" text-anchor="middle">默认重复提醒阈值</text>
+<text x="1109" y="351" font-size="18.4" fill="#344E67" font-weight="400" text-anchor="start">最后一批真实动作执行后，模型仍可判断结果。</text>
+<text x="1109" y="379" font-size="18.4" fill="#344E67" font-weight="400" text-anchor="start">再请求超限批次或达到时限，任务失败。</text>
+<text x="1109" y="407" font-size="18.4" fill="#344E67" font-weight="400" text-anchor="start">画面连续重复达到阈值只提醒一次，变化后重新计数。</text>
+<path d="M1108 427H1598" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1109" y="447" width="5" height="21" rx="2" fill="#007965" stroke="none" stroke-width="1.5"/>
+<text x="1126" y="464" font-size="21" fill="#007965" font-weight="650" text-anchor="start">途中改向  /  steer</text>
+<text x="1109" y="501" font-size="18.4" fill="#344E67" font-weight="400" text-anchor="start">steer_amend 追加要求，preempt_reset 重置目标。</text>
+<text x="1109" y="529" font-size="18.4" fill="#344E67" font-weight="400" text-anchor="start">两者先急停，再重新决策，保留静态前缀。</text>
+<text x="1109" y="557" font-size="18.4" fill="#344E67" font-weight="400" text-anchor="start">add_subgoal 与 enqueue 不打断当前批次，</text>
+<text x="1109" y="585" font-size="18.4" fill="#344E67" font-weight="400" text-anchor="start">在目标通过核验后按优先级依次接续。</text>
+<path d="M1108 610H1598" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1109" y="630" width="5" height="21" rx="2" fill="#B33246" stroke="none" stroke-width="1.5"/>
+<text x="1126" y="647" font-size="21" fill="#B33246" font-weight="650" text-anchor="start">显式退出</text>
+<text x="1109" y="683" font-size="18.1" fill="#344E67" font-weight="400" text-anchor="start">模型明确报告受阻时，保留原因并结束任务。</text>
+<text x="1109" y="710" font-size="18.1" fill="#344E67" font-weight="400" text-anchor="start">/stop 发出取消信号，HTTP 流提前关闭也触发取消。</text>
+<text x="1109" y="737" font-size="18.1" fill="#344E67" font-weight="400" text-anchor="start">视频断开、模型传输异常或不可恢复的执行错误，</text>
+<text x="1109" y="764" font-size="18.1" fill="#344E67" font-weight="400" text-anchor="start">都会走失败路径。</text>
+<path d="M1274 792 L1274 833" fill="none" stroke="#B33246" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#B33246" d="M1274,842 L1268.17,831 L1279.83,831 Z"/>
+<text x="1292" y="826" font-size="18" fill="#B33246" font-weight="550" text-anchor="start">受阻、失败或取消</text>
+</g>
+<g id="s5-terminal">
+<rect x="60" y="843" width="1560" height="91" rx="13" fill="#102941" stroke="none" stroke-width="1.5"/>
+<g transform="translate(84 871) scale(1.2917)">
+<path d="M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6Z M8 11L11 14L16 9" fill="none" stroke="#82E2CC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="132" y="896" font-size="21" fill="#FFFFFF" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">TaskContext::finish_terminal</text>
+<path d="M531 862V914" fill="none" stroke="#476782" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="560" y="882" font-size="20" fill="#FFFFFF" font-weight="550" text-anchor="start">停用改向入口，终止模型流，调用 emergency_stop，脱敏后只发送一个终态。</text>
+<text x="560" y="913" font-size="18.5" fill="#D3E3F6" font-weight="450" text-anchor="start">急停失败会将原定的成功改为失败。其他终态保留原结果并补充清理错误。</text>
+<path d="M249 935 L249 962" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M249,971 L243.17,960 L254.83,960 Z"/>
+<rect x="60" y="972" width="378" height="95" rx="11" fill="#E1F5F0" stroke="#9CD6CB" stroke-width="1.5"/>
+<text x="80" y="1011" font-size="20.5" fill="#007965" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">task_completed</text>
+<text x="415" y="1011" font-size="20" fill="#007965" font-weight="650" text-anchor="end">完成</text>
+<text x="80" y="1046" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">证据通过，无待接续目标</text>
+<path d="M643 935 L643 962" fill="none" stroke="#A54A0B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M643,971 L637.17,960 L648.83,960 Z"/>
+<rect x="454" y="972" width="378" height="95" rx="11" fill="#FFF0E0" stroke="#F0C99C" stroke-width="1.5"/>
+<text x="474" y="1011" font-size="20.5" fill="#A54A0B" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">task_stagnated</text>
+<text x="809" y="1011" font-size="20" fill="#A54A0B" font-weight="650" text-anchor="end">受阻</text>
+<text x="474" y="1046" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">模型明确说明无法继续</text>
+<path d="M1037 935 L1037 962" fill="none" stroke="#B33246" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#B33246" d="M1037,971 L1031.17,960 L1042.83,960 Z"/>
+<rect x="848" y="972" width="378" height="95" rx="11" fill="#FCECF0" stroke="#ECB5BD" stroke-width="1.5"/>
+<text x="868" y="1011" font-size="20.5" fill="#B33246" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">task_failed</text>
+<text x="1203" y="1011" font-size="20" fill="#B33246" font-weight="650" text-anchor="end">失败</text>
+<text x="868" y="1046" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">超预算、核验拒绝或运行错误</text>
+<path d="M1431 935 L1431 962" fill="none" stroke="#4F667D" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#4F667D" d="M1431,971 L1425.17,960 L1436.83,960 Z"/>
+<rect x="1242" y="972" width="378" height="95" rx="11" fill="#ECF1F6" stroke="#C8D6E3" stroke-width="1.5"/>
+<text x="1262" y="1011" font-size="20.5" fill="#4F667D" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">task_cancelled</text>
+<text x="1597" y="1011" font-size="20" fill="#4F667D" font-weight="650" text-anchor="end">取消</text>
+<text x="1262" y="1046" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">任务收到取消或关闭信号</text>
+<text x="60" y="1105" font-size="18.7" fill="#50677E" font-weight="450" text-anchor="start">任务结束后，工作记忆归还会话，任务槽释放。删除会话还会调用 shutdown，关闭采集或远端会话并刷新归档。</text>
+</g>
+<g id="s5-sources">
+<path d="M60 1128H1620" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="60" y="1162" font-size="16" fill="#50677E" font-weight="600" text-anchor="start">源码</text>
+<text x="119" y="1162" font-size="15" fill="#50677E" font-weight="400" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">crates/omni-cua-runtime/src/{turn_runner,completion,verification,steer,stagnation,task_context}.rs · crates/omni-cua-protocol/src/sse.rs</text>
+<text x="1620" y="1162" font-size="17" fill="#102941" font-weight="600" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">05  /  05</text>
+</g>
+</g>
+</svg>

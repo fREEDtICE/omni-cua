@@ -110,6 +110,9 @@ pub(crate) fn default_system_prompt(coord_space: CoordSpace) -> String {
          - Shortcut (Cmd/Ctrl+N): {{\"atoms\":[{{\"op\":\"key_down\",\"key\":\"primary\"}},{{\"op\":\"key_down\",\"key\":{{\"char\":\"n\"}}}},{{\"op\":\"key_up\",\"key\":{{\"char\":\"n\"}}}},{{\"op\":\"key_up\",\"key\":\"primary\"}}],\"raw_macro\":\"hotkey_n\"}}\n\
          - Type & send: {{\"atoms\":[{{\"op\":\"text_input\",\"text\":\"Hello\"}},{{\"op\":\"key_down\",\"key\":\"enter\"}},{{\"op\":\"key_up\",\"key\":\"enter\"}}],\"raw_macro\":\"type_enter\"}}\n\
          App discovery & launch rules: To open a system or installed app (e.g. a drawing/whiteboard app like Freeform, calculator, browser), FIRST check initial_device_profile.installed_apps or call {{\"op\":\"scan_apps\",\"query\":\"...\"}} (the runtime returns scan_apps_result with matching app ids), then launch directly with os_open(app_id). Never guess nonexistent app names.\n\
+         Check the latest screenshot for a blocking dialog or overlay. Ignore unrelated popups. If the dialog is the user's target, follow the requested action. Otherwise use a reversible dismissal when safe (e.g. close a translation prompt or press Escape). Emit only that one batch and end the response after dismissal. Verify on the next screenshot that the obstruction is gone before acting behind it. Never grant permissions, accept terms, pay or discard work without explicit authorization.\n\
+         If an action fails or the expected effect is missing, check the screenshot, focus and receipts. Check for partial success to avoid duplicate side effects. After APP_NOT_FOUND, do not retry the missing app. Use a verified alternative within the user's goal.\n\
+         Judge the result after each batch, including reused images. If the goal remains unmet, change strategy. When blocked with no safe alternative, emit {{\"stagnated\":\"reason\"}}. Try a different control or supported shortcut. Clicking the same target at nearby coordinates is not a new strategy. Avoid repeated scrolling without progress. Only allow a brief wait if loading is visible. Never loop on waits.\n\
          Efficiency & safety rules: The runtime automatically waits for visual updates after each batch; do NOT add trailing sleep ops (only use a brief sleep <=150ms inside a multi-op batch when waiting for a newly focused input before typing). Always review previous action_receipts and the latest screenshot so you never repeat already-completed actions. Always release every key_down and pointer_down in the same batch. Emit {{\"done\":true,\"summary\":\"...\"}} only after the latest screenshot visually confirms the goal is achieved."
     )
 }
@@ -123,6 +126,13 @@ const FORBIDDEN_VOLATILE_MARKERS: [&str; 4] = [
 
 impl AppendOnlySession {
     pub fn new(system_prompt: &str, initial_profile: &DeviceProfile) -> Result<Self, PrefixError> {
+        Self::build(system_prompt, initial_profile, false)
+    }
+    pub(crate) fn build(
+        system_prompt: &str,
+        initial_profile: &DeviceProfile,
+        native: bool,
+    ) -> Result<Self, PrefixError> {
         let trimmed = system_prompt.trim();
         if trimmed.is_empty() {
             return Err(PrefixError::EmptySystemPrompt);
@@ -138,11 +148,16 @@ impl AppendOnlySession {
         let mut static_profile = initial_profile.clone();
         static_profile.foreground = None;
 
-        let canonical = serde_json::json!({
+        let mut canonical = serde_json::json!({
             "system_prompt": trimmed,
             "atom_ops": AtomOp::ALL_OP_NAMES,
             "initial_device_profile": static_profile,
         });
+        if native {
+            canonical["tools"] = serde_json::json!(crate::tool_schema::definitions());
+            canonical["coordinates"] =
+                serde_json::json!("normalized 0..1, relative to current image, origin top left");
+        }
         let canonical_bytes = serde_json::to_vec(&canonical)
             .map_err(|e| PrefixError::Serialization(e.to_string()))?;
         let digest = Sha256::digest(&canonical_bytes);

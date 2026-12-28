@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1188" style="width:100%;height:auto;display:block" viewBox="0 0 1680 1188" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" xml:lang="zh-CN" role="img" aria-labelledby="title desc">
+<title id="title">omni-cua · 从会话记忆到模型指令</title>
+<desc id="desc">每轮请求都带上固定前缀与所需的动态记录。三种协议各自判断一条指令何时完整，再把动作、查询或决定交给同一轮执行逻辑。</desc>
+<g id="s3-model">
+<rect x="0" y="0" width="1680" height="1188" rx="0" fill="#F7F9FC" stroke="none" stroke-width="1.5"/>
+<g id="s3-heading">
+<path d="M61 41H73L84 29H98 M73 41L84 53H98" fill="none" stroke="#1B58CC" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="61" cy="41" r="4.5" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="29" r="4.5" fill="#6741B6" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="53" r="4.5" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="114" y="49" font-size="26" fill="#102941" font-weight="720" text-anchor="start">omni-cua</text>
+<path d="M248 28v26" fill="none" stroke="#C8D6E3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="267" y="48" font-size="19" fill="#50677E" font-weight="500" text-anchor="start">运行时调用图谱</text>
+<a href="01-architecture.svg">
+<text x="835" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">01</text>
+<text x="865" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">系统架构</text>
+</a>
+<a href="02-sequence.svg">
+<text x="996" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">02</text>
+<text x="1026" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">任务时序</text>
+</a>
+<a href="03-model.svg">
+<text x="1157" y="47" font-size="16" fill="#1B58CC" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">03</text>
+<text x="1187" y="48" font-size="18" fill="#1B58CC" font-weight="700" text-anchor="start">模型调用</text>
+</a>
+<rect x="1157" y="60" width="103" height="3" rx="1.5" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<a href="04-device.svg">
+<text x="1318" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">04</text>
+<text x="1348" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">设备链路</text>
+</a>
+<a href="05-termination.svg">
+<text x="1479" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">05</text>
+<text x="1509" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">终态与控制</text>
+</a>
+<text x="58" y="105" font-size="39" fill="#102941" font-weight="720" text-anchor="start">从会话记忆到模型指令</text>
+<text x="60" y="143" font-size="21" fill="#344E67" font-weight="400" text-anchor="start">每轮请求都带上固定前缀与所需的动态记录。三种协议各自判断一条指令何时完整，再把动作、查询或决定交给同一轮执行逻辑。</text>
+</g>
+<g id="s3-context">
+<rect x="60" y="177" width="903" height="196" rx="15" fill="#FFFFFF" stroke="#ACC7FA" stroke-width="1.5"/>
+<g transform="translate(82 195) scale(1.1667)">
+<path d="M2 7L12 2L22 7L12 12Z M2 12L12 17L22 12 M2 17L12 22L22 17" fill="none" stroke="#1B58CC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="124" y="218" font-size="25" fill="#102941" font-weight="680" text-anchor="start">WorkingMemory</text>
+<text x="938" y="216" font-size="18" fill="#50677E" font-weight="500" text-anchor="end">continue 继承历史，fresh 清空动态记录</text>
+<rect x="82" y="237" width="391" height="116" rx="9" fill="#EAF1FF" stroke="none" stroke-width="1.5"/>
+<text x="102" y="268" font-size="20.5" fill="#1B58CC" font-weight="640" text-anchor="start">L2  ·  SealedPrefix</text>
+<text x="102" y="302" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">系统指令、原语定义、初始设备画像</text>
+<text x="102" y="331" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">移除前台窗口，前缀在会话中保持不变</text>
+<text x="490" y="305" font-size="27" fill="#1B58CC" font-weight="500" text-anchor="middle">+</text>
+<rect x="507" y="237" width="434" height="116" rx="9" fill="#E1F5F0" stroke="none" stroke-width="1.5"/>
+<text x="528" y="268" font-size="20.5" fill="#007965" font-weight="640" text-anchor="start">动态消息  ·  依次追加</text>
+<text x="528" y="302" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">用户目标、前台与屏幕变化、动作回执</text>
+<text x="528" y="331" font-size="18.3" fill="#344E67" font-weight="400" text-anchor="start">按配置移除旧图，再将早期记录压缩为摘要</text>
+<path d="M963 276 L1021 276" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M1030,276 L1019,281.83 L1019,270.17 Z"/>
+<rect x="1031" y="177" width="589" height="196" rx="15" fill="#FFFFFF" stroke="#ACC7FA" stroke-width="1.5"/>
+<rect x="1056" y="201" width="5" height="21" rx="2" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<text x="1073" y="218" font-size="23" fill="#1B58CC" font-weight="650" text-anchor="start">组装与校验</text>
+<text x="1596" y="216" font-size="17" fill="#1B58CC" font-weight="500" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">prepare_turn_request</text>
+<text x="1056" y="258" font-size="19" fill="#344E67" font-weight="400" text-anchor="start">核对活动屏幕、图像尺寸与上下文预算</text>
+<text x="1056" y="290" font-size="19" fill="#344E67" font-weight="400" text-anchor="start">锁定本轮目标版本和已发送的画面，供完成校验使用</text>
+<rect x="1056" y="310" width="540" height="42" rx="8" fill="#EAF1FF" stroke="none" stroke-width="1.5"/>
+<text x="1326" y="337" font-size="17.8" fill="#1B58CC" font-weight="500" text-anchor="middle" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">ModelTurnRequest  =  prefix + messages + size</text>
+<path d="M1325 374 L1325 400" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1325,409 L1319.17,398 L1330.83,398 Z"/>
+</g>
+<g id="s3-upstream">
+<rect x="60" y="410" width="1560" height="77" rx="13" fill="#30255B" stroke="none" stroke-width="1.5"/>
+<g transform="translate(86 433) scale(1.2083)">
+<path d="M12 2L22 7.5V16.5L12 22L2 16.5V7.5Z M2 7.5L12 13L22 7.5 M12 22V13 M7 5L17 10.3" fill="none" stroke="#D6C7FF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="134" y="457" font-size="22" fill="#FFFFFF" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">ModelTransport::stream_turn</text>
+<path d="M540 430V466" fill="none" stroke="#7669A4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="565" y="457" font-size="19.5" fill="#E8E0FF" font-weight="450" text-anchor="start">模型凭据从环境变量读取</text>
+<path d="M851 449 L904 449" fill="none" stroke="#C6B5FD" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#C6B5FD" d="M913,449 L902,454.83 L902,443.17 Z"/>
+<text x="937" y="457" font-size="19.5" fill="#FFFFFF" font-weight="550" text-anchor="start">发送请求</text>
+<path d="M1058 449 L1111 449" fill="none" stroke="#C6B5FD" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#C6B5FD" d="M1120,449 L1109,454.83 L1109,443.17 Z"/>
+<text x="1143" y="457" font-size="19.5" fill="#FFFFFF" font-weight="550" text-anchor="start">解析 SSE 增量或完整 JSON 响应</text>
+<path d="M310 488 L310 522" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M310,531 L304.17,520 L315.83,520 Z"/>
+<path d="M840 488 L840 522" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M840,531 L834.17,520 L845.83,520 Z"/>
+<path d="M1370 488 L1370 522" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1370,531 L1364.17,520 L1375.83,520 Z"/>
+</g>
+<g id="s3-formats">
+<rect x="60" y="532" width="500" height="250" rx="14" fill="#FFFFFF" stroke="#C3B4EF" stroke-width="1.5"/>
+<text x="82" y="571" font-size="25" fill="#102941" font-weight="660" text-anchor="start">JSON 文本</text>
+<text x="538" y="570" font-size="17.5" fill="#6741B6" font-weight="550" text-anchor="end">默认</text>
+<text x="82" y="607" font-size="19" fill="#6741B6" font-weight="550" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">ActionStreamParser</text>
+<text x="82" y="642" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">每个对象闭合后解析 op 或 atoms。</text>
+<text x="82" y="671" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">按配置把坐标换算到 [0, 1]。</text>
+<text x="82" y="700" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">也可返回 done 或 stagnated。</text>
+<rect x="80" y="723" width="460" height="41" rx="8" fill="#F1EDFE" stroke="none" stroke-width="1.5"/>
+<text x="310" y="750" font-size="18" fill="#6741B6" font-weight="500" text-anchor="middle" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">ActionBatch  /  Done  /  Stagnated</text>
+<path d="M310 783 L310 808" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M310,817 L304.17,806 L315.83,806 Z"/>
+<rect x="590" y="532" width="500" height="250" rx="14" fill="#FFFFFF" stroke="#C3B4EF" stroke-width="1.5"/>
+<text x="612" y="571" font-size="25" fill="#102941" font-weight="660" text-anchor="start">Native Tools</text>
+<text x="1068" y="570" font-size="17.5" fill="#6741B6" font-weight="550" text-anchor="end">native_tools = true</text>
+<text x="612" y="607" font-size="19" fill="#6741B6" font-weight="550" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">tool_stream::Calls</text>
+<text x="612" y="642" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">按索引合并参数，校验唯一调用 ID。</text>
+<text x="612" y="671" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">流式等待 finish_reason = tool_calls。</text>
+<text x="612" y="700" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">每组只含一批动作，或多个独立查询。</text>
+<rect x="610" y="723" width="460" height="41" rx="8" fill="#F1EDFE" stroke="none" stroke-width="1.5"/>
+<text x="840" y="750" font-size="18" fill="#6741B6" font-weight="500" text-anchor="middle" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">ToolCalls  →  tool_dispatch</text>
+<path d="M840 783 L840 808" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M840,817 L834.17,806 L845.83,806 Z"/>
+<rect x="1120" y="532" width="500" height="250" rx="14" fill="#FFFFFF" stroke="#C3B4EF" stroke-width="1.5"/>
+<text x="1142" y="571" font-size="25" fill="#102941" font-weight="660" text-anchor="start">Playbook</text>
+<text x="1598" y="570" font-size="17.5" fill="#6741B6" font-weight="550" text-anchor="end">playbook = true</text>
+<text x="1142" y="607" font-size="19" fill="#6741B6" font-weight="550" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">command_stream::Lines</text>
+<text x="1142" y="642" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">要求流式响应，使用缩放截图像素坐标。</text>
+<text x="1142" y="671" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">以换行提交命令，可在一轮内连续执行。</text>
+<text x="1142" y="700" font-size="19.3" fill="#344E67" font-weight="400" text-anchor="start">遇到 #look、打开应用或查询就等待反馈。</text>
+<rect x="1140" y="723" width="460" height="41" rx="8" fill="#F1EDFE" stroke="none" stroke-width="1.5"/>
+<text x="1370" y="750" font-size="18" fill="#6741B6" font-weight="500" text-anchor="middle" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">CommandLine  →  tool_dispatch</text>
+<path d="M1370 783 L1370 808" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1370,817 L1364.17,806 L1375.83,806 Z"/>
+</g>
+<g id="s3-event-dispatch">
+<rect x="60" y="818" width="1560" height="61" rx="12" fill="#183754" stroke="none" stroke-width="1.5"/>
+<text x="85" y="856" font-size="21" fill="#FFFFFF" font-weight="650" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">run_single_turn</text>
+<text x="323" y="856" font-size="20" fill="#F6FAFF" font-weight="500" text-anchor="start">逐条消费 ModelEvent</text>
+<path d="M589 832v33" fill="none" stroke="#50728F" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="616" y="856" font-size="19" fill="#DAE6F5" font-weight="450" text-anchor="start">首个决定生效后忽略后续指令，继续处理用量和传输错误。</text>
+<text x="1592" y="856" font-size="17.5" fill="#BBD6FF" font-weight="500" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">Usage → usage_update</text>
+<path d="M310 880 L310 902" fill="none" stroke="#A54A0B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M310,911 L304.17,900 L315.83,900 Z"/>
+<rect x="60" y="912" width="500" height="193" rx="13" fill="#FFFFFF" stroke="#F0C99C" stroke-width="1.5"/>
+<rect x="80" y="933" width="5" height="21" rx="2" fill="#A54A0B" stroke="none" stroke-width="1.5"/>
+<text x="97" y="950" font-size="22" fill="#A54A0B" font-weight="650" text-anchor="start">动作批次</text>
+<text x="80" y="984" font-size="17.5" fill="#A54A0B" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">handle_action_batch_event</text>
+<text x="80" y="1019" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">复合命令先由 AtomComposer 展开。</text>
+<text x="80" y="1049" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">检查预算，发送计划，再调用 execute_atoms。</text>
+<text x="80" y="1079" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">dry_run 只生成演练回执，不写入设备。</text>
+<path d="M840 880 L840 902" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M840,911 L834.17,900 L845.83,900 Z"/>
+<rect x="590" y="912" width="500" height="193" rx="13" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<rect x="610" y="933" width="5" height="21" rx="2" fill="#007965" stroke="none" stroke-width="1.5"/>
+<text x="627" y="950" font-size="22" fill="#007965" font-weight="650" text-anchor="start">只读查询</text>
+<text x="610" y="984" font-size="17.5" fill="#007965" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">tool_dispatch::read  /  newer_screen</text>
+<text x="610" y="1019" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">读技能、应用、屏幕或显示器，结果回填历史。</text>
+<text x="610" y="1049" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">Playbook 可通过 #history 和 #recall 读归档。</text>
+<text x="610" y="1079" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">每个任务的工具查询和读档合计上限为 32 次。</text>
+<path d="M1370 880 L1370 902" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1370,911 L1364.17,900 L1375.83,900 Z"/>
+<rect x="1120" y="912" width="500" height="193" rx="13" fill="#FFFFFF" stroke="#C3B4EF" stroke-width="1.5"/>
+<rect x="1140" y="933" width="5" height="21" rx="2" fill="#6741B6" stroke="none" stroke-width="1.5"/>
+<text x="1157" y="950" font-size="22" fill="#6741B6" font-weight="650" text-anchor="start">决定与纠错</text>
+<text x="1140" y="984" font-size="17.5" fill="#6741B6" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">finalize_turn</text>
+<text x="1140" y="1019" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">完成申请与受阻报告交给终态逻辑。</text>
+<text x="1140" y="1049" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">可纠正的 Playbook 格式错误最多反馈两次。</text>
+<text x="1140" y="1079" font-size="18.6" fill="#344E67" font-weight="400" text-anchor="start">已执行的命令保留回执，断流后不自动重放。</text>
+</g>
+<g id="s3-sources">
+<path d="M60 1128H1620" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="60" y="1162" font-size="16" fill="#50677E" font-weight="600" text-anchor="start">源码</text>
+<text x="119" y="1162" font-size="15" fill="#50677E" font-weight="400" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">crates/omni-cua-runtime/src/{session_memory,prefix_cache,tool_dispatch}.rs · crates/omni-cua-model/src/{http_transport,tool_stream,command_stream}.rs</text>
+<text x="1620" y="1162" font-size="17" fill="#102941" font-weight="600" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">03  /  05</text>
+</g>
+</g>
+</svg>

@@ -1,21 +1,15 @@
-use omni_cua_protocol::SseEvent;
-
-/// Detects consecutive zero-change action steps and trips `TaskStagnated`
-/// (`docs/02-e2e-test-plan.md` E2E-14).
-///
-/// Hard invariant: NEVER produces `TaskCompleted` when stagnant.
+/// Counts quiet post-action observations for advisory feedback only.
+/// Decisions about progress and stopping belong to the model (E2E-14).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StagnationGuard {
     max_stagnant_steps: u32,
-    zero_change_threshold: f32,
     consecutive_stagnant: u32,
 }
 
 impl StagnationGuard {
-    pub fn new(max_stagnant_steps: u32, zero_change_threshold: f32) -> Self {
+    pub fn new(max_stagnant_steps: u32) -> Self {
         Self {
             max_stagnant_steps: max_stagnant_steps.max(1),
-            zero_change_threshold: zero_change_threshold.max(0.0),
             consecutive_stagnant: 0,
         }
     }
@@ -29,30 +23,14 @@ impl StagnationGuard {
         self.consecutive_stagnant = 0;
     }
 
-    /// Observes the post-action screen `changed_ratio`. Returns `Some(SseEvent::TaskStagnated)`
-    /// once `consecutive_stagnant >= max_stagnant_steps`.
-    pub fn observe_step(
-        &mut self,
-        changed_ratio: f32,
-        total_steps: u32,
-        total_elapsed_ms: u64,
-    ) -> Option<SseEvent> {
-        if !changed_ratio.is_finite() || changed_ratio <= self.zero_change_threshold {
+    /// Emit one reminder at the configured threshold. Never terminate a task.
+    pub fn observe_step(&mut self, repeated: bool) -> bool {
+        if repeated {
             self.consecutive_stagnant = self.consecutive_stagnant.saturating_add(1);
-            if self.consecutive_stagnant >= self.max_stagnant_steps {
-                return Some(SseEvent::TaskStagnated {
-                    reason: format!(
-                        "UI stayed unchanged for {} consecutive steps",
-                        self.consecutive_stagnant
-                    ),
-                    total_steps,
-                    total_elapsed_ms,
-                });
-            }
-            None
+            self.consecutive_stagnant == self.max_stagnant_steps
         } else {
-            self.consecutive_stagnant = 0;
-            None
+            self.reset();
+            false
         }
     }
 }

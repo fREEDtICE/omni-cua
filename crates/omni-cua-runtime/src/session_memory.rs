@@ -39,6 +39,7 @@ pub struct TaskRequest {
     pub timeout_ms: u64,
     #[serde(default)]
     pub dry_run: bool,
+    /// Consecutive quiet observations before an advisory, never a task budget.
     #[serde(default = "default_max_stagnant_steps")]
     pub max_stagnant_steps: u32,
     #[serde(default)]
@@ -128,8 +129,11 @@ pub(crate) struct SentTurnSnapshot {
 /// Owned conversation state checked out exclusively by the active task and returned on drop.
 #[derive(Debug, Default)]
 pub(crate) struct WorkingMemory {
+    pub(crate) archive: crate::archive::Archive,
+    pub(crate) recall_pair: bool,
     session: Option<AppendOnlySession>,
     pub(crate) turn_images: HashMap<u64, ModelImage>,
+    pub(crate) tool_feedback: Option<Vec<String>>,
     usage_anchor: Option<UsageAnchor>,
     pub(crate) compaction_count: u32,
     pub(crate) completed_tasks: u32,
@@ -142,19 +146,18 @@ impl WorkingMemory {
     pub(crate) fn ensure_session(
         &mut self,
         coord_space: CoordSpace,
+        format: omni_cua_model::ActionFormat,
         initial_profile: &DeviceProfile,
-        mode: ContextMode,
     ) -> Result<&mut AppendOnlySession, PrefixError> {
         if self.session.is_none() {
-            let prompt = default_system_prompt(coord_space);
-            self.session = Some(AppendOnlySession::new(&prompt, initial_profile)?);
-        } else if mode == ContextMode::Fresh {
-            if let Some(session) = self.session.as_mut() {
-                session.clear_entries();
-            }
-            self.turn_images.clear();
-            self.usage_anchor = None;
-            self.recent_ledger.clear();
+            use omni_cua_model::ActionFormat;
+            let native = format == ActionFormat::Native;
+            let prompt = match format {
+                ActionFormat::Native => crate::tool_schema::SYSTEM.to_string(),
+                ActionFormat::Playbook => crate::playbook::SYSTEM.to_string(),
+                ActionFormat::Json => default_system_prompt(coord_space),
+            };
+            self.session = Some(AppendOnlySession::build(&prompt, initial_profile, native)?);
         }
         match self.session.as_mut() {
             Some(session) => Ok(session),
@@ -168,6 +171,8 @@ impl WorkingMemory {
         if let Some(session) = self.session.as_mut() {
             session.clear_entries();
         }
+        self.archive.reset();
+        self.recall_pair = false;
         self.turn_images.clear();
         self.usage_anchor = None;
         self.recent_ledger.clear();
@@ -181,6 +186,14 @@ impl WorkingMemory {
         match self.session.as_mut() {
             Some(session) => session.append_turn(role, content),
             None => 0,
+        }
+    }
+
+    pub(crate) fn feedback(&mut self, message: String) {
+        if let Some(items) = &mut self.tool_feedback {
+            items.push(message);
+        } else {
+            self.append_turn("user", message);
         }
     }
 
@@ -276,7 +289,14 @@ impl WorkingMemory {
     pub(crate) fn prepare_turn_messages(
         &mut self,
         cfg: ContextConfig,
+        pin_after: Option<u64>,
     ) -> Result<(Vec<ModelMessage>, Option<CompactionReport>), CompactionError> {
+        let min_images = if std::mem::take(&mut self.recall_pair) {
+            2
+        } else {
+            1
+        };
+        let keep = cfg.effective_keep_images().max(min_images);
         let before_tokens = self.estimate_prompt_tokens();
         let mut dropped_images = 0usize;
         let mut folded_entries = 0usize;
@@ -287,7 +307,6 @@ impl WorkingMemory {
         if let Some(max_images) = cfg.max_context_images
             && self.turn_images.len() > max_images
         {
-            let keep = cfg.effective_keep_images();
             let compact_text = cfg.compaction_mode == CompactionMode::Deterministic;
             let dropped = self.offload_oldest_images(keep, compact_text);
             if dropped > 0 {
@@ -311,7 +330,6 @@ impl WorkingMemory {
 
             if self.estimate_prompt_tokens() >= high_watermark {
                 // Level 1: batch offload older frame images down to `keep_recent_images`.
-                let keep = cfg.effective_keep_images();
                 let dropped = self.offload_oldest_images(keep, true);
                 if dropped > 0 {
                     dropped_images = dropped_images.saturating_add(dropped);
@@ -322,7 +340,7 @@ impl WorkingMemory {
                 // Level 2: deterministic structured ledger folding if still at/above watermark.
                 let after_l1 = self.estimate_prompt_tokens();
                 if after_l1 >= high_watermark || after_l1 > window_u64 {
-                    let folded = self.fold_history_into_ledger(target_tokens);
+                    let folded = self.fold_history_into_ledger(target_tokens, pin_after);
                     if folded > 0 {
                         folded_entries = folded_entries.saturating_add(folded);
                         self.usage_anchor = None;
@@ -332,7 +350,7 @@ impl WorkingMemory {
 
                 // Emergency visual trim: keep only the latest screenshot if still over window.
                 if self.estimate_prompt_tokens() > window_u64 && self.turn_images.len() > 1 {
-                    let extra_dropped = self.offload_oldest_images(1, true);
+                    let extra_dropped = self.offload_oldest_images(min_images, true);
                     if extra_dropped > 0 {
                         dropped_images = dropped_images.saturating_add(extra_dropped);
                         self.usage_anchor = None;
@@ -422,7 +440,7 @@ impl WorkingMemory {
         actually_dropped
     }
 
-    fn fold_history_into_ledger(&mut self, target_tokens: u64) -> usize {
+    fn fold_history_into_ledger(&mut self, target_tokens: u64, pin_after: Option<u64>) -> usize {
         let Some(session) = self.session.as_mut() else {
             return 0;
         };
@@ -436,6 +454,13 @@ impl WorkingMemory {
         let active_goal_idx = entries.iter().rposition(|e| e.content.starts_with("goal:"));
         let tail_start = entries.len().saturating_sub(KEEP_RECENT_TAIL_ENTRIES);
         let mut pinned_indices: HashSet<usize> = (tail_start..entries.len()).collect();
+        // An observation without image bytes is still newer than earlier screenshots.
+        // Keep its version through scans and other read-only turns.
+        if let Some(idx) = entries.iter().rposition(|e| {
+            e.content.starts_with("frame_delta:") || e.content.starts_with("pre_action_frame:")
+        }) {
+            pinned_indices.insert(idx);
+        }
         if let Some(idx) = active_goal_idx {
             pinned_indices.insert(idx);
             for (i, e) in entries.iter().enumerate().skip(idx + 1) {
@@ -445,7 +470,7 @@ impl WorkingMemory {
             }
         }
         for (idx, e) in entries.iter().enumerate() {
-            if self.turn_images.contains_key(&e.seq) {
+            if self.turn_images.contains_key(&e.seq) || pin_after.is_some_and(|seq| e.seq > seq) {
                 pinned_indices.insert(idx);
             }
         }
@@ -505,14 +530,17 @@ impl WorkingMemory {
 /// Locked only in short synchronous critical sections — NEVER held across `.await`.
 #[derive(Debug)]
 pub(crate) struct SessionMemory {
+    archive: crate::archive::Control,
     working: Option<WorkingMemory>,
     status: SessionStatus,
 }
 
 impl SessionMemory {
     pub(crate) fn new(session_id: String, deploy_mode: DeployMode) -> Self {
+        let working = WorkingMemory::default();
         Self {
-            working: Some(WorkingMemory::default()),
+            archive: working.archive.control.clone(),
+            working: Some(working),
             status: SessionStatus {
                 session_id,
                 deploy_mode,
@@ -535,6 +563,8 @@ impl SessionMemory {
     }
 
     pub(crate) fn mark_closed(&mut self) {
+        self.archive.close();
+        self.working.take();
         self.status.phase = SessionPhase::Closed;
         self.status.active_goal = None;
         self.status.pending_queue_len = 0;
@@ -607,6 +637,10 @@ impl Drop for WorkingMemoryGuard {
             return;
         };
         if let Ok(mut guard) = self.slot.lock() {
+            if guard.status.phase == SessionPhase::Closed {
+                return;
+            }
+            working.archive.idle();
             guard.sync_from_working(&working);
             if guard.status.phase == SessionPhase::Running {
                 guard.status.phase = SessionPhase::Idle;
@@ -623,11 +657,7 @@ fn estimate_text_tokens(text: &str) -> u64 {
 }
 
 fn bytes_to_tokens(len: usize) -> u64 {
-    if len == 0 {
-        0
-    } else {
-        (len as u64).div_ceil(3)
-    }
+    (len as u64).div_ceil(3)
 }
 
 // Inspect a fixed-size decoded prefix across Base64 line wraps, including short images

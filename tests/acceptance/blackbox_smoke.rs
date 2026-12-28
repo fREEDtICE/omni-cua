@@ -4,12 +4,19 @@
 //! `omni_cua_action`, `omni_cua_model`, `omni_cua_runtime`, `omni_cua_node_server`)
 //! or out-of-tree `#[path = ...]` / `include!(`. Always spawns real compiled workspace binaries.
 
+mod commands_e2e;
+mod completion_e2e;
 mod e2e_harness;
 #[cfg(all(target_os = "macos", feature = "live-device"))]
 mod live_macos;
+mod native_tools;
+mod number_shuffle;
+mod playbook;
+mod private_trace;
 mod safety_e2e;
 mod session_e2e;
 mod steer_e2e;
+mod user_evidence;
 
 use serde_json::Value;
 use std::io::Write;

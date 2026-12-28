@@ -1,3 +1,4 @@
+use crate::fine_diff::FineDiff;
 use crate::tile_diff::{TileDiffConfig, TileDiffGate};
 use omni_cua_failpoints::omni_fail_point_return;
 use omni_cua_protocol::{FramePacket, StreamConfig};
@@ -361,14 +362,27 @@ pub fn encode_bgra_to_jpeg(
 #[derive(Debug)]
 pub struct BgraFrameProcessor {
     stream_config: StreamConfig,
+    subscription: std::sync::Weak<crate::latest_frame::FrameStream>,
     encoding: FrameEncoding,
     gate: TileDiffGate,
+    fine: FineDiff,
     last_src_dims: Option<(u32, u32)>,
     next_seq: u64,
     dropped_static_since_emit: u64,
 }
 
 impl BgraFrameProcessor {
+    /// Bind a resident processor to the thresholds of the active device subscription.
+    pub fn for_slot(
+        slot: &crate::LatestFrameSlot,
+        cfg: StreamConfig,
+        encoding: FrameEncoding,
+    ) -> Self {
+        let mut processor = Self::with_encoding(cfg, encoding);
+        processor.subscription = Arc::downgrade(&slot.stream);
+        processor
+    }
+
     pub fn new(stream_config: StreamConfig) -> Self {
         Self::with_encoding(stream_config, FrameEncoding::Png)
     }
@@ -381,8 +395,10 @@ impl BgraFrameProcessor {
         };
         Self {
             stream_config,
+            subscription: std::sync::Weak::new(),
             encoding,
             gate: TileDiffGate::new(diff_cfg),
+            fine: FineDiff::default(),
             last_src_dims: None,
             next_seq: 0,
             dropped_static_since_emit: 0,
@@ -410,6 +426,14 @@ impl BgraFrameProcessor {
         }
 
         let diff_start = Instant::now();
+        let stream = self.subscription.upgrade();
+        let active = stream.as_ref().and_then(|s| s.active_config());
+        // A standalone zero-threshold capture can request every video sample.
+        // Task observations only advance on changes, even at zero threshold.
+        let raw = active.is_none() && self.stream_config.diff_threshold == 0.0;
+        let config = active.as_ref().unwrap_or(&self.stream_config);
+        self.gate.config.static_ratio_threshold = config.diff_threshold;
+        self.gate.config.keyframe_ratio_threshold = config.keyframe_ratio_threshold;
         let luma = downsample_bgra_to_luma(
             bgra,
             width,
@@ -429,14 +453,31 @@ impl BgraFrameProcessor {
         if injected_geom_change || dims_changed {
             self.reset_gate();
         }
-        let diff = self
+        let mut diff = self
             .gate
             .evaluate(SIGNATURE_WIDTH, SIGNATURE_HEIGHT, &luma)
             .map_err(|err| CaptureError::InvalidFrame(err.to_string()))?;
+        // Check adjacent samples, not the distance to an old emitted baseline.
+        // Keep the real delta and keyframe bit even when observing on demand.
+        if active.is_some()
+            && stream.is_some_and(|s| s.observation_due(self.gate.moved_since_previous))
+            && !diff.should_emit
+        {
+            self.gate.record_publication(false);
+            diff.should_emit = true;
+        }
+        self.fine.refine(
+            &mut diff,
+            &mut self.gate,
+            bgra,
+            width as usize,
+            height as usize,
+            bytes_per_row,
+        );
         let l1_diff_us = u64::try_from(diff_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.last_src_dims = Some((width, height));
 
-        if !diff.should_emit && !injected_geom_change && !dims_changed {
+        if !diff.should_emit && !raw {
             self.dropped_static_since_emit = self.dropped_static_since_emit.saturating_add(1);
             return Ok(None);
         }
@@ -490,11 +531,7 @@ impl BgraFrameProcessor {
     }
 
     fn reset_gate(&mut self) {
-        let diff_cfg = TileDiffConfig {
-            static_ratio_threshold: self.stream_config.diff_threshold,
-            keyframe_ratio_threshold: self.stream_config.keyframe_ratio_threshold,
-            ..TileDiffConfig::default()
-        };
-        self.gate = TileDiffGate::new(diff_cfg);
+        self.gate = TileDiffGate::new(self.gate.config.clone());
+        self.fine = FineDiff::default();
     }
 }

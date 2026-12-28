@@ -258,7 +258,7 @@ async fn blackbox_e2e_mid_task_steer_amend_and_preempt_reset() {
 /// Non-disruptive `add_subgoal` + `enqueue` over HTTP during an active remote atom batch:
 /// - Verifies active atom batch is NOT interrupted (0 `/stop` calls during active execution);
 /// - Verifies `GET /v1/sessions/{id}/status` tracks `pending_queue_len == 1`;
-/// - Verifies Turn 1 completes -> Turn 2 handles `user_subgoal` -> Turn 3 relays into
+/// - Verifies Turn 2 confirms -> Turn 3 handles `user_subgoal` -> Turn 4 relays into
 ///   `enqueue`d Task B in `continue` mode -> final `/status` shows `completed_tasks == 2` and
 ///   `pending_queue_len == 0`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -285,9 +285,10 @@ async fn blackbox_e2e_non_disruptive_add_subgoal_and_enqueue_relay() {
                         r#"{"op":"pointer_move","x":300,"y":200}
 {"done":true,"summary":"task A primary done"}"#
                     }
-                    // Turn 2: completes the AddSubgoal added during Turn 1.
-                    2 => r#"{"done":true,"summary":"subgoal also done"}"#,
-                    // Turn 3: completes the Enqueued Task B.
+                    2 => r#"{"done":true,"summary":"task A primary done"}"#,
+                    // Turn 3 completes the AddSubgoal after primary observation.
+                    3 => r#"{"done":true,"summary":"subgoal also done"}"#,
+                    // Turn 4 completes the Enqueued Task B.
                     _ => r#"{"done":true,"summary":"task B queued done"}"#,
                 };
                 let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
@@ -360,7 +361,7 @@ async fn blackbox_e2e_non_disruptive_add_subgoal_and_enqueue_relay() {
     assert_eq!(live_status["phase"], "running");
     assert_eq!(live_status["pending_queue_len"], 1);
 
-    // Release remote atom batch so Turn 1 -> Turn 2 (subgoal) -> Turn 3 (enqueued Task B) run.
+    // Release remote atom batch so Turn 2 (confirmation) -> Turn 3 (subgoal) -> Turn 4 (enqueued Task B) run.
     dev.atom_release.notify_waiters();
 
     let sse_text = sse_handle.await.unwrap();
@@ -385,10 +386,11 @@ async fn blackbox_e2e_non_disruptive_add_subgoal_and_enqueue_relay() {
     let bodies = seen.lock().unwrap();
     assert_eq!(
         bodies.len(),
-        3,
-        "expected 3 turns: primary, subgoal, queued"
+        4,
+        "primary action, confirmation, subgoal, queued"
     );
-    let t2_texts = message_texts(&bodies[1]);
+    assert!(bodies[1].to_string().contains("post_action_observation"));
+    let t2_texts = message_texts(&bodies[2]);
     assert!(
         t2_texts
             .iter()
@@ -399,7 +401,7 @@ async fn blackbox_e2e_non_disruptive_add_subgoal_and_enqueue_relay() {
             .iter()
             .any(|t| t.contains("user_subgoal: Also check export toggle"))
     );
-    let t3_texts = message_texts(&bodies[2]);
+    let t3_texts = message_texts(&bodies[3]);
     assert!(
         t3_texts
             .iter()

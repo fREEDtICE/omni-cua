@@ -1,3 +1,4 @@
+use crate::frame_wait::wait_disconnected;
 use async_trait::async_trait;
 use omni_cua_action::{ActionDriver, ActionExecError, BatchRunner, SystemScanner};
 use omni_cua_capture::{
@@ -26,6 +27,18 @@ pub enum DeviceNodeError {
         code: AtomErrorCode,
         message: String,
     },
+}
+
+pub(crate) fn validate_frame_thresholds(cfg: &StreamConfig) -> Result<(), DeviceNodeError> {
+    if !(0.0..=1.0).contains(&cfg.diff_threshold)
+        || !(0.0..=1.0).contains(&cfg.keyframe_ratio_threshold)
+    {
+        return Err(DeviceNodeError::Disconnected {
+            code: AtomErrorCode::InternalError,
+            message: "frame change and keyframe thresholds must be finite ratios in [0, 1]".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Unique narrow boundary decoupling `DeviceRuntime` from `SessionBrain`
@@ -109,6 +122,7 @@ pub trait LocalDisplayController: Send + Sync {
 /// and `BatchRunner`.
 pub struct LocalDeviceNode<S, D> {
     frame_rx: FrameReceiver,
+    subscription: Arc<omni_cua_capture::latest_frame::FrameSubscription>,
     image_reader: LatestFrameImageReader,
     scanner: Arc<S>,
     runner: BatchRunner<D>,
@@ -133,6 +147,7 @@ impl<S: SystemScanner, D: ActionDriver + 'static> LocalDeviceNode<S, D> {
         (
             Self {
                 frame_rx: rx,
+                subscription: slot.subscription(),
                 image_reader,
                 scanner,
                 runner: BatchRunner::new(driver),
@@ -179,8 +194,9 @@ impl<S: SystemScanner, D: ActionDriver + 'static> LocalDeviceNode<S, D> {
 
 #[async_trait]
 impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode<S, D> {
-    async fn subscribe_frames(&self, _cfg: StreamConfig) -> Result<FrameReceiver, DeviceNodeError> {
-        Ok(self.frame_rx.clone())
+    async fn subscribe_frames(&self, cfg: StreamConfig) -> Result<FrameReceiver, DeviceNodeError> {
+        validate_frame_thresholds(&cfg)?;
+        Ok(self.subscription.subscribe(cfg, &self.frame_rx).await)
     }
 
     async fn latest_frame_image(&self, frame_seq: u64) -> Option<EncodedFrameImage> {
@@ -205,10 +221,30 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
 
     async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let _read = self.display_rw.read().await;
-        self.runner
-            .execute_batch(&batch)
-            .await
-            .map_err(DeviceNodeError::from)
+        let subscribed = self.subscription.has_subscribed();
+        let result = if subscribed {
+            self.runner
+                .execute_until(&batch, || wait_disconnected(&self.frame_rx))
+                .await
+        } else {
+            self.runner.execute_batch(&batch).await
+        };
+        // A synchronous final atom can itself coincide with loss of capture.
+        if subscribed && self.frame_rx.has_changed().is_err() {
+            self.runner.emergency_stop().await;
+            return Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: "video stream disconnected during atom execution".into(),
+            });
+        }
+        let receipts = result?;
+        if batch
+            .iter()
+            .any(|op| !crate::task_context::is_read_only_atom(op))
+        {
+            self.subscription.request_observation();
+        }
+        Ok(receipts)
     }
 
     async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {

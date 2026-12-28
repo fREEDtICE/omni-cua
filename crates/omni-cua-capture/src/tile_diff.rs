@@ -5,6 +5,20 @@ use thiserror::Error;
 /// Default L1 perceptual tile grid (`16 × 10 = 160` tiles, `docs/01-architecture-design.md` §3.1).
 pub const TILE_COLS: usize = 16;
 pub const TILE_ROWS: usize = 10;
+pub(crate) const SMALL_CONTROL_MAX_THRESHOLD: f32 = 0.005;
+
+/// Shared by the device and Runtime so an undeliverable local change cannot
+/// replace the last visible reference. One luma cell per 4×4 tile suffices.
+pub fn has_visual_change(changed_ratio: f32, dirty_rects: &[RectNorm], threshold: f32) -> bool {
+    if changed_ratio > 0.0 && changed_ratio > threshold {
+        return true;
+    }
+    let area: f32 = dirty_rects.iter().map(|r| r.width * r.height).sum();
+    threshold <= SMALL_CONTROL_MAX_THRESHOLD
+        && area > 0.0
+        && changed_ratio > 0.0
+        && changed_ratio / area >= 1.0 / 16.0
+}
 
 /// Errors emitted when an invalid grayscale signature buffer is fed to [`TileDiffGate`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -60,16 +74,37 @@ pub struct TileDiffOutput {
 /// (frame-to-frame quiescence for `ui_settled`).
 #[derive(Debug, Clone)]
 pub struct TileDiffGate {
-    config: TileDiffConfig,
+    pub(crate) config: TileDiffConfig,
     prev_width: usize,
     prev_height: usize,
     reference_luma: Vec<u8>,
     prev_frame_luma: Vec<u8>,
+    /// Even one newly moving cell can restart a bounded RGB check after a quiet interval.
+    pub(crate) moved_since_previous: bool,
     saw_motion: bool,
     quiet_streak: u32,
 }
 
 impl TileDiffGate {
+    /// Both coarse and RGB candidates must be deliverable under the active task's policy.
+    pub(crate) fn commit(&mut self, diff: &mut TileDiffOutput, moving: bool) -> bool {
+        let threshold = self.config.static_ratio_threshold;
+        diff.is_keyframe = diff.changed_ratio > self.config.keyframe_ratio_threshold;
+        if !diff.is_keyframe && !has_visual_change(diff.changed_ratio, &diff.dirty_rects, threshold)
+        {
+            return false;
+        }
+        diff.should_emit = true;
+        self.record_publication(moving);
+        true
+    }
+
+    pub(crate) fn record_publication(&mut self, moving: bool) {
+        self.reference_luma.copy_from_slice(&self.prev_frame_luma);
+        self.saw_motion = moving;
+        self.quiet_streak = 0;
+    }
+
     pub fn new(config: TileDiffConfig) -> Self {
         Self {
             config,
@@ -77,6 +112,7 @@ impl TileDiffGate {
             prev_height: 0,
             reference_luma: Vec::new(),
             prev_frame_luma: Vec::new(),
+            moved_since_previous: false,
             saw_motion: false,
             quiet_streak: 0,
         }
@@ -110,6 +146,7 @@ impl TileDiffGate {
             self.prev_height = height;
             self.reference_luma = luma.to_vec();
             self.prev_frame_luma = luma.to_vec();
+            self.moved_since_previous = false;
             self.saw_motion = geometry_changed;
             self.quiet_streak = 0;
             let full = RectNorm::new(0.0, 0.0, 1.0, 1.0).ok();
@@ -151,6 +188,7 @@ impl TileDiffGate {
         }
 
         self.prev_frame_luma.copy_from_slice(luma);
+        self.moved_since_previous = total_changed_vs_prev != 0;
 
         let changed_ratio = (total_changed_vs_ref as f32 / expected as f32).clamp(0.0, 1.0);
         let frame_motion_ratio = (total_changed_vs_prev as f32 / expected as f32).clamp(0.0, 1.0);
@@ -159,38 +197,50 @@ impl TileDiffGate {
             .zip(tile_total.iter())
             .filter_map(|(&c, &t)| (t > 0).then_some(c as f32 / t as f32))
             .fold(0.0f32, f32::max);
-        let strong_local_tile = self.config.static_ratio_threshold <= 0.005
+        let strong_local_tile = self.config.static_ratio_threshold <= SMALL_CONTROL_MAX_THRESHOLD
             && max_tile_fraction >= 0.125
             && total_changed_vs_ref >= 2;
 
-        if changed_ratio < self.config.static_ratio_threshold && !strong_local_tile {
-            // Do NOT overwrite `reference_luma` here so slow gradual UI fade-ins accumulate
-            // against the last frame the model actually saw.
-            let mut ui_settled = false;
-            if self.saw_motion && frame_motion_ratio < self.config.static_ratio_threshold {
-                self.quiet_streak = self.quiet_streak.saturating_add(1);
-                if self.quiet_streak >= self.config.settle_quiet_frames.max(1) {
-                    ui_settled = true;
-                    self.saw_motion = false;
-                    self.quiet_streak = 0;
-                }
-            } else if self.saw_motion {
+        let mut diff = TileDiffOutput {
+            should_emit: false,
+            is_keyframe: false,
+            changed_ratio,
+            dirty_rects: Vec::new(),
+            ui_settled: false,
+        };
+        if total_changed_vs_ref > 0
+            && (changed_ratio >= self.config.static_ratio_threshold || strong_local_tile)
+        {
+            diff.dirty_rects = self.dirty_rects(&tile_changed, &tile_total, cols, rows);
+            if self.commit(&mut diff, true) {
+                return Ok(diff);
+            }
+            diff.dirty_rects.clear();
+        }
+        // Keep accumulating against the last published frame until the next commit.
+        if self.saw_motion
+            && (!self.moved_since_previous
+                || frame_motion_ratio < self.config.static_ratio_threshold)
+        {
+            self.quiet_streak = self.quiet_streak.saturating_add(1);
+            if self.quiet_streak >= self.config.settle_quiet_frames.max(1) {
+                diff.ui_settled = true;
+                self.saw_motion = false;
                 self.quiet_streak = 0;
             }
-            return Ok(TileDiffOutput {
-                should_emit: false,
-                is_keyframe: false,
-                changed_ratio,
-                dirty_rects: Vec::new(),
-                ui_settled,
-            });
+        } else if self.saw_motion {
+            self.quiet_streak = 0;
         }
+        Ok(diff)
+    }
 
-        // Frame crosses emit threshold -> commit new emitted reference frame.
-        self.reference_luma.copy_from_slice(luma);
-        self.saw_motion = true;
-        self.quiet_streak = 0;
-
+    fn dirty_rects(
+        &self,
+        tile_changed: &[usize],
+        tile_total: &[usize],
+        cols: usize,
+        rows: usize,
+    ) -> Vec<RectNorm> {
         let mut dirty_grid = vec![false; cols * rows];
         let mut any_dirty = false;
         for i in 0..(cols * rows) {
@@ -221,18 +271,15 @@ impl TileDiffGate {
             dirty_rects.push(full);
         }
 
-        let is_keyframe = changed_ratio > self.config.keyframe_ratio_threshold;
-        Ok(TileDiffOutput {
-            should_emit: true,
-            is_keyframe,
-            changed_ratio,
-            dirty_rects,
-            ui_settled: false,
-        })
+        dirty_rects
     }
 }
 
-fn extract_connected_rects(dirty_grid: &[bool], cols: usize, rows: usize) -> Vec<RectNorm> {
+pub(crate) fn extract_connected_rects(
+    dirty_grid: &[bool],
+    cols: usize,
+    rows: usize,
+) -> Vec<RectNorm> {
     let mut visited = vec![false; cols * rows];
     let mut rects = Vec::new();
     let mut queue = VecDeque::new();

@@ -2,6 +2,47 @@
 /// prefixes (respecting left token boundaries so benign identifiers like `task-manager` or
 /// `desk-dive` are never corrupted).
 pub fn redact_secrets(input: &str, exact_secrets: &[&str]) -> String {
+    // Nested JSON, including action text and upstream error snippets, can encode
+    // any ASCII byte of an API token. Withhold the whole field when offsets differ.
+    if input.contains('\\') {
+        let mut decoded = input.to_owned();
+        for _ in 0..8 {
+            let next = unescape_layer(&decoded);
+            if next == decoded {
+                break;
+            }
+            if redact_plain(&next, exact_secrets) != next {
+                return "[REDACTED]".into();
+            }
+            decoded = next;
+        }
+    }
+    redact_plain(input, exact_secrets)
+}
+
+fn unescape_layer(mut text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    while let Some((before, after)) = text.split_once('\\') {
+        out.push_str(before);
+        if let Some(code) = after.strip_prefix('u').and_then(|s| s.get(..4))
+            && let Ok(v) = u32::from_str_radix(code, 16)
+            && let Some(c) = char::from_u32(v)
+        {
+            out.push(c);
+            text = &after[5..];
+        } else if after.starts_with(['\\', '/', '"']) {
+            out.push_str(&after[..1]);
+            text = &after[1..];
+        } else {
+            out.push('\\');
+            text = after;
+        }
+    }
+    out.push_str(text);
+    out
+}
+
+fn redact_plain(input: &str, exact_secrets: &[&str]) -> String {
     let mut out = input.to_string();
     let mut sorted_secrets: Vec<&str> = exact_secrets
         .iter()

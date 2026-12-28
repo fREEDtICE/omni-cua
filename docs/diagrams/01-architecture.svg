@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1188" style="width:100%;height:auto;display:block" viewBox="0 0 1680 1188" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" xml:lang="zh-CN" role="img" aria-labelledby="title desc">
+<title id="title">omni-cua · 系统架构与调用入口</title>
+<desc id="desc">SessionBrain 为每个会话绑定一个模型和一个设备。托管任务由模型逐轮决策，直调跳过模型，两条路径通过同一个 DeviceNode 操作设备。</desc>
+<g id="s1-architecture">
+<rect x="0" y="0" width="1680" height="1188" rx="0" fill="#F7F9FC" stroke="none" stroke-width="1.5"/>
+<g id="s1-heading">
+<path d="M61 41H73L84 29H98 M73 41L84 53H98" fill="none" stroke="#1B58CC" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="61" cy="41" r="4.5" fill="#1B58CC" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="29" r="4.5" fill="#6741B6" stroke="none" stroke-width="1"/>
+<circle cx="98" cy="53" r="4.5" fill="#007965" stroke="none" stroke-width="1"/>
+<text x="114" y="49" font-size="26" fill="#102941" font-weight="720" text-anchor="start">omni-cua</text>
+<path d="M248 28v26" fill="none" stroke="#C8D6E3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="267" y="48" font-size="19" fill="#50677E" font-weight="500" text-anchor="start">运行时调用图谱</text>
+<a href="01-architecture.svg">
+<text x="835" y="47" font-size="16" fill="#1B58CC" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">01</text>
+<text x="865" y="48" font-size="18" fill="#1B58CC" font-weight="700" text-anchor="start">系统架构</text>
+</a>
+<rect x="835" y="60" width="103" height="3" rx="1.5" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<a href="02-sequence.svg">
+<text x="996" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">02</text>
+<text x="1026" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">任务时序</text>
+</a>
+<a href="03-model.svg">
+<text x="1157" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">03</text>
+<text x="1187" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">模型调用</text>
+</a>
+<a href="04-device.svg">
+<text x="1318" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">04</text>
+<text x="1348" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">设备链路</text>
+</a>
+<a href="05-termination.svg">
+<text x="1479" y="47" font-size="16" fill="#50677E" font-weight="600" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">05</text>
+<text x="1509" y="48" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">终态与控制</text>
+</a>
+<text x="58" y="105" font-size="39" fill="#102941" font-weight="720" text-anchor="start">系统架构与调用入口</text>
+<text x="60" y="143" font-size="21" fill="#344E67" font-weight="400" text-anchor="start">SessionBrain 为每个会话绑定一个模型和一个设备。托管任务由模型逐轮决策，直调跳过模型，两条路径通过同一个 DeviceNode 操作设备。</text>
+</g>
+<g id="s1-entrypoints">
+<rect x="60" y="176" width="344" height="128" rx="14" fill="#FFFFFF" stroke="#C8D6E3" stroke-width="1.5"/>
+<g transform="translate(81 196) scale(1.0833)">
+<path d="M4 3H20Q22 3 22 5V19Q22 21 20 21H4Q2 21 2 19V5Q2 3 4 3 M2 8H22 M6 5.5h.2 M9 5.5h.2 M7 12l-2 2.5L7 17 M17 12l2 2.5L17 17 M13 11l-2 7" fill="none" stroke="#1B58CC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="120" y="218" font-size="23" fill="#102941" font-weight="650" text-anchor="start">HTTP  /  SSE</text>
+<text x="81" y="254" font-size="17.5" fill="#1B58CC" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">POST /v1/sessions</text>
+<text x="81" y="284" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">POST /v1/sessions/{id}/tasks → SSE</text>
+<rect x="420" y="176" width="334" height="128" rx="14" fill="#FFFFFF" stroke="#C8D6E3" stroke-width="1.5"/>
+<g transform="translate(441 196) scale(1.0833)">
+<path d="M8 3H4V21H8 M16 3H20V21H16 M7 12H17 M14 9L17 12L14 15" fill="none" stroke="#1B58CC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="480" y="218" font-size="23" fill="#102941" font-weight="650" text-anchor="start">MCP  /  stdio</text>
+<text x="441" y="254" font-size="17.5" fill="#1B58CC" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">create_session  →  run_task</text>
+<text x="441" y="284" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">汇总返回 events 和 terminal_event</text>
+<rect x="770" y="176" width="326" height="128" rx="14" fill="#FFFFFF" stroke="#C8D6E3" stroke-width="1.5"/>
+<g transform="translate(791 196) scale(1.0833)">
+<path d="M7 5L1 12L7 19 M17 5L23 12L17 19 M14 3L10 21" fill="none" stroke="#1B58CC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="830" y="218" font-size="23" fill="#102941" font-weight="650" text-anchor="start">Rust SDK</text>
+<text x="791" y="254" font-size="17.5" fill="#1B58CC" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">SessionBrain::run_task</text>
+<text x="791" y="284" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">调用方提供事件通道和取消信号</text>
+<rect x="1112" y="176" width="508" height="128" rx="14" fill="#FFFFFF" stroke="#C8D6E3" stroke-width="1.5"/>
+<g transform="translate(1133 196) scale(1.0833)">
+<path d="M4 4H20Q22 4 22 6V18Q22 20 20 20H4Q2 20 2 18V6Q2 4 4 4 M6 9L9 12L6 15 M12 15H17" fill="none" stroke="#1B58CC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="1172" y="218" font-size="23" fill="#102941" font-weight="650" text-anchor="start">CLI  /  直调</text>
+<text x="1133" y="254" font-size="17.5" fill="#1B58CC" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">--session ID  →  commands::submit</text>
+<text x="1133" y="284" font-size="18" fill="#50677E" font-weight="400" text-anchor="start">请求已有 HTTP 会话。--emit 只输出计划</text>
+<path d="M232 305 L232 339" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M232,348 L226.17,337 L237.83,337 Z"/>
+<path d="M587 305 L587 339" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M587,348 L581.17,337 L592.83,337 Z"/>
+<path d="M933 305 L933 339" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M933,348 L927.17,337 L938.83,337 Z"/>
+<path d="M1146 305 L1146 383 L1106 383" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M1097,383 L1108,377.17 L1108,388.83 Z"/>
+</g>
+<g id="s1-session-brain">
+<rect x="60" y="350" width="1036" height="330" rx="18" fill="#FFFFFF" stroke="#9EBDF3" stroke-width="2"/>
+<g transform="translate(86 372) scale(1.3333)">
+<path d="M4 10A8 8 0 0 1 18 6L20 9 M20 4V9H15 M20 14A8 8 0 0 1 6 18L4 15 M4 20V15H9" fill="none" stroke="#1B58CC" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="132" y="398" font-size="29" fill="#102941" font-weight="700" text-anchor="start">SessionBrain</text>
+<text x="343" y="397" font-size="22" fill="#1B58CC" font-weight="600" text-anchor="start">会话调度</text>
+<text x="1068" y="396" font-size="19" fill="#50677E" font-weight="500" text-anchor="end">每个会话同时只接受一个托管任务或直接写入批次</text>
+<rect x="84" y="425" width="395" height="160" rx="12" fill="#EAF1FF" stroke="none" stroke-width="1.5"/>
+<text x="105" y="458" font-size="22" fill="#102941" font-weight="650" text-anchor="start">会话状态与控制</text>
+<text x="105" y="494" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">SessionMemory 保存上下文及历史</text>
+<text x="105" y="525" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">SteerHub 处理改向、子目标与排队</text>
+<text x="105" y="556" font-size="18.5" fill="#344E67" font-weight="400" text-anchor="start">/status 查询状态，/stop 取消并急停</text>
+<path d="M480 496 LNaN NaN" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M525,#1B58CC LNaN,NaN LNaN,NaN Z"/>
+<path d="M525 533 LNaN NaN" fill="none" stroke="true" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="true" d="M480,#007965 LNaN,NaN LNaN,NaN Z"/>
+<rect x="526" y="425" width="545" height="160" rx="12" fill="#14365D" stroke="none" stroke-width="1.5"/>
+<text x="548" y="458" font-size="23" fill="#FFFFFF" font-weight="650" text-anchor="start">托管任务</text>
+<text x="1048" y="457" font-size="18" fill="#AACDFF" font-weight="500" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">run_task_loop</text>
+<text x="548" y="494" font-size="19" fill="#F2F7FF" font-weight="400" text-anchor="start">初始化设备与首帧，组装模型请求</text>
+<text x="548" y="525" font-size="19" fill="#F2F7FF" font-weight="400" text-anchor="start">解析模型事件，执行动作批次，再观察界面</text>
+<text x="548" y="556" font-size="19" fill="#F2F7FF" font-weight="400" text-anchor="start">把画面和回执送回模型，核验完成申请</text>
+<path d="M84 603H1071" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="87" y="630" width="5" height="21" rx="2" fill="#1B58CC" stroke="none" stroke-width="1.5"/>
+<text x="104" y="647" font-size="21" fill="#1B58CC" font-weight="650" text-anchor="start">直调路径</text>
+<text x="222" y="647" font-size="19" fill="#344E67" font-weight="400" text-anchor="start">/scan、/displays 等查询直接读设备</text>
+<text x="601" y="647" font-size="19" fill="#344E67" font-weight="400" text-anchor="start">/atoms 与 MCP execute_atoms 直接执行批次</text>
+</g>
+<g id="s1-transport">
+<rect x="1240" y="350" width="380" height="330" rx="18" fill="#FFFFFF" stroke="#C3B4EF" stroke-width="2"/>
+<g transform="translate(1264 373) scale(1.2500)">
+<path d="M12 2L22 7.5V16.5L12 22L2 16.5V7.5Z M2 7.5L12 13L22 7.5 M12 22V13 M7 5L17 10.3" fill="none" stroke="#6741B6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="1305" y="398" font-size="25" fill="#102941" font-weight="700" text-anchor="start">ModelTransport</text>
+<text x="1264" y="439" font-size="18.6" fill="#6741B6" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">OpenAiCompatibleTransport</text>
+<text x="1264" y="472" font-size="18" fill="#344E67" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">POST …/chat/completions</text>
+<path d="M1264 496H1596" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1264" y="532" font-size="19" fill="#344E67" font-weight="400" text-anchor="start">DeepSeek、Qwen 或自定义端点</text>
+<text x="1264" y="566" font-size="19" fill="#344E67" font-weight="400" text-anchor="start">流式 SSE 或完整 JSON 响应</text>
+<rect x="1264" y="591" width="332" height="63" rx="9" fill="#F1EDFE" stroke="none" stroke-width="1.5"/>
+<text x="1430" y="617" font-size="18" fill="#6741B6" font-weight="600" text-anchor="middle">JSON  /  Native Tools  /  Playbook</text>
+<text x="1430" y="641" font-size="17.5" fill="#6741B6" font-weight="500" text-anchor="middle">按会话配置选择一种协议</text>
+<path d="M1097 474 L1230 474" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#6741B6" d="M1239,474 L1228,479.83 L1228,468.17 Z"/>
+<text x="1168" y="460" font-size="18" fill="#6741B6" font-weight="550" text-anchor="middle">请求与图像</text>
+<path d="M1239 558 L1106 558" fill="none" stroke="#6741B6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#6741B6" d="M1097,558 L1108,552.17 L1108,563.83 Z"/>
+<text x="1168" y="544" font-size="18" fill="#6741B6" font-weight="550" text-anchor="middle">ModelEvent</text>
+</g>
+<g id="s1-boundary">
+<path d="M163 681 L163 737" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M163,746 L157.17,735 L168.83,735 Z"/>
+<text x="181" y="721" font-size="19" fill="#1B58CC" font-weight="550" text-anchor="start">扫描 / 订阅帧流</text>
+<path d="M448 681 L448 737" fill="none" stroke="#A54A0B" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#A54A0B" d="M448,746 L442.17,735 L453.83,735 Z"/>
+<text x="466" y="721" font-size="19" fill="#A54A0B" font-weight="550" text-anchor="start">批量执行 / 急停</text>
+<path d="M773 746 L773 690" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M773,681 L778.83,692 L767.17,692 Z"/>
+<text x="790" y="721" font-size="19" fill="#007965" font-weight="550" text-anchor="start">设备状态 / 帧 / 回执</text>
+<rect x="60" y="748" width="1560" height="85" rx="14" fill="#102941" stroke="none" stroke-width="1.5"/>
+<g transform="translate(88 774) scale(1.3333)">
+<path d="M4 8V4H20V8 M12 4V18 M2 10H6V14H2Z M18 10H22V14H18Z M10 18H14V22H10Z" fill="none" stroke="#7AE0CE" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="134" y="801" font-size="29" fill="#FFFFFF" font-weight="680" text-anchor="start">DeviceNode</text>
+<text x="339" y="800" font-size="21" fill="#8DE8D5" font-weight="600" text-anchor="start">设备接口</text>
+<path d="M460 770v40" fill="none" stroke="#48647F" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="497" y="799" font-size="18.6" fill="#EFF6FF" font-weight="500" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">scan   ·   subscribe_frames   ·   latest_frame_image   ·   execute_atoms   ·   emergency_stop</text>
+<path d="M268 834 L268 880" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M268,889 L262.17,878 L273.83,878 Z"/>
+<path d="M299 889 L299 843" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M299,834 L304.83,845 L293.17,845 Z"/>
+<text x="433" y="868" font-size="18" fill="#007965" font-weight="600" text-anchor="middle">endpoint</text>
+<path d="M1073 834 L1073 880" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#007965" d="M1073,889 L1067.17,878 L1078.83,878 Z"/>
+<path d="M1104 889 L1104 843" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M1104,834 L1109.83,845 L1098.17,845 Z"/>
+<text x="1257" y="868" font-size="18" fill="#007965" font-weight="600" text-anchor="middle">remote_node_url</text>
+<path d="M1160 715 L1205 715" fill="none" stroke="#1B58CC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path fill="#1B58CC" d="M1214,715 L1203,720.83 L1203,709.17 Z"/>
+<text x="1228" y="721" font-size="18" fill="#50677E" font-weight="500" text-anchor="start">调用</text>
+<path d="M1315 715 L1360 715" fill="none" stroke="#007965" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 7"/>
+<path fill="#007965" d="M1369,715 L1358,720.83 L1358,709.17 Z"/>
+<text x="1383" y="721" font-size="18" fill="#50677E" font-weight="500" text-anchor="start">返回数据</text>
+</g>
+<g id="s1-deployment">
+<rect x="60" y="890" width="731" height="143" rx="14" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<g transform="translate(84 910) scale(1.1667)">
+<path d="M4 3H20Q22 3 22 5V15Q22 17 20 17H4Q2 17 2 15V5Q2 3 4 3 M12 17V21 M7 21H17" fill="none" stroke="#007965" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="126" y="934" font-size="25" fill="#102941" font-weight="650" text-anchor="start">LocalDeviceNode</text>
+<text x="84" y="974" font-size="18.7" fill="#344E67" font-weight="400" text-anchor="start">本地进程内调用。LatestFrameSlot 提供画面，SystemScanner 扫描环境。</text>
+<text x="84" y="1006" font-size="18.7" fill="#344E67" font-weight="400" text-anchor="start">BatchRunner 按序执行原子操作，驱动把输入发送给操作系统。</text>
+<rect x="811" y="890" width="809" height="143" rx="14" fill="#FFFFFF" stroke="#9CD6CB" stroke-width="1.5"/>
+<g transform="translate(835 910) scale(1.1667)">
+<path d="M2 3H22V10H2Z M2 14H22V21H2Z M6 6.5h.1 M6 17.5h.1 M15 6.5h3 M15 17.5h3" fill="none" stroke="#007965" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="877" y="934" font-size="25" fill="#102941" font-weight="650" text-anchor="start">RemoteDeviceNode</text>
+<text x="835" y="974" font-size="18.7" fill="#344E67" font-weight="400" text-anchor="start">HTTP 调用节点服务 /node/v1/sessions/{id}，远端持有真实设备。</text>
+<text x="835" y="1006" font-size="18.7" fill="#344E67" font-weight="400" text-anchor="start">/atoms 整批下发，/frames 通过 SSE 回传帧和可选图像。模型留在调度端。</text>
+<rect x="60" y="1053" width="1560" height="55" rx="10" fill="#E1F5F0" stroke="none" stroke-width="1.5"/>
+<text x="84" y="1088" font-size="19" fill="#007965" font-weight="700" text-anchor="start">当前原生实现</text>
+<text x="237" y="1088" font-size="19" fill="#344E67" font-weight="450" text-anchor="start">内置设备工厂接通 macOS 桌面。Windows、Linux、Android 和 iOS 仍属设计范围，当前工厂返回 UnsupportedOnPlatform。</text>
+</g>
+<g id="s1-sources">
+<path d="M60 1128H1620" fill="none" stroke="#C8D6E3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="60" y="1162" font-size="16" fill="#50677E" font-weight="600" text-anchor="start">源码</text>
+<text x="119" y="1162" font-size="15" fill="#50677E" font-weight="400" text-anchor="start" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">crates/omni-cua-runtime/src/{http_server,mcp_server,command_cli,session_brain,device_node,remote_node}.rs · crates/omni-cua-node-server/src/lib.rs</text>
+<text x="1620" y="1162" font-size="17" fill="#102941" font-weight="600" text-anchor="end" font-family="Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace">01  /  05</text>
+</g>
+</g>
+</svg>
