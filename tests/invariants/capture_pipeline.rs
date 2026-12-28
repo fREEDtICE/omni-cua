@@ -49,7 +49,12 @@ fn decode_png_rgb(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().expect("valid PNG header");
-    let mut out = vec![0u8; reader.output_buffer_size()];
+    let mut out = vec![
+        0u8;
+        reader
+            .output_buffer_size()
+            .expect("PNG output size must fit in memory")
+    ];
     let info = reader.next_frame(&mut out).expect("valid PNG frame");
     assert_eq!(info.color_type, png::ColorType::Rgb);
     out.truncate(info.buffer_size());

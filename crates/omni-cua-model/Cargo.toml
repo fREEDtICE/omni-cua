@@ -18,10 +18,12 @@ futures-util = { workspace = true }
 omni-cua-failpoints = { workspace = true }
 omni-cua-protocol = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+webpki-roots = { workspace = true }
 
 [lints]
 workspace = true

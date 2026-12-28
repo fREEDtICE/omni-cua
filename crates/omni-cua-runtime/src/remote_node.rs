@@ -203,7 +203,11 @@ impl RemoteDeviceNode {
             })?;
         // Never set a global body timeout on `client` because SSE `/frames` is long-lived;
         // every unary control request sets its own per-request timeout instead.
-        let client = reqwest::Client::builder()
+        let client = omni_cua_model::http_transport::webpki_client_builder()
+            .map_err(|err| DeviceFactoryError::Unavailable {
+                code: AtomErrorCode::InternalError,
+                message: format!("failed configuring remote node TLS: {err}"),
+            })?
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .map_err(|err| DeviceFactoryError::Unavailable {

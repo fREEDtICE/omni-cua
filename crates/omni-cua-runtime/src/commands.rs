@@ -376,7 +376,8 @@ pub async fn submit(server: &str, session: &str, plan: CommandPlan) -> Result<Va
         resource.set_path(&format!("/v1/sessions/{session}/{path}"));
         resource
     };
-    let client = reqwest::Client::builder()
+    let client = omni_cua_model::http_transport::webpki_client_builder()
+        .map_err(|_| "cannot initialize client")?
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(COMMAND_TIMEOUT)

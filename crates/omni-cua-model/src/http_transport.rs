@@ -17,6 +17,22 @@ use tokio::sync::mpsc;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS);
 const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(MAX_REQUEST_TIMEOUT_SECS);
 
+/// Preserve the bundled WebPKI trust anchors (including their name constraints)
+/// for both model requests and remote device sessions across reqwest upgrades.
+pub fn webpki_client_builder() -> Result<reqwest::ClientBuilder, rustls::Error> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| rustls::crypto::aws_lc_rs::default_provider().into());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls))
+}
+
 #[derive(Debug, Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
@@ -143,9 +159,14 @@ pub struct OpenAiCompatibleTransport {
 impl OpenAiCompatibleTransport {
     pub fn new(config: ModelConfig) -> Result<Self, ModelTransportError> {
         validate_model_config(&config)?;
-        let client = reqwest::Client::builder().build().map_err(|err| {
-            ModelTransportError::InvalidConfig(format!("failed creating HTTP client: {err}"))
-        })?;
+        let client = webpki_client_builder()
+            .map_err(|err| {
+                ModelTransportError::InvalidConfig(format!("failed configuring TLS: {err}"))
+            })?
+            .build()
+            .map_err(|err| {
+                ModelTransportError::InvalidConfig(format!("failed creating HTTP client: {err}"))
+            })?;
         let trimmed = config.base_url.trim_end_matches('/');
         let endpoint_url = if trimmed.ends_with("/chat/completions") {
             trimmed.to_string()

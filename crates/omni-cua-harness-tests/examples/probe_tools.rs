@@ -325,7 +325,8 @@ async fn main() -> Result<()> {
     let dir = Path::new("runs").join(format!("probe-{provider}-{n}"));
     fs::create_dir_all(&dir).map_err(|_| "create trace root")?;
     println!("trace {}", dir.display());
-    let client = Client::builder()
+    let client = omni_cua_model::http_transport::webpki_client_builder()
+        .map_err(|_| "client error")?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
