@@ -60,12 +60,8 @@ def git_changed_files(base_ref: str | None) -> list[str]:
     )
     changed: set[str] = set()
     for cmd in cmds:
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                s = line.strip()
-                if s:
-                    changed.add(s)
+        proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
+        changed.update(line.strip() for line in proc.stdout.splitlines() if line.strip())
     return sorted(changed)
 
 

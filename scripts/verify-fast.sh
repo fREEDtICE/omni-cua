@@ -8,19 +8,17 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PA
 export RUSTFLAGS="-D warnings"
 export RUSTDOCFLAGS="-D warnings"
 
-BASE_REF="${1:-}"
-if [[ -z "$BASE_REF" ]] && git rev-parse --verify origin/main >/dev/null 2>&1; then
-  BASE_REF="origin/main"
-fi
+BASE_REF=$(bash scripts/resolve-gate-base.sh "$@")
 
 echo "=== [Fast 1/5] Formatting check ==="
 cargo fmt --all -- --check
 
 echo "=== [Fast 2/5] Dependency-graph affected crates ==="
 AFFECTED=()
+affected_crates=$(python3 scripts/affected-crates.py "$BASE_REF")
 while IFS= read -r crate; do
   [[ -n "$crate" ]] && AFFECTED+=("$crate")
-done < <(python3 scripts/affected-crates.py ${BASE_REF:+"$BASE_REF"})
+done <<< "$affected_crates"
 
 if [[ "${#AFFECTED[@]}" -gt 0 ]]; then
   echo "Affected crates: ${AFFECTED[*]}"
@@ -40,14 +38,12 @@ cargo test -p omni-cua-harness-tests --test contracts
 
 echo "=== [Fast 4/5] Architectural boundaries & unified anti-bloat guard ==="
 python3 scripts/check-arch-deps.py
-if [[ -n "$BASE_REF" ]]; then
-  python3 scripts/check-anti-bloat.py --base "$BASE_REF"
-else
-  python3 scripts/check-anti-bloat.py
-fi
+python3 scripts/check-anti-bloat.py --base "$BASE_REF"
 
 echo "=== [Fast 5/5] Anti-cheat & K0-K4 knowledge governance ==="
 bash scripts/check-anti-cheat.sh
+bash scripts/check-anti-cheat.sh "$BASE_REF"
 bash scripts/check-knowledge-layers.sh
+bash scripts/check-knowledge-layers.sh "$BASE_REF"
 
 echo "=== FAST T0/T1 VERIFICATION PASSED ==="
