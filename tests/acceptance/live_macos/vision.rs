@@ -166,7 +166,12 @@ fn screen_color(request: &Value) -> &'static str {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png))
         .read_info()
         .unwrap();
-    let mut pixels = vec![0; decoder.output_buffer_size()];
+    let mut pixels = vec![
+        0;
+        decoder
+            .output_buffer_size()
+            .expect("PNG output size must fit in memory")
+    ];
     decoder.next_frame(&mut pixels).unwrap();
     let red = pixels
         .chunks_exact(3)
