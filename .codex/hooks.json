@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'omni-cua 主 Agent：任务开始时按需查 K-Memory 和 docs/learnings/。交付或受阻收口前自动执行 .agents/skills/omni-cua-evolution-review/SKILL.md（含文档、讨论、迟到 CI）。用户明确停工、只读限制优先。独立 Reviewer、进度问答、复盘自身不递归执行。'",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

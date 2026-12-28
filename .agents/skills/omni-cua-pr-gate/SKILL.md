@@ -86,6 +86,10 @@ bash scripts/check-knowledge-layers.sh origin/main
 - **同类横扫**：修完 `BLOCK` 后用 `rg` 横扫全仓兄弟平台/驱动/枚举分支（macOS/Win/Linux/Android/iOS、DeepSeek/Qwen/BYOM、Local/Remote），重跑 `verify-all.sh` 后送复审。
 - **周期性 GC Wave（Garbage Collection）**：每完成 **3–4 个功能 Wave**（或阶段收口前）执行只读主链路穿透审计并安排 1 个 **GC Wave PR** 集中清冗余与小规模结构收敛。
 
+### 交付前复盘（主 Agent）
+
+在 Step 4 或受阻交接前执行一次 [Evolution Review](../omni-cua-evolution-review/SKILL.md)，与任务收口合并去重。只使用 Reviewer 已返回的结论，禁止把开发 Trace 传给独立 Reviewer。K4 增量与已审补丁分开，不能改变审查结论或解除停工。远端 CI 回来时只补审新增证据。安排 GC Wave 前做跨 Wave 复盘。
+
 ## Step 4: 透明边界汇报模板
 
 分三段输出（禁笼统宣称“全绿”）：
