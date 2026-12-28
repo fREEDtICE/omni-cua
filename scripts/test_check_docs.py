@@ -91,6 +91,43 @@ class DocumentationTest(unittest.TestCase):
         self.write("docs/sample.png", "")
         self.assertIn("未引用 docs/sample.png", self.scan("--review"))
 
+    def test_wrapped_inline_and_reference_destinations(self):
+        self.write("README.md", "[A](\n  docs/a.png)\n\n![B][ref]\n\n[ref]:\n  <docs/b b.png>\n")
+        out = self.scan(ok=False)
+        self.assertIn("README.md:1 目标不存在 docs/a.png", out)
+        self.assertIn("README.md:6 目标不存在 docs/b b.png", out)
+        self.write("docs/a.png", "")
+        self.write("docs/b b.png", "")
+        self.assertNotIn("未引用", self.scan("--review"))
+
+    def test_indented_examples_and_quoted_fences(self):
+        self.write("README.md", """
+    ![example](gone.svg)
+    [example](missing.md)
+
+> ```md
+> ![example](gone.svg)
+> ```
+
+> > ~~~
+> > [example](missing.md)
+> > ~~~
+""")
+        self.scan()
+
+    def test_real_links_after_quoted_and_indented_code(self):
+        self.write("README.md", "    [sample](skip)\n[real](one)\n> ```\n> [sample](skip)\n[real](two)\n")
+        out = self.scan(ok=False)
+        self.assertNotIn("skip", out)
+        self.assertIn("README.md:2 目标不存在 one", out)
+        self.assertIn("README.md:5 目标不存在 two", out)
+
+    def test_quoted_content_inside_example_does_not_close_fence(self):
+        self.write("README.md", "## Sample\n    [code](skip)\n\n~~~md\n> text\n[code](skip)\n~~~\n[real](missing)")
+        out = self.scan(ok=False)
+        self.assertNotIn("skip", out)
+        self.assertIn("README.md:8 目标不存在 missing", out)
+
     def test_empty_or_external_targets_and_examples(self):
         self.write("README.md", """
 ```md

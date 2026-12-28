@@ -15,9 +15,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 # Inline links (including linked previews), reference definitions and HTML embeds.
-DEST = r'<([^>]+)>|((?:[^()\s\\]|\\.|\([^()\n]*\))+)'
-LINK = re.compile(r'\]\(\s*(?:' + DEST + r')(?=\s|\))')
-REFERENCE = re.compile(r'^ {0,3}\[[^\]]+\]:\s*(?:' + DEST + r')')
+DEST = r'[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|((?:[^()\s\\]|\\.|\([^()\n]*\))+))'
+LINK = re.compile(r'\]\(' + DEST + r'(?=\s|\))')
+REFERENCE = re.compile(r'^ {0,3}\[(?!\^)[^\]\n]+\]:' + DEST, re.M)
 HTML_LINK = re.compile(r"""<(?:a|img|source)\b[^>]*?\s(?:href|src)\s*=\s*["']([^"']+)["']""", re.I)
 HISTORY = re.compile(r"(?m)^\s*(?:>\s*)?(?:\*\*)?(?:历史参考|历史记录（K4）|已归档|已废弃|已被取代)")
 ARCHIVE = "docs/archive/"
@@ -36,15 +36,33 @@ def files_in_git() -> set[str]:
 def prose(text):
     """Keep source positions while skipping examples and comments."""
     fence = ""
+    depth = 0
+    between_blocks = True
     comment = False
-    for number, line in enumerate(text.splitlines(), 1):
-        if fence:
-            if re.fullmatch(r" {0,3}" + fence[0] + "{%d,}" % len(fence) + r"\s*", line):
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        lines[index] = ""
+        line = line.expandtabs(4)
+        prefix = re.match(r"^(?: {0,3}> ?)*", line)[0]
+        quotes = prefix.count(">")
+        line = line[len(prefix):]
+        if fence and quotes >= depth:
+            closing = r" {0,3}" + fence[0] + "{%d,}" % len(fence) + r"\s*"
+            if quotes == depth and re.fullmatch(closing, line):
                 fence = ""
             continue
-        if not comment and (match := re.match(r"^ {0,3}(`{3,}|~{3,})", line)):
-            fence = match[1]
+        if depth != quotes:
+            # An unclosed fence cannot extend beyond its enclosing quote.
+            fence = ""
+            between_blocks = True
+        depth = quotes
+        if not comment and between_blocks and line.startswith("    "):
             continue
+        if not comment and (match := re.match(r"^ {0,3}(?:[-+*] +|\d+[.)] +)?(`{3,}|~{3,})", line)):
+            fence = match[1]
+            between_blocks = True
+            continue
+        between_blocks = not line.strip() or bool(re.match(r"^ {0,3}#{1,6}(?:\s|$)", line))
         # Keep code words for heading IDs without interpreting code as markup.
         line = re.sub(r"(`+)(.*?)\1", lambda m: re.sub(r"[^\w -]", "", m[2]), line)
         if comment:
@@ -55,12 +73,14 @@ def prose(text):
         line = re.sub(r"<!--.*?-->", "", line)
         line, start, _ = line.partition("<!--")
         comment = bool(start)
-        yield number, line
+        lines[index] = line
+    return lines
 
 
 def markdown(text):
     anchors, links = set(), []
-    for number, line in prose(text):
+    lines = prose(text)
+    for line in lines:
         if heading := re.match(r"^ {0,3}#{1,6}\s+(.+)", line):
             # GitHub-style heading IDs for the repository's ATX headings.
             label = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading[1].strip())
@@ -72,10 +92,15 @@ def markdown(text):
                 name = f"{slug}-{suffix}"
             anchors.add(name)
         anchors.update(re.findall(r"""<\w+\b[^>]*?\s(?:id|name)=["']([^"']+)["']""", line))
-        for pattern in (LINK, REFERENCE, HTML_LINK):
-            for match in pattern.finditer(line):
-                dest = match[1] or match[2]
-                links.append((number, html.unescape(re.sub(r"\\([()])", r"\1", dest))))
+    # A destination can start on the next line. Keep the opening line for diagnostics.
+    body = "\n".join(lines)
+    for pattern in (LINK, REFERENCE, HTML_LINK):
+        start, number = 0, 1
+        for match in pattern.finditer(body):
+            number += body.count("\n", start, match.start())
+            start = match.start()
+            dest = match[1] or match[2]
+            links.append((number, html.unescape(re.sub(r"\\([()])", r"\1", dest))))
     return anchors, links
 
 
