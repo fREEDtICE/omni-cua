@@ -3,6 +3,7 @@
 //! Hosts any `DeviceFactory` (defaulting to `NativeDesktopDeviceFactory`) behind the canonical
 //! `/node/v1` HTTP + SSE boundary consumed by `omni_cua_runtime::RemoteDeviceNode`.
 
+mod managed;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -44,12 +45,14 @@ pub fn health_payload() -> serde_json::Value {
 }
 
 struct HostedSession {
+    fence: managed::Fence,
     device: Arc<dyn DeviceNode>,
     closed_tx: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
 struct NodeServerState {
+    devices: Arc<managed::Devices>,
     device_factory: Arc<dyn DeviceFactory>,
     sessions: Arc<RwLock<HashMap<String, Arc<HostedSession>>>>,
     shutting_down: Arc<AtomicBool>,
@@ -59,6 +62,7 @@ struct NodeServerState {
 /// Builds the Axum HTTP + SSE router exposing the `/node/v1` remote `DeviceNode` boundary.
 pub fn build_node_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
     let state = NodeServerState {
+        devices: Default::default(),
         device_factory,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         shutting_down: Arc::new(AtomicBool::new(false)),
@@ -85,6 +89,8 @@ fn build_node_router_with_state(state: NodeServerState) -> Router {
             "/node/v1/sessions/{id}/locate-display",
             post(locate_display_handler),
         )
+        .route("/node/v1/sessions/{id}/grant", post(grant))
+        .route("/node/v1/sessions/{id}/release", post(release))
         .route("/node/v1/sessions/{id}/atoms", post(execute_atoms_handler))
         .route("/node/v1/sessions/{id}/stop", post(emergency_stop_handler))
         .route(
@@ -122,6 +128,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let state = NodeServerState {
+        devices: Default::default(),
         device_factory,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         shutting_down: Arc::new(AtomicBool::new(false)),
@@ -210,6 +217,7 @@ async fn create_session_handler(
     let node_session_id = format!("node_{id_num:06}");
     let (closed_tx, _closed_rx) = watch::channel(false);
     let hosted = Arc::new(HostedSession {
+        fence: state.devices.attach(&device.device_key(), &node_session_id),
         device: Arc::clone(&device),
         closed_tx,
     });
@@ -233,8 +241,20 @@ async fn create_session_handler(
         );
     }
 
+    let key = device.device_key();
     (
         StatusCode::CREATED,
+        [
+            ("omni-device-key", key.as_str()),
+            (
+                "omni-managed-input",
+                if device.physical_input_available() {
+                    "2"
+                } else {
+                    "0"
+                },
+            ),
+        ],
         Json(NodeCreateSessionResponse { node_session_id }),
     )
         .into_response()
@@ -244,15 +264,26 @@ async fn delete_session_handler(
     State(state): State<NodeServerState>,
     Path(id): Path<String>,
 ) -> Response {
-    let removed = {
+    let (hosted, shared) = {
         let mut map = state.sessions.write().await;
-        map.remove(&id)
+        let Some(hosted) = map.remove(&id) else {
+            return not_found_response(&id);
+        };
+        let shared = map.values().any(|s| Arc::ptr_eq(&s.device, &hosted.device));
+        (hosted, shared)
     };
-    let Some(hosted) = removed else {
-        return not_found_response(&id);
-    };
+    let active = hosted.fence.close();
     let _ = hosted.closed_tx.send(true);
-    hosted.device.shutdown().await;
+    if let Some(g) = active
+        && let Err(err) = hosted.device.revoke_managed(&g).await
+    {
+        // Fail closed: an unconfirmed stop cannot transfer ownership.
+        return device_node_error_response(&err);
+    }
+    if !shared {
+        hosted.device.shutdown().await;
+    }
+    hosted.fence.detached();
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -297,6 +328,9 @@ async fn select_display_handler(
 ) -> Response {
     let Some(hosted) = lookup_session(&state, &id).await else {
         return not_found_response(&id);
+    };
+    let Ok(_permit) = hosted.fence.register(&axum::http::HeaderMap::new()) else {
+        return StatusCode::CONFLICT.into_response();
     };
     let mut closed_rx = hosted.closed_tx.subscribe();
     if *closed_rx.borrow() {
@@ -348,9 +382,41 @@ async fn locate_display_handler(
     }
 }
 
+async fn grant(
+    State(state): State<NodeServerState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> StatusCode {
+    let Some(s) = lookup_session(&state, &id).await else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !s.device.physical_input_available() {
+        return StatusCode::FORBIDDEN;
+    }
+    match s.fence.reserve(&headers) {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::CONFLICT,
+        Err(()) => StatusCode::BAD_REQUEST,
+    }
+}
+async fn release(
+    State(state): State<NodeServerState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> StatusCode {
+    let Some(s) = lookup_session(&state, &id).await else {
+        return StatusCode::NOT_FOUND;
+    };
+    match s.fence.release(&headers) {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(()) => StatusCode::BAD_REQUEST,
+    }
+}
+
 async fn execute_atoms_handler(
     State(state): State<NodeServerState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<NodeAtomsRequest>,
 ) -> Response {
     let Some(hosted) = lookup_session(&state, &id).await else {
@@ -364,7 +430,25 @@ async fn execute_atoms_handler(
         };
         return node_error_response(StatusCode::BAD_REQUEST, kind, code, msg.to_string());
     }
-    match hosted.device.execute_atoms(req.atoms).await {
+    let Ok(mut permit) = hosted.fence.register(&headers) else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    let result = if let Some((g, op, rx)) = &mut permit.command {
+        // This node protocol does not transport business evidence. Never
+        // downgrade a protected operation to a receipt-only physical batch.
+        if !hosted.device.physical_input_available()
+            || hosted.device.business_object(&req.atoms).is_some()
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        tokio::select! {biased;
+            _=rx.changed()=>return StatusCode::CONFLICT.into_response(),
+            result=hosted.device.execute_managed(g,op,req.atoms)=>result
+        }
+    } else {
+        hosted.device.execute_atoms(req.atoms).await
+    };
+    match result {
         Ok(receipts) => (StatusCode::OK, Json(NodeAtomsResponse { receipts })).into_response(),
         Err(err) => device_node_error_response(&err),
     }
@@ -373,11 +457,24 @@ async fn execute_atoms_handler(
 async fn emergency_stop_handler(
     State(state): State<NodeServerState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let Some(hosted) = lookup_session(&state, &id).await else {
         return not_found_response(&id);
     };
-    match hosted.device.emergency_stop().await {
+    let result = match hosted.fence.revoke(&headers) {
+        Ok(managed::Stop::Generation(g)) => {
+            let result = hosted.device.revoke_managed(&g).await;
+            if result.is_ok() && hosted.fence.stopped(&g).is_err() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            result
+        }
+        Ok(managed::Stop::Legacy(_permit)) => hosted.device.emergency_stop().await,
+        Ok(managed::Stop::Retired) => Ok(()),
+        Err(()) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match result {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "stopped": true }))).into_response(),
         Err(err) => device_node_error_response(&err),
     }

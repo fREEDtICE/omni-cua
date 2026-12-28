@@ -174,6 +174,8 @@ pub enum ActionFormat {
 /// Normalized streaming events produced by any `ModelTransport` implementation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
+    /// Uninterpreted assistant content for the role-specific v2 decoders.
+    AssistantDelta(String),
     /// One complete LF-delimited record. The bound runtime validates its grammar.
     CommandLine(String),
     ToolCalls {

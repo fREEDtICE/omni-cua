@@ -124,7 +124,7 @@ fn same_pixels(a: &DynamicImage, b: &DynamicImage) -> bool {
         .all(|(x, y)| x == y || (x[3] == 0 && y[3] == 0))
 }
 
-fn decode(mime: &str, bytes: &[u8], size: (u32, u32)) -> Option<DynamicImage> {
+pub(crate) fn decode(mime: &str, bytes: &[u8], size: (u32, u32)) -> Option<DynamicImage> {
     let (width, height) = size;
     if bytes.len() > 8 * 1024 * 1024
         || width == 0

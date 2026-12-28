@@ -8,7 +8,7 @@ use crate::config::WireModelConfig;
 use crate::device_node::{DeviceNode, DeviceNodeError};
 use crate::http_server::{DeviceFactory, DeviceFactoryError, validate_atoms_batch};
 use crate::remote_node::{RemoteDeviceNode, validate_remote_node_url};
-use crate::session_brain::{SessionBrain, TaskRequest};
+use crate::session_brain::{SessionBrain, Submission};
 use crate::steer::{SteerMode, SteerRequest};
 use omni_cua_action::ActionExecError;
 use omni_cua_model::redact_secrets;
@@ -95,7 +95,7 @@ struct McpRunTaskArgs {
     #[serde(default)]
     steer_mode: Option<SteerMode>,
     #[serde(flatten)]
-    request: TaskRequest,
+    request: Submission,
 }
 
 fn default_true() -> bool {
@@ -410,10 +410,18 @@ async fn tool_create_session(state: &McpState, args: McpCreateSessionArgs) -> Va
 
     let id_num = state.next_id.fetch_add(1, Ordering::Relaxed);
     let session_id = format!("sess_{id_num:06}");
-    let brain = Arc::new(
-        SessionBrain::new(session_id.clone(), deploy_mode, device, transport)
-            .with_auto_follow_display(args.auto_follow_display),
-    );
+    let mut brain = SessionBrain::new(session_id.clone(), deploy_mode, device.clone(), transport)
+        .with_auto_follow_display(args.auto_follow_display);
+    if let Some(path) = std::env::var_os("OMNI_CUA_MODELS") {
+        brain = match brain.with_role_models(std::path::Path::new(&path)) {
+            Ok(brain) => brain,
+            Err(e) => {
+                device.shutdown().await;
+                return tool_err(AtomErrorCode::InternalError, e);
+            }
+        };
+    }
+    let brain = Arc::new(brain);
 
     let rejected_by_shutdown = {
         let mut map = state.sessions.write().await;
@@ -492,13 +500,17 @@ async fn tool_run_task(state: &McpState, args: McpRunTaskArgs) -> Value {
         return session_not_found(&args.session_id);
     };
     let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(64);
-    let goal_for_steer = args.request.goal.clone();
+    let goal_for_steer = args.request.task.goal.clone();
+    let timeout = args.request.timeout;
     let Some((cancel_tx, task_handle)) = session.try_spawn_task(args.request, sse_tx) else {
         if let Some(mode) = args.steer_mode {
-            return match session.steer(SteerRequest {
-                instruction: goal_for_steer,
-                mode,
-            }) {
+            return match session.steer_request(
+                SteerRequest {
+                    instruction: goal_for_steer,
+                    mode,
+                },
+                timeout,
+            ) {
                 Ok(resp) => tool_ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
                 Err(err) => tool_err(AtomErrorCode::InternalError, &err.to_string()),
             };
@@ -683,6 +695,8 @@ fn mcp_tool_definitions() -> Value {
                     "goal": { "type": "string" },
                     "max_steps": { "type": "integer" },
                     "timeout_ms": { "type": "integer" },
+                    "limits": { "type": "object", "properties": {"timeout_ms":{"type":"integer","minimum":1}}, "additionalProperties":false },
+                    "user_initiated":{"type":"boolean"},
                     "dry_run": { "type": "boolean" },
                     "max_stagnant_steps": { "type": "integer" },
                     "context_mode": { "type": "string", "enum": ["continue", "fresh"] },

@@ -34,6 +34,8 @@ pub(crate) struct MockRemoteDevice {
     pub(crate) find_apps: fn(&str) -> Vec<Value>,
     pub(crate) executed_ops: Arc<Mutex<Vec<String>>>,
     pub(crate) png_frame: Option<fn(u64) -> Option<String>>,
+    pub(crate) missing_app: Option<&'static str>,
+    pub(crate) post_grant_scan_delay_ms: u64,
     pub(crate) frame_ratio: fn(u64) -> f32,
     pub(crate) frame_size: fn(u64) -> (u32, u32),
     pub(crate) is_keyframe: fn(u64) -> bool,
@@ -61,6 +63,8 @@ impl MockRemoteDevice {
             find_apps: |_| Vec::new(),
             executed_ops: Arc::new(Mutex::new(Vec::new())),
             png_frame: None,
+            missing_app: None,
+            post_grant_scan_delay_ms: 0,
             frame_ratio: |_| 0.5,
             frame_size: |_| (640, 400),
             is_keyframe: |n| n == 1,
@@ -79,6 +83,9 @@ impl MockRemoteDevice {
 pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
     let dev_stop = dev.clone();
     let scans = dev.scans.clone();
+    let delay = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let post_grant = delay.clone();
+    let ms = dev.post_grant_scan_delay_ms;
     let find_apps = dev.find_apps;
     let dev_atoms = dev.clone();
     let dev_frames = dev.clone();
@@ -88,6 +95,7 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
             post(|| async {
                 (
                     StatusCode::CREATED,
+                    [("omni-managed-input","2"),("omni-device-key","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")],
                     Json(json!({ "node_session_id": "node_bb_0001" })),
                 )
             }),
@@ -103,7 +111,9 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
             post(move |Json(body): Json<Value>| {
                 let apps = body["app_query"].as_str().map(find_apps).unwrap_or_default();
                 scans.lock().unwrap().push(body);
+                let pause=delay.swap(0,Ordering::SeqCst);
                 async move {
+                if pause>0{tokio::time::sleep(std::time::Duration::from_millis(pause)).await;}
                 Json(json!({
                     "profile": {
                         "os": "macos",
@@ -138,6 +148,17 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                 }))
             }),
         )
+        .route("/node/v1/sessions/{id}/grant", post(move |headers:axum::http::HeaderMap| {
+            post_grant.store(ms,Ordering::SeqCst);
+            async move {
+            assert_eq!(headers["omni-goal"].len(),32);
+            assert_eq!(headers["omni-generation"].len(),32);
+            StatusCode::NO_CONTENT
+        }}))
+        .route("/node/v1/sessions/{id}/release", post(|headers:axum::http::HeaderMap| async move {
+            assert_eq!(headers["omni-goal"].len(),32);
+            StatusCode::NO_CONTENT
+        }))
         .route(
             "/node/v1/sessions/{id}/stop",
             post(move || {
@@ -150,7 +171,11 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
         )
         .route(
             "/node/v1/sessions/{id}/atoms",
-            post(move |Json(body): Json<Value>| {
+            post(move |headers:axum::http::HeaderMap,Json(body): Json<Value>| {
+                if headers.contains_key("omni-generation") || headers.contains_key("omni-operation"){
+                    assert_eq!(headers["omni-generation"].len(),32);
+                    assert_eq!(headers["omni-operation"].len(),32);
+                }
                 let dev = dev_atoms.clone();
                 async move {
                     let atoms = body["atoms"].as_array().cloned().unwrap_or_default();
@@ -159,6 +184,10 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                         || (dev.pause_readback && atoms.iter().any(|op| op["op"]=="clipboard_get")) {
                         dev.atom_started.notify_one();
                         dev.atom_release.notified().await;
+                    }
+                    if let Some(missing) = dev.missing_app
+                        && matches!(atoms.as_slice(),[a] if a["op"]=="os_open" && a["target"]["value"]==missing) {
+                        return (StatusCode::NOT_FOUND, Json(json!({"kind":"driver","error_code":"APP_NOT_FOUND","message":"not installed"})));
                     }
                     let mut receipts = Vec::with_capacity(atoms.len());
                     let mut ops = dev.executed_ops.lock().unwrap();
@@ -176,7 +205,7 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                         }
                         receipts.push(receipt);
                     }
-                    Json(json!({ "receipts": receipts }))
+                    (StatusCode::OK, Json(json!({ "receipts": receipts })))
                 }
             }),
         )

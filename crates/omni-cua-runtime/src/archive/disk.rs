@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         fs::DirBuilder::new().mode(0o700).create(path)
@@ -41,7 +41,7 @@ pub(super) fn root(parent: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn options() -> OpenOptions {
+pub(crate) fn options() -> OpenOptions {
     #[cfg(unix)]
     {
         let mut options = OpenOptions::new();
@@ -68,14 +68,14 @@ fn regular(path: &Path) -> io::Result<fs::Metadata> {
     Ok(meta)
 }
 
-pub(super) fn reader(path: &Path) -> io::Result<File> {
+pub(crate) fn reader(path: &Path) -> io::Result<File> {
     regular(path)?;
     options().read(true).open(path)
 }
 
 // A directory-wide lock serializes size checks and mutations across processes.
 // Each live archive also holds an exclusive lease until cleanup or process exit.
-fn lock(path: &Path, wait: bool, create: bool) -> io::Result<File> {
+pub(crate) fn lock(path: &Path, wait: bool, create: bool) -> io::Result<File> {
     let mut opts = options();
     opts.read(true).write(true).create(create);
     if path.try_exists()? {

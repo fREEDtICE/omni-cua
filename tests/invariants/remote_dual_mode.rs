@@ -683,3 +683,145 @@ mod macos_real_remote {
         node_srv.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_16_two_independent_clients_must_obtain_a_node_grant_even_between_assignments() {
+    use omni_cua_protocol::DeviceEndpoint;
+    use omni_cua_runtime::RemoteDeviceNode;
+    let driver = Arc::new(ParityDriver::default());
+    let (node, _slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(640, 400, 1.0)),
+        driver.clone(),
+    );
+    let (url, server) = spawn_axum(build_node_router(Arc::new(SharedDeviceFactory {
+        device: Arc::new(node),
+    })))
+    .await;
+    let a = RemoteDeviceNode::connect(&url, &DeviceEndpoint::LocalDesktop)
+        .await
+        .unwrap();
+    let b = RemoteDeviceNode::connect(&format!("{url}/."), &DeviceEndpoint::LocalDesktop)
+        .await
+        .unwrap();
+    assert_eq!(a.device_identity(), b.device_identity());
+    assert!(a.physical_input_available() && b.physical_input_available());
+    let (one, two, g, h, op) = (
+        "1".repeat(32),
+        "2".repeat(32),
+        "a".repeat(32),
+        "b".repeat(32),
+        "c".repeat(32),
+    );
+    let batch = || {
+        vec![AtomOp::TextInput {
+            text: "entered once".into(),
+        }]
+    };
+    assert!(a.execute_managed(&g, &op, batch()).await.is_err());
+    assert!(a.grant_managed(&one, &g).await.unwrap());
+    assert!(!b.grant_managed(&two, &h).await.unwrap());
+    assert!(b.execute_managed(&g, &op, batch()).await.is_err());
+    assert!(b.execute_atoms(batch()).await.is_err());
+    assert!(a.execute_managed(&g, &op, batch()).await.unwrap()[0].ok);
+    assert!(a.execute_managed(&g, &op, batch()).await.is_err());
+    assert!(a.release_managed(&one).await.is_err());
+    a.revoke_managed(&g).await.unwrap();
+    assert!(!b.grant_managed(&two, &h).await.unwrap());
+    assert!(
+        a.execute_managed(&g, &"d".repeat(32), batch())
+            .await
+            .is_err()
+    );
+    assert_eq!(driver.executed.lock().unwrap().len(), 1);
+    a.release_managed(&one).await.unwrap();
+    assert!(b.grant_managed(&two, &h).await.unwrap());
+    assert!(
+        b.execute_managed(&h, &"e".repeat(32), batch())
+            .await
+            .unwrap()[0]
+            .ok
+    );
+    assert_eq!(driver.executed.lock().unwrap().len(), 2);
+    b.revoke_managed(&h).await.unwrap();
+    b.release_managed(&two).await.unwrap();
+    a.shutdown().await;
+    b.shutdown().await;
+    server.abort();
+}
+
+struct RestrictedNode(bool, AtomicUsize);
+#[async_trait]
+impl DeviceNode for RestrictedNode {
+    fn physical_input_available(&self) -> bool {
+        self.0
+    }
+    fn business_object(&self, _: &[AtomOp]) -> Option<omni_cua_runtime::runtime::BusinessObject> {
+        Some(omni_cua_runtime::runtime::BusinessObject {
+            id: "protected".into(),
+            message_only: false,
+        })
+    }
+    async fn scan(
+        &self,
+        _: omni_cua_protocol::ScanRequest,
+    ) -> Result<omni_cua_protocol::ScanResult, omni_cua_runtime::DeviceNodeError> {
+        panic!("unexpected scan")
+    }
+    async fn subscribe_frames(
+        &self,
+        _: StreamConfig,
+    ) -> Result<omni_cua_runtime::FrameReceiver, omni_cua_runtime::DeviceNodeError> {
+        panic!("unexpected capture")
+    }
+    async fn execute_atoms(
+        &self,
+        _: Vec<AtomOp>,
+    ) -> Result<Vec<omni_cua_protocol::AtomReceipt>, omni_cua_runtime::DeviceNodeError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![])
+    }
+    async fn emergency_stop(&self) -> Result<(), omni_cua_runtime::DeviceNodeError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn e2e_16_remote_node_cannot_expand_backend_capabilities() {
+    for available in [true, false] {
+        let node = Arc::new(RestrictedNode(available, AtomicUsize::new(0)));
+        let (url, server) = spawn_axum(build_node_router(Arc::new(SharedDeviceFactory {
+            device: node.clone(),
+        })))
+        .await;
+        let client = omni_cua_runtime::RemoteDeviceNode::connect(
+            &url,
+            &omni_cua_protocol::DeviceEndpoint::LocalDesktop,
+        )
+        .await
+        .unwrap();
+        let (goal, g, op) = ("1".repeat(32), "a".repeat(32), "c".repeat(32));
+        assert_eq!(client.physical_input_available(), available);
+        if available {
+            assert!(client.grant_managed(&goal, &g).await.unwrap());
+            assert!(
+                client
+                    .execute_managed(
+                        &g,
+                        &op,
+                        vec![AtomOp::TextInput {
+                            text: "protected".into()
+                        }]
+                    )
+                    .await
+                    .is_err()
+            );
+            client.revoke_managed(&g).await.unwrap();
+            client.release_managed(&goal).await.unwrap();
+        } else {
+            assert!(client.grant_managed(&goal, &g).await.is_err());
+        }
+        assert_eq!(node.1.load(Ordering::SeqCst), 0);
+        client.shutdown().await;
+        server.abort();
+    }
+}

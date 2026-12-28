@@ -1,7 +1,7 @@
 use crate::config::WireModelConfig;
 use crate::device_node::{DeviceNode, DeviceNodeError};
 use crate::remote_node::{RemoteDeviceNode, validate_remote_node_url};
-use crate::session_brain::{SessionBrain, TaskRequest};
+use crate::session_brain::{Limits, SessionBrain, Submission};
 use crate::steer::{SteerError, SteerRequest};
 use async_trait::async_trait;
 use axum::extract::{Path, State};
@@ -137,7 +137,14 @@ async fn create_macos_local_desktop()
         }
     })?);
 
-    let (node, slot) = LocalDeviceNode::new(Arc::clone(&scanner), Arc::clone(&driver));
+    let (mut node, slot) = LocalDeviceNode::new(Arc::clone(&scanner), Arc::clone(&driver));
+    node.identity = tokio::task::spawn_blocking(|| {
+        std::env::home_dir().and_then(|home| crate::runtime::desktop_identity(&home).ok())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
     let encoding = FrameEncoding::from_env();
     let capture = tokio::task::spawn_blocking(move || {
         MacosScreenCapture::start_for_display_with_encoding(
@@ -358,10 +365,22 @@ async fn create_session_handler(
 
     let id_num = state.next_id.fetch_add(1, Ordering::Relaxed);
     let session_id = format!("sess_{id_num:06}");
-    let brain = Arc::new(
-        SessionBrain::new(session_id.clone(), deploy_mode, device, transport)
-            .with_auto_follow_display(req.auto_follow_display),
-    );
+    let mut brain = SessionBrain::new(session_id.clone(), deploy_mode, device.clone(), transport)
+        .with_auto_follow_display(req.auto_follow_display);
+    if let Some(path) = std::env::var_os("OMNI_CUA_MODELS") {
+        brain = match brain.with_role_models(std::path::Path::new(&path)) {
+            Ok(brain) => brain,
+            Err(e) => {
+                device.shutdown().await;
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    AtomErrorCode::InternalError,
+                    e.into(),
+                );
+            }
+        };
+    }
+    let brain = Arc::new(brain);
 
     {
         let mut map = state.sessions.write().await;
@@ -406,7 +425,7 @@ async fn delete_session_handler(State(state): State<ApiState>, Path(id): Path<St
 async fn run_task_handler(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(req): Json<TaskRequest>,
+    Json(req): Json<Submission>,
 ) -> Response {
     let Some(session) = lookup_session(&state, &id).await else {
         return error_response(
@@ -434,10 +453,18 @@ async fn run_task_handler(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct WireSteer {
+    #[serde(flatten)]
+    instruction: SteerRequest,
+    #[serde(default)]
+    limits: Limits,
+}
+
 async fn steer_session_handler(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    Json(req): Json<SteerRequest>,
+    Json(req): Json<WireSteer>,
 ) -> Response {
     let Some(session) = lookup_session(&state, &id).await else {
         return error_response(
@@ -446,7 +473,7 @@ async fn steer_session_handler(
             format!("session '{id}' not found"),
         );
     };
-    match session.steer(req) {
+    match session.steer_request(req.instruction, req.limits.timeout_ms.map(Into::into)) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err @ SteerError::EmptyInstruction) => error_response(
             StatusCode::BAD_REQUEST,

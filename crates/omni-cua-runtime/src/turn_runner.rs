@@ -227,7 +227,9 @@ pub(crate) async fn run_single_turn(
                     return outcome;
                 }
             }
-            ModelEvent::ToolCalls { .. } | ModelEvent::CommandLine(_) => {
+            ModelEvent::AssistantDelta(_)
+            | ModelEvent::ToolCalls { .. }
+            | ModelEvent::CommandLine(_) => {
                 if let Err(outcome) = crate::tool_dispatch::dispatch(
                     ev,
                     max_steps,

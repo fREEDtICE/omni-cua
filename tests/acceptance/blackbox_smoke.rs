@@ -11,6 +11,7 @@ mod e2e_harness;
 mod live_macos;
 mod native_tools;
 mod number_shuffle;
+mod planner;
 mod playbook;
 mod private_trace;
 mod safety_e2e;

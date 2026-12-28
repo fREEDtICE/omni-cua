@@ -161,7 +161,48 @@ impl Calls {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Assistant {
+    id: Option<Option<String>>,
+    sealed: bool,
+    bytes: usize,
+}
+
+impl Assistant {
+    fn accept(
+        &mut self,
+        id: Option<String>,
+        choice: Choice,
+        stream: bool,
+    ) -> Result<Vec<ModelEvent>, ModelTransportError> {
+        if self.sealed
+            || choice.index.unwrap_or(0) != 0
+            || self.id.as_ref().is_some_and(|seen| seen != &id)
+            || choice.finish_reason.as_deref().is_some_and(|r| r != "stop")
+            || choice.delta.is_some() == choice.message.is_some()
+        {
+            return Err(invalid());
+        }
+        self.id = Some(id);
+        self.sealed = choice.finish_reason.is_some();
+        let piece = if stream { choice.delta } else { choice.message }.ok_or_else(invalid)?;
+        if piece.tool_calls.is_some()
+            || piece.function_call.is_some()
+            || piece.role.as_deref().is_some_and(|r| r != "assistant")
+        {
+            return Err(invalid());
+        }
+        let text = piece.content.unwrap_or_default();
+        self.bytes = self.bytes.saturating_add(text.len());
+        if self.bytes > 256 * 1024 {
+            return Err(invalid());
+        }
+        Ok(vec![ModelEvent::AssistantDelta(text)])
+    }
+}
+
 pub(super) enum Decision {
+    Assistant(Assistant),
     Text(crate::action_parser::ActionStreamParser),
     Native(Calls),
     Playbook(crate::command_stream::Lines),
@@ -198,6 +239,7 @@ impl Decision {
             return Ok(());
         };
         let events = match self {
+            Self::Assistant(text) => text.accept(id, choice, stream),
             Self::Playbook(lines) => return lines.accept(id, choice, tx).await,
             Self::Native(c) => {
                 if id
@@ -230,6 +272,8 @@ impl Decision {
     }
     pub fn finish(&mut self) -> Result<Vec<ModelEvent>, ModelTransportError> {
         match self {
+            Self::Assistant(text) if text.sealed => Ok(Vec::new()),
+            Self::Assistant(_) => Err(invalid()),
             Self::Playbook(lines) => lines.finish(),
             Self::Native(c) => c.finish(),
             Self::Text(t) => t.finish(),
