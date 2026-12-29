@@ -8,7 +8,9 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PA
 export RUSTFLAGS="-D warnings"
 export RUSTDOCFLAGS="-D warnings"
 
-BASE_REF=$(bash scripts/resolve-gate-base.sh "$@")
+resolved=$(bash scripts/resolve-gate-base.sh --with-target "$@")
+BASE_REF=${resolved%% *}
+export GATE_TARGET="${resolved#* }"
 
 echo "=== [Fast 1/5] Documentation and formatting checks ==="
 python3 scripts/check_docs.py

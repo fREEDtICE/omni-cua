@@ -7,6 +7,11 @@ fail() {
   exit 1
 }
 
+with_target=false
+if [[ "${1:-}" == --with-target ]]; then
+  with_target=true
+  shift
+fi
 [[ $# -le 1 ]] || fail "Expected at most one target ref."
 if [[ -n "${GITHUB_BASE_REF:-}" ]]; then
   # The event SHA pins the target even if the branch advances during checkout.
@@ -46,4 +51,8 @@ fi
 base=$(git merge-base "$tip" HEAD) ||
   fail "No common ancestor with $target. Check the target and fetch full history."
 echo "[GATE BASE] ${target#refs/remotes/} at $tip, merge base $base" >&2
-echo "$base"
+if [[ "$with_target" == true ]]; then
+  echo "$base $target"
+else
+  echo "$base"
+fi

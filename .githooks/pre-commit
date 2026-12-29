@@ -2,7 +2,9 @@
 set -euo pipefail
 
 # Optional local pre-commit hook (enable once via: git config core.hooksPath .githooks)
-BASE_REF=$(bash scripts/resolve-gate-base.sh)
+resolved=$(bash scripts/resolve-gate-base.sh --with-target)
+BASE_REF=${resolved%% *}
+export GATE_TARGET="${resolved#* }"
 python3 scripts/check-anti-bloat.py --base "$BASE_REF"
 bash scripts/check-anti-cheat.sh
 bash scripts/check-anti-cheat.sh "$BASE_REF"
