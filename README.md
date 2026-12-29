@@ -28,7 +28,34 @@ omni-cua 是用 Rust 构建的跨平台 Computer Use 引擎。调用方提交目
 
 当前实现以视频观测和物理输入为主。内置采集与输入驱动已接入 macOS，支持同进程和独立设备服务。Windows、Linux、Android、iOS 的内置端点仍待接入，未接入的端点返回 `501 UNSUPPORTED_ON_PLATFORM`。
 
-下面的用户端测试、`#` Playbook 命令及原生工具配置适用于当前实现。v2.0 规定的 Planner 单入口、统一 Playbook JSONL、AX 和 Hybrid 是架构目标，不能据此假定当前版本支持相应配置或工具。
+默认运行 v1.1。下文的用户端测试、`#` Playbook 命令和原生工具配置对应这个入口。HTTP、MCP 和 Rust SDK 也支持按角色配置启用 Planner，由 Runtime 统一管理委派、停止、任务接力和验收。
+
+### 启用 Planner
+
+为服务账号准备一个私有目录，将以下配置保存为 `models.toml`。示例使用本机 OpenAI 兼容端点，模型名须与服务实际提供的名称一致。Unix 上文件须归当前账号所有，权限设为 `600`。启动 HTTP 或 MCP 服务前，将 `OMNI_CUA_MODELS` 指向该文件的绝对路径。Rust SDK 可在创建会话时调用 `SessionBrain::with_role_models`。
+
+```toml
+[roles]
+planner = "local"
+vision = "local"
+
+[models.local]
+model = "qwen3-vl:8b"
+provider = "openai_compatible"
+base_url = "http://127.0.0.1:11434/v1"
+coord_space = "normalized_1"
+image_max_long_edge = 1280
+stream = true
+capabilities = ["text", "image", "json", "vision"]
+```
+
+- 创建会话时仍需按 v1.1 提供有效的 `model` 字段。角色模式只向本地配置指定的模型发送请求，禁止直接执行原语。远程模型必须使用 HTTPS 和 `api_key_env` 环境变量名。Planner 和视觉执行方会收到屏幕图像。只在已授权的测试环境中启用。
+- 任务沿用 `goal` 和 `context_mode`。HTTP 和 MCP 只对显式传入的 `timeout_ms`、`limits.timeout_ms` 和 `max_steps` 设限。无法保证计量的硬成本限制会被拒绝。每项结果和进度可在会话状态中查看摘要，完整结果可通过 SDK 的 `administration().results()` 读取。任务流只产生一次终态。
+- 本地与远端物理输入使用相同的 Vision 委派。内置 macOS 桌面节点在 `~/.omni-cua-device/identity` 保存随机生成的持久标识。远端必须提供稳定设备标识并支持执行代次撤销。无法确认设备身份时，角色模式只允许读取。
+- AX 和 Hybrid 还需要设备实现 `SemanticDevice` 并授予相应模型权限，目前内置端点未提供此能力。设备不支持可靠识别用户输入时，请显式调用 `stop`。自动接管、应用级隔离和业务效果关联需要相应的设备支持。
+- 同目录下的私有 `runtime-state` 保存用户偏好、任务快照和防重复操作记录。操作记录不可用时只能查询。通过 SDK 的 `administration()` 查看或逐笔确认未决操作、设置接管策略、显式交还控制权和查看已确认异常中断的快照。快照须由调用方明确选择 `resume` 或 `discard`。正常退出和未知退出均不自动接续。
+
+隔离验证可运行 `python3 scripts/test-e2e.py regression` 和 `cargo test -p omni-cua-runtime --lib`。其中 `isolated_*` 验证受控模型输出、动作、回执和模拟画面之间的衔接。真机验收另见下节。
 
 ### 用户端测试
 

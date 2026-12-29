@@ -152,6 +152,7 @@ pub struct OpenAiCompatibleTransport {
     context: ContextConfig,
     thinking: ThinkingMode,
     format: ActionFormat,
+    assistant: bool,
     user_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     effective_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
@@ -163,6 +164,7 @@ impl OpenAiCompatibleTransport {
             .map_err(|err| {
                 ModelTransportError::InvalidConfig(format!("failed configuring TLS: {err}"))
             })?
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 ModelTransportError::InvalidConfig(format!("failed creating HTTP client: {err}"))
@@ -181,6 +183,7 @@ impl OpenAiCompatibleTransport {
             context: ContextConfig::default(),
             thinking: ThinkingMode::Disabled,
             format: ActionFormat::Json,
+            assistant: false,
             user_extra_body: None,
             effective_extra_body: None,
         };
@@ -296,6 +299,27 @@ impl OpenAiCompatibleTransport {
         } else {
             Some(merged)
         };
+    }
+
+    /// Role protocols only receive assistant text. No action parsing, fallback
+    /// to provider tools or reuse of an incomplete completion.
+    pub async fn stream_assistant(
+        &self,
+        request: &ModelTurnRequest,
+        tx: mpsc::Sender<ModelEvent>,
+    ) -> Result<(), ModelTransportError> {
+        let mut text = self.clone();
+        text.assistant = true;
+        text.format = ActionFormat::Json;
+        text.stream_turn(request, tx).await
+    }
+
+    fn parser(&self, request: &ModelTurnRequest) -> Decision {
+        if self.assistant {
+            Decision::Assistant(Default::default())
+        } else {
+            Decision::new(&self.config, request, self.format)
+        }
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, ModelTransportError> {
@@ -467,7 +491,7 @@ impl OpenAiCompatibleTransport {
         tx: &mpsc::Sender<ModelEvent>,
         trace: &mut Option<Exchange<'_>>,
     ) -> Result<(), ModelTransportError> {
-        let mut parser = Decision::new(&self.config, request, self.format);
+        let mut parser = self.parser(request);
         let mut byte_stream = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut ttft_ms: Option<u64> = None;
@@ -492,7 +516,7 @@ impl OpenAiCompatibleTransport {
             line_buf.extend_from_slice(&chunk);
 
             while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
-                if self.format == ActionFormat::Playbook && pos > 1_048_576 {
+                if (self.assistant || self.format == ActionFormat::Playbook) && pos > 1_048_576 {
                     return Err(ModelTransportError::StreamAborted(
                         "oversized SSE record".into(),
                     ));
@@ -515,7 +539,9 @@ impl OpenAiCompatibleTransport {
             if saw_sse_done {
                 break;
             }
-            if self.format == ActionFormat::Playbook && line_buf.len() > 1_048_576 {
+            if (self.assistant || self.format == ActionFormat::Playbook)
+                && line_buf.len() > 1_048_576
+            {
                 return Err(ModelTransportError::StreamAborted(
                     "oversized SSE record".into(),
                 ));
@@ -562,7 +588,7 @@ impl OpenAiCompatibleTransport {
             ModelTransportError::StreamAborted(format!("malformed model JSON response: {err}"))
         })?;
 
-        let mut parser = Decision::new(&self.config, request, self.format);
+        let mut parser = self.parser(request);
         parser
             .consume(parsed.id, parsed.choices, false, parsed.error.is_some(), tx)
             .await?;
@@ -669,7 +695,11 @@ impl ModelTransport for OpenAiCompatibleTransport {
         let body = serde_json::to_vec(&self.build_request_body(request)?).map_err(|_| {
             ModelTransportError::InvalidConfig("model request serialization failed".into())
         })?;
-        let mut trace = Exchange::begin(&body, api_key.as_deref(), self.config.stream);
+        let mut trace = if self.assistant {
+            None
+        } else {
+            Exchange::begin(&body, api_key.as_deref(), self.config.stream)
+        };
         let resp = self
             .send_request(body, api_key.as_deref(), &mut trace)
             .await?;

@@ -154,6 +154,8 @@ fn canonical_mime_type(mime: &str) -> Option<&'static str> {
 /// pure-Rust (`rustls`) HTTP + SSE.
 pub struct RemoteDeviceNode {
     base_url: String,
+    identity: String,
+    managed: bool,
     node_session_id: String,
     client: reqwest::Client,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -237,6 +239,13 @@ impl RemoteDeviceNode {
             return Err(parse_factory_error(status, resp).await);
         }
 
+        // Addresses and session IDs are routing information only.
+        let identity = negotiated_key(resp.headers()).unwrap_or_default();
+        let managed = !identity.is_empty()
+            && resp
+                .headers()
+                .get("omni-managed-input")
+                .is_some_and(|h| h == "2");
         let created: NodeCreateSessionResponse =
             resp.json()
                 .await
@@ -247,6 +256,8 @@ impl RemoteDeviceNode {
 
         Ok(Self {
             base_url: normalized,
+            identity,
+            managed,
             node_session_id: created.node_session_id,
             client,
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -261,6 +272,76 @@ impl RemoteDeviceNode {
             "{}/node/v1/sessions/{}{}",
             self.base_url, self.node_session_id, suffix
         )
+    }
+
+    async fn send_atoms(
+        &self,
+        managed: Option<(&str, &str)>,
+        batch: Vec<AtomOp>,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        if let Some(reason) = omni_fail_point_return!(
+            "remote::node::disconnect",
+            "simulated remote node disconnect during execute_atoms"
+        ) {
+            return Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: reason,
+            });
+        }
+
+        let mut req = self.client.post(self.session_url("/atoms"));
+        if let Some((generation, operation)) = managed {
+            req = req
+                .header("omni-generation", generation)
+                .header("omni-operation", operation);
+        }
+        let resp = req
+            .timeout(ATOMS_TIMEOUT)
+            .json(&NodeAtomsRequest { atoms: batch })
+            .send()
+            .await
+            .map_err(|err| disconnected_err("execute_atoms", &err))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(parse_node_error(status, resp).await);
+        }
+        let body: NodeAtomsResponse =
+            resp.json()
+                .await
+                .map_err(|err| DeviceNodeError::Disconnected {
+                    code: AtomErrorCode::DeviceDisconnected,
+                    message: format!("malformed remote atoms response: {err}"),
+                })?;
+        Ok(body.receipts)
+    }
+
+    async fn send_stop(&self, generation: Option<&str>) -> Result<(), DeviceNodeError> {
+        let mut req = self.client.post(self.session_url("/stop"));
+        if let Some(generation) = generation {
+            req = req.header("omni-generation", generation);
+        }
+        let resp = req
+            .timeout(STOP_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| disconnected_err("emergency_stop", &err))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(parse_node_error(status, resp).await);
+        }
+        let ack = resp
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|err| disconnected_err("emergency_stop acknowledgment", &err))?;
+        if ack["stopped"] != true {
+            return Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: "remote emergency_stop was not acknowledged".into(),
+            });
+        }
+        Ok(())
     }
 
     fn abort_frame_pumps(&self) {
@@ -378,66 +459,63 @@ impl DeviceNode for RemoteDeviceNode {
             .map_err(|err| DeviceNodeError::ScanFailed(format!("invalid remote scan JSON: {err}")))
     }
 
-    async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
-        if let Some(reason) = omni_fail_point_return!(
-            "remote::node::disconnect",
-            "simulated remote node disconnect during execute_atoms"
-        ) {
-            return Err(DeviceNodeError::Disconnected {
-                code: AtomErrorCode::DeviceDisconnected,
-                message: reason,
-            });
-        }
-
-        let resp = self
-            .client
-            .post(self.session_url("/atoms"))
-            .timeout(ATOMS_TIMEOUT)
-            .json(&NodeAtomsRequest { atoms: batch })
-            .send()
-            .await
-            .map_err(|err| disconnected_err("execute_atoms", &err))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
-        }
-        let body: NodeAtomsResponse =
-            resp.json()
-                .await
-                .map_err(|err| DeviceNodeError::Disconnected {
-                    code: AtomErrorCode::DeviceDisconnected,
-                    message: format!("malformed remote atoms response: {err}"),
-                })?;
-        Ok(body.receipts)
+    fn device_identity(&self) -> &str {
+        &self.identity
     }
-
-    async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
+    fn device_key(&self) -> String {
+        self.identity.clone()
+    }
+    fn physical_input_available(&self) -> bool {
+        self.managed
+    }
+    async fn grant_managed(&self, goal: &str, generation: &str) -> Result<bool, DeviceNodeError> {
         let resp = self
             .client
-            .post(self.session_url("/stop"))
+            .post(self.session_url("/grant"))
+            .header("omni-goal", goal)
+            .header("omni-generation", generation)
             .timeout(STOP_TIMEOUT)
             .send()
             .await
-            .map_err(|err| disconnected_err("emergency_stop", &err))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            .map_err(|e| disconnected_err("grant", &e))?;
+        match resp.status() {
+            reqwest::StatusCode::NO_CONTENT => Ok(true),
+            reqwest::StatusCode::CONFLICT => Ok(false),
+            status => Err(parse_node_error(status, resp).await),
         }
-        let ack = resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|err| disconnected_err("emergency_stop acknowledgment", &err))?;
-        if ack["stopped"] != true {
-            return Err(DeviceNodeError::Disconnected {
-                code: AtomErrorCode::DeviceDisconnected,
-                message: "remote emergency_stop was not acknowledged".into(),
-            });
-        }
-        Ok(())
     }
-
+    async fn release_managed(&self, goal: &str) -> Result<(), DeviceNodeError> {
+        let resp = self
+            .client
+            .post(self.session_url("/release"))
+            .header("omni-goal", goal)
+            .timeout(STOP_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| disconnected_err("release", &e))?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(parse_node_error(resp.status(), resp).await)
+        }
+    }
+    async fn execute_managed(
+        &self,
+        generation: &str,
+        operation: &str,
+        batch: Vec<AtomOp>,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        self.send_atoms(Some((generation, operation)), batch).await
+    }
+    async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        self.send_atoms(None, batch).await
+    }
+    async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
+        self.send_stop(None).await
+    }
+    async fn revoke_managed(&self, generation: &str) -> Result<(), DeviceNodeError> {
+        self.send_stop(Some(generation)).await
+    }
     async fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError> {
         let resp = self
             .client
@@ -666,5 +744,29 @@ async fn parse_node_error(status: reqwest::StatusCode, resp: reqwest::Response) 
     DeviceNodeError::Disconnected {
         code: AtomErrorCode::DeviceDisconnected,
         message: format!("remote node returned HTTP {status}: {snippet}"),
+    }
+}
+
+fn negotiated_key(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut keys = headers.get_all("omni-device-key").iter();
+    let key = keys.next()?.to_str().ok()?;
+    (keys.next().is_none() && key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| key.to_ascii_lowercase())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn negotiated_identity_belongs_to_the_node_across_network_paths() {
+        let mut h = reqwest::header::HeaderMap::new();
+        let key = "ab".repeat(32);
+        assert_eq!(negotiated_key(&h), None);
+        h.insert("omni-device-key", key.parse().unwrap());
+        for ip in ["127.0.0.1:5000", "192.0.2.1:6000", "[2001:db8::1]:8000"] {
+            h.insert("host", ip.parse().unwrap());
+            assert_eq!(negotiated_key(&h).as_ref(), Some(&key));
+        }
+        h.append("omni-device-key", key.parse().unwrap());
+        assert_eq!(negotiated_key(&h), None);
     }
 }

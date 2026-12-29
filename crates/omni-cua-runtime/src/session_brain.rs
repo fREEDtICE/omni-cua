@@ -1,3 +1,4 @@
+mod managed;
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::display_switch::{
     FrameLoopOutcome, PostTurnPolicy, await_initial_changed_frame, observe_post_turn_delta,
@@ -18,6 +19,7 @@ use crate::task_context::{
     TaskContext, TaskContextInit, handle_empty_model_turn, map_device_error, resolve_exact_secrets,
 };
 use crate::turn_runner::{TurnExecFlags, TurnOutcome, TurnRuntime, run_single_turn};
+pub(crate) use managed::{Limits, Submission};
 use omni_cua_action::ActionExecError;
 use omni_cua_model::ModelTransport;
 use omni_cua_protocol::{
@@ -40,6 +42,7 @@ pub struct SessionBrain {
     steer_hub: Arc<Mutex<SteerHub>>,
     tracer: PerfTracer,
     auto_follow_display: bool,
+    managed: Option<Arc<crate::runtime::Session>>,
 }
 
 impl std::fmt::Debug for SessionBrain {
@@ -88,6 +91,7 @@ impl SessionBrain {
             steer_hub: Arc::new(Mutex::new(SteerHub::new())),
             tracer: PerfTracer::from_env(),
             auto_follow_display: true,
+            managed: None,
         }
     }
 
@@ -126,6 +130,12 @@ impl SessionBrain {
             Ok(mem) => mem.status(),
             Err(poisoned) => poisoned.into_inner().status(),
         };
+        if let Some(session) = &self.managed {
+            if status.phase != SessionPhase::Closed {
+                session.status(&mut status);
+            }
+            return status;
+        }
         if status.phase == SessionPhase::Running {
             // Single source of truth: read live queue length directly from SteerHub (non-nested).
             status.pending_queue_len = match self.steer_hub.lock() {
@@ -139,6 +149,9 @@ impl SessionBrain {
     /// Submits a deterministic mid-task steering command (`SteerAmend`, `PreemptReset`,
     /// `AddSubgoal`, or `Enqueue`) to the currently running task.
     pub fn steer(&self, req: SteerRequest) -> Result<SteerResponse, SteerError> {
+        if let Some(session) = &self.managed {
+            return session.steer(req, &self.session_id, None);
+        }
         let mode = req.mode;
         let pending_queue_len = match self.steer_hub.lock() {
             Ok(mut hub) => hub.submit(req)?,
@@ -203,6 +216,14 @@ impl SessionBrain {
     }
 
     pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
+        let _slot = if self.managed.is_some() {
+            Some(
+                self.try_acquire_task_slot()
+                    .ok_or_else(|| DeviceNodeError::ScanFailed("display busy".into()))?,
+            )
+        } else {
+            None
+        };
         if *self.closed_tx.borrow() {
             return Err(Self::session_closed_err());
         }
@@ -220,6 +241,11 @@ impl SessionBrain {
     ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         if *self.closed_tx.borrow() {
             return Err(Self::session_closed_err());
+        }
+        if self.managed.is_some() {
+            return Err(DeviceNodeError::ScanFailed(
+                "direct input disabled for managed sessions".into(),
+            ));
         }
         // Direct HTTP, CLI and MCP writes share the same slot as managed tasks.
         // The managed loop already owns the slot and calls DeviceNode directly.
@@ -247,6 +273,9 @@ impl SessionBrain {
     /// Signals cancellation to any running task (both HTTP `/tasks` and direct Rust SDK `run_task`)
     /// and immediately triggers `<50ms` `emergency_stop`.
     pub async fn stop(&self) -> Result<(), DeviceNodeError> {
+        if let Some(session) = &self.managed {
+            return session.stop().await;
+        }
         deactivate_steer_hub(&self.steer_hub);
         if let Ok(guard) = self.active_cancels.lock() {
             for tx in guard.iter() {
@@ -259,6 +288,11 @@ impl SessionBrain {
     /// Permanently closes the session, cancels active tasks, releases held OS keys/pointers,
     /// and tears down attached capture streams off the async worker thread (idempotent).
     pub async fn shutdown(&self) {
+        if let Some(session) = &self.managed
+            && let Some(control) = session.current()
+        {
+            control.stop()
+        }
         if let Ok(mut hub) = self.steer_hub.lock() {
             hub.mark_closed();
         }
@@ -271,8 +305,16 @@ impl SessionBrain {
                 let _ = tx.send(true);
             }
         }
-        let _ = self.device.emergency_stop().await;
-        self.device.shutdown().await;
+        if let Some(session) = &self.managed {
+            let _ = session.stop().await;
+        } else {
+            let _ = self.device.emergency_stop().await;
+        }
+        if self.managed.is_some() && self.device.semantics().is_some() {
+            self.device.close_managed_session().await;
+        } else {
+            self.device.shutdown().await;
+        }
         crate::archive::flush().await;
     }
 
@@ -294,10 +336,18 @@ impl SessionBrain {
     /// for immediate `POST /steer` or pipelined MCP `run_task(steer_mode)` calls.
     pub(crate) fn try_spawn_task(
         self: &Arc<Self>,
-        req: TaskRequest,
+        submission: Submission,
         sse_tx: mpsc::Sender<SseEvent>,
     ) -> Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
         let task_slot = self.try_acquire_task_slot()?;
+        if let Some(session) = &self.managed {
+            let initiated = submission.user_initiated;
+            let mut req = submission.managed();
+            let control = session.begin(&mut req, None, initiated);
+            let (tx, rx) = watch::channel(*self.closed_tx.borrow());
+            return Some((tx, self.spawn_managed(task_slot, req, control, sse_tx, rx)));
+        }
+        let req = submission.task;
         let (cancel_tx, cancel_rx) = self.create_cancel_channel();
         let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
         let refs: Vec<&str> = exact_secrets.iter().map(String::as_str).collect();
@@ -340,6 +390,13 @@ impl SessionBrain {
                 .await;
             return;
         };
+        if let Some(session) = &self.managed {
+            let mut req = req;
+            let control = session.begin(&mut req, None, false);
+            return self
+                .join_managed(_slot, req, control, sse_tx, cancel_rx)
+                .await;
+        }
         let exact_secrets = resolve_exact_secrets(self.transport.config().api_key_env.as_deref());
         let refs: Vec<&str> = exact_secrets.iter().map(String::as_str).collect();
         let safe_goal = redact_secrets(&req.goal, &refs);

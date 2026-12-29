@@ -1,6 +1,6 @@
 //! Session-owned Playbook storage. All I/O, including cleanup, is serialized
 //! off the async executor. A read is a FIFO barrier for earlier writes.
-mod disk;
+pub(crate) mod disk;
 mod store;
 
 use omni_cua_model::{ModelImage, ModelMessage};

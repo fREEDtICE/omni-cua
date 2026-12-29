@@ -1,5 +1,5 @@
 mod pixels;
-pub(crate) use pixels::PixelInterrupt;
+pub(crate) use pixels::{PixelInterrupt, decode};
 
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::frame_wait::{wait_cancelled, wait_disconnected};

@@ -1,0 +1,295 @@
+//! A single admission record per device. A waiting generation retains its
+//! position across retries. Only an explicit release transfers a goal lease.
+use axum::http::HeaderMap;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::watch;
+
+type Shared = Arc<Mutex<Device>>;
+type Ticket = (String, String, String);
+#[derive(Default)]
+pub(super) struct Devices(Mutex<HashMap<String, Shared>>);
+#[derive(Default)]
+struct Device {
+    owner: Option<(String, String)>,
+    queue: VecDeque<Ticket>,
+    active: Option<(String, watch::Sender<bool>)>,
+    busy: usize,
+    closed: HashSet<String>,
+    retired: HashSet<(String, String)>,
+    released: HashSet<(String, String)>,
+    submitted: HashSet<String>,
+}
+#[derive(Default)]
+pub(super) struct Fence {
+    id: String,
+    device: Shared,
+}
+pub(super) struct Permit {
+    device: Shared,
+    pub command: Option<(String, String, watch::Receiver<bool>)>,
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if let Ok(mut d) = self.device.lock() {
+            d.busy -= 1;
+        }
+    }
+}
+impl Devices {
+    pub fn attach(&self, device: &str, session: &str) -> Fence {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Fence {
+            id: session.into(),
+            device: all.entry(device.to_owned()).or_default().clone(),
+        }
+    }
+}
+pub(super) enum Stop {
+    Legacy(Permit),
+    Generation(String),
+    Retired,
+}
+fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut items = headers.get_all(name).iter();
+    let Some(raw) = items.next() else {
+        return Ok(None);
+    };
+    let value = raw.to_str().map_err(|_| ())?;
+    if items.next().is_some() || value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(());
+    }
+    Ok(Some(value))
+}
+
+impl Fence {
+    fn owns(&self, d: &Device) -> bool {
+        d.owner.as_ref().is_some_and(|(s, _)| s == &self.id)
+    }
+    pub fn reserve(&self, h: &HeaderMap) -> Result<bool, ()> {
+        let goal = field(h, "omni-goal")?.ok_or(())?;
+        let g = field(h, "omni-generation")?.ok_or(())?;
+        let key = (self.id.clone(), goal.to_owned());
+        let mut d = self.device.lock().map_err(|_| ())?;
+        if d.closed.contains(&self.id)
+            || d.retired.contains(&(self.id.clone(), g.into()))
+            || d.released.contains(&key)
+        {
+            return Err(());
+        }
+        if self.owns(&d) {
+            if d.owner.as_ref() != Some(&key) {
+                return Err(());
+            }
+            if let Some((current, tx)) = &d.active {
+                return Ok(current == g && !*tx.borrow());
+            }
+            if d.busy != 0 {
+                return Ok(false);
+            }
+        } else {
+            let ticket = (self.id.clone(), goal.to_owned(), g.to_owned());
+            if !d.queue.contains(&ticket) {
+                d.queue.push_back(ticket.clone());
+            }
+            if d.queue.front() != Some(&ticket) || d.busy != 0 || d.owner.is_some() {
+                return Ok(false);
+            }
+            d.queue.pop_front();
+            d.owner = Some(key);
+        }
+        d.active = Some((g.into(), watch::channel(false).0));
+        Ok(true)
+    }
+    pub fn release(&self, h: &HeaderMap) -> Result<(), ()> {
+        let goal = field(h, "omni-goal")?.ok_or(())?;
+        let key = (self.id.clone(), goal.to_owned());
+        let mut d = self.device.lock().map_err(|_| ())?;
+        if d.owner.as_ref() == Some(&key) {
+            if d.active.is_some() {
+                return Err(());
+            }
+            d.owner = None;
+        }
+        d.queue.retain(|(s, k, _)| s != &self.id || k != goal);
+        d.released.insert(key);
+        Ok(())
+    }
+    pub fn register(&self, h: &HeaderMap) -> Result<Permit, ()> {
+        let mut d = self.device.lock().map_err(|_| ())?;
+        if d.closed.contains(&self.id) {
+            return Err(());
+        }
+        let command = match (field(h, "omni-generation")?, field(h, "omni-operation")?) {
+            (None, None) if d.owner.is_none() && d.queue.is_empty() => None,
+            (Some(g), Some(op)) if d.busy == 0 && self.owns(&d) => {
+                let (active, tx) = d.active.as_ref().ok_or(())?;
+                if active != g || *tx.borrow() {
+                    return Err(());
+                }
+                let cancel = tx.subscribe();
+                if !d.submitted.insert(op.into()) {
+                    return Err(());
+                }
+                Some((g.into(), op.into(), cancel))
+            }
+            _ => return Err(()),
+        };
+        d.busy += 1;
+        Ok(Permit {
+            device: self.device.clone(),
+            command,
+        })
+    }
+    pub fn revoke(&self, h: &HeaderMap) -> Result<Stop, ()> {
+        let g = field(h, "omni-generation")?;
+        let mut d = self.device.lock().map_err(|_| ())?;
+        if let Some(g) = g {
+            d.queue.retain(|(s, _, id)| s != &self.id || id != g);
+            d.retired.insert((self.id.clone(), g.into()));
+        }
+        if self.owns(&d)
+            && let Some((active, tx)) = &d.active
+        {
+            if g.is_some_and(|g| g != active) {
+                return Ok(Stop::Retired);
+            }
+            tx.send_replace(true);
+            return Ok(Stop::Generation(active.clone()));
+        }
+        if g.is_some() {
+            return Ok(Stop::Retired);
+        }
+        if d.owner.is_some() {
+            return Err(());
+        }
+        d.busy += 1;
+        Ok(Stop::Legacy(Permit {
+            device: self.device.clone(),
+            command: None,
+        }))
+    }
+    pub fn stopped(&self, g: &str) -> Result<(), ()> {
+        let mut d = self.device.lock().map_err(|_| ())?;
+        if self.owns(&d)
+            && d.active
+                .as_ref()
+                .is_some_and(|(id, tx)| g == id && *tx.borrow())
+        {
+            d.retired.insert((self.id.clone(), g.into()));
+            d.active = None;
+        }
+        Ok(())
+    }
+    pub fn close(&self) -> Option<String> {
+        let mut d = self.device.lock().ok()?;
+        d.closed.insert(self.id.clone());
+        d.queue.retain(|(s, _, _)| s != &self.id);
+        if !self.owns(&d) {
+            return None;
+        }
+        let (g, tx) = d.active.as_ref()?;
+        tx.send_replace(true);
+        Some(g.clone())
+    }
+    pub fn detached(&self) {
+        if let Ok(mut d) = self.device.lock()
+            && self.owns(&d)
+        {
+            d.owner = None;
+            d.active = None;
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (key, s) in [
+            ("omni-goal", "a"),
+            ("omni-generation", "b"),
+            ("omni-operation", "c"),
+        ] {
+            h.insert(key, s.repeat(32).parse().unwrap());
+        }
+        h
+    }
+    #[test]
+    fn unknown_generation_must_not_self_authorize() {
+        assert!(Fence::default().register(&headers()).is_err());
+    }
+    #[test]
+    fn late_grants_duplicate_operations_and_cross_generation_replays_are_refused() {
+        let fence = Fence::default();
+        let mut h = headers();
+        assert!(fence.register(&HeaderMap::new()).is_ok());
+        h.remove("omni-generation");
+        assert!(fence.register(&h).is_err());
+        let mut h = headers();
+        assert!(fence.reserve(&h).unwrap());
+        let live = fence.register(&h).unwrap();
+        assert!(fence.register(&h).is_err());
+        let Stop::Generation(g) = fence.revoke(&h).unwrap() else {
+            panic!("not revoked")
+        };
+        assert!(*live.command.as_ref().unwrap().2.borrow());
+        drop(live);
+        fence.stopped(&g).unwrap();
+        assert!(fence.reserve(&h).is_err());
+        h.insert("omni-generation", "d".repeat(32).parse().unwrap());
+        assert!(fence.reserve(&h).unwrap());
+        assert!(fence.register(&h).is_err());
+        h.insert("omni-operation", "e".repeat(32).parse().unwrap());
+        assert!(fence.register(&h).is_ok());
+        fence.revoke(&h).unwrap();
+        assert!(fence.register(&h).is_err());
+    }
+    #[test]
+    fn competing_sessions_cannot_write_or_stop_during_planner_review() {
+        let devices = Devices::default();
+        let a = devices.attach("desktop", "1");
+        let b = devices.attach("desktop", "2");
+        let other = devices.attach("other", "3");
+        let h = headers();
+        assert!(a.reserve(&h).unwrap());
+        assert!(other.reserve(&h).unwrap());
+        let Stop::Generation(g) = a.revoke(&h).unwrap() else {
+            panic!("unexpected revocation")
+        };
+        assert!(a.release(&h).is_err());
+        a.stopped(&g).unwrap();
+        assert!(!b.reserve(&h).unwrap());
+        assert!(b.register(&h).is_err());
+        assert!(b.register(&HeaderMap::new()).is_err());
+        assert!(b.revoke(&HeaderMap::new()).is_err());
+        a.release(&h).unwrap();
+        assert!(b.reserve(&h).unwrap());
+        assert!(b.register(&h).is_ok());
+        assert!(a.reserve(&h).is_err());
+        assert!(other.register(&h).is_ok());
+    }
+
+    #[test]
+    fn first_remote_request_keeps_its_place_until_withdrawn() {
+        let devices = Devices::default();
+        let a = devices.attach("desktop", "a");
+        let b = devices.attach("desktop", "b");
+        let c = devices.attach("desktop", "c");
+        let h = headers();
+        assert!(a.reserve(&h).unwrap());
+        assert!(!b.reserve(&h).unwrap());
+        let Stop::Generation(g) = a.revoke(&h).unwrap() else {
+            panic!("not revoked")
+        };
+        a.stopped(&g).unwrap();
+        a.release(&h).unwrap();
+        assert!(!c.reserve(&h).unwrap());
+        b.revoke(&h).unwrap();
+        assert!(c.reserve(&h).unwrap());
+        assert!(b.reserve(&h).is_err());
+    }
+}

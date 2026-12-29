@@ -48,6 +48,58 @@ pub(crate) fn validate_frame_thresholds(cfg: &StreamConfig) -> Result<(), Device
 /// implement this exact trait so deployment splits require zero caller changes.
 #[async_trait]
 pub trait DeviceNode: Send + Sync {
+    fn device_identity(&self) -> &str {
+        "local-desktop"
+    }
+    /// Use the same opaque device key for arbitration and the operation
+    /// journal. Never expose a platform's raw device identifier on the wire.
+    fn device_key(&self) -> String {
+        if self.device_identity().is_empty() {
+            return String::new();
+        }
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(self.device_identity().as_bytes()))
+    }
+    fn physical_input_available(&self) -> bool {
+        false
+    }
+    fn semantics(&self) -> Option<&dyn crate::runtime::SemanticDevice> {
+        None
+    }
+    /// A trusted backend may bind a business effect to a stable protected target.
+    fn business_object(&self, _atoms: &[AtomOp]) -> Option<crate::runtime::BusinessObject> {
+        None
+    }
+    fn business_fact(&self, _operation: &str, _frame: u64) -> Option<crate::runtime::EvidenceFact> {
+        None
+    }
+    fn subscribe_input(&self, _handler: crate::runtime::InputHandler) -> bool {
+        false
+    }
+    fn idle_detection(&self) -> bool {
+        false
+    }
+    /// A separate device service must confirm each generation before use.
+    /// Local sessions already share the Runtime's physical-device gate.
+    async fn grant_managed(&self, _goal: &str, _generation: &str) -> Result<bool, DeviceNodeError> {
+        Ok(true)
+    }
+    async fn release_managed(&self, _goal: &str) -> Result<(), DeviceNodeError> {
+        Ok(())
+    }
+
+    async fn execute_managed(
+        &self,
+        _generation: &str,
+        _operation: &str,
+        batch: Vec<AtomOp>,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        self.execute_atoms(batch).await
+    }
+    async fn revoke_managed(&self, _generation: &str) -> Result<(), DeviceNodeError> {
+        self.emergency_stop().await
+    }
+
     async fn subscribe_frames(&self, cfg: StreamConfig) -> Result<FrameReceiver, DeviceNodeError>;
 
     /// Returns the encoded frame image paired with `frame_seq` (if captured), keeping K2
@@ -97,6 +149,11 @@ pub trait DeviceNode: Send + Sync {
         Ok(None)
     }
 
+    /// Release session-local resources on shared semantic backends. The
+    /// Runtime has already revoked the session's own grants. Do not issue a
+    /// global emergency stop on behalf of one closing application.
+    async fn close_managed_session(&self) {}
+
     /// Idempotent session teardown: stops resident capture streams off the async runtime thread
     /// before releasing the session so concurrent `Arc` holders never trigger blocking drops on
     /// Tokio worker threads.
@@ -121,6 +178,7 @@ pub trait LocalDisplayController: Send + Sync {
 /// Default in-process zero-copy `DeviceNode` binding `LatestFrameSlot`, `SystemScanner`,
 /// and `BatchRunner`.
 pub struct LocalDeviceNode<S, D> {
+    pub(crate) identity: String,
     frame_rx: FrameReceiver,
     subscription: Arc<omni_cua_capture::latest_frame::FrameSubscription>,
     image_reader: LatestFrameImageReader,
@@ -146,6 +204,7 @@ impl<S: SystemScanner, D: ActionDriver + 'static> LocalDeviceNode<S, D> {
         let image_reader = slot.image_reader();
         (
             Self {
+                identity: "local-desktop".into(),
                 frame_rx: rx,
                 subscription: slot.subscription(),
                 image_reader,
@@ -194,6 +253,12 @@ impl<S: SystemScanner, D: ActionDriver + 'static> LocalDeviceNode<S, D> {
 
 #[async_trait]
 impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode<S, D> {
+    fn device_identity(&self) -> &str {
+        &self.identity
+    }
+    fn physical_input_available(&self) -> bool {
+        !self.identity.is_empty()
+    }
     async fn subscribe_frames(&self, cfg: StreamConfig) -> Result<FrameReceiver, DeviceNodeError> {
         validate_frame_thresholds(&cfg)?;
         Ok(self.subscription.subscribe(cfg, &self.frame_rx).await)
