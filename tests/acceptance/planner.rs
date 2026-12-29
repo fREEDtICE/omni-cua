@@ -14,6 +14,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 
+mod catalog;
 mod trace;
 type Reply = mpsc::Sender<Result<Event, Infallible>>;
 struct Fixture {
