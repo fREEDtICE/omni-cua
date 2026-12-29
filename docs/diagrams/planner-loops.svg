@@ -3,7 +3,7 @@
      xml:lang="zh-CN" role="img" aria-labelledby="title desc"
      font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
   <title id="title">Planner 的全局规划循环与 SubAgent 的局部执行循环</title>
-  <desc id="desc">用户目标交给 Planner。多模态 Planner 每轮选择一个工具，向左侧的 Runtime 汇报目标结果，向下委派 SubAgent，或直接只读补证。SubAgent 从 Playbook JSONL 逐行取得指令，按批次接收反馈，通过 report 交回阶段结果后由 Planner 复核。Runtime 管理权限、调用超时、接力和唯一终态，独占设备或按应用授权，可随时撤权并通过 DeviceNode 急停。</desc>
+  <desc id="desc">用户目标交给 Planner。多模态 Planner 每轮选择一个工具，向左侧的 Runtime 汇报目标结果，向下委派 SubAgent，或直接只读补证。SubAgent 从 Playbook 流逐个取得完整 JSON 对象，按批次接收反馈，通过 report 交回阶段结果后由 Planner 复核。Runtime 管理清单编号、差异、证据集合、权限、调用超时、接力和唯一终态，独占设备或按应用授权，可随时撤权并通过 DeviceNode 急停。</desc>
   <defs>
     <marker id="go" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#1857C6"/></marker>
     <marker id="back" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#00735F"/></marker>
@@ -57,7 +57,7 @@
     <text x="335" y="307" font-size="24" fill="#496279" font-weight="600" text-anchor="end">Runtime</text>
     <path d="M64 329H336" fill="none" stroke="#CFDCE9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="64" y="378" font-size="26" fill="#102941" font-weight="700" text-anchor="start">终态与接力</text>
-    <text x="64" y="417" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">检查证据有效性与待办</text>
+    <text x="64" y="417" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">维护清单并核对证据</text>
     <text x="64" y="452" font-size="23" fill="#30485F" font-weight="500" text-anchor="start">接续目标或提交终态</text>
     <path d="M64 489H336" fill="none" stroke="#DFE7F0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="64" y="541" font-size="26" fill="#102941" font-weight="700" text-anchor="start">委派与执行权</text>
@@ -102,10 +102,10 @@
     <text x="1228" y="601" font-size="23" fill="#496279" font-weight="600" text-anchor="end">Vision  /  AX  /  Hybrid</text>
     <rect x="450" y="627" width="382" height="120" rx="12" fill="#EDF4FF" stroke="none" stroke-width="2"/>
     <text x="641" y="675" font-size="26" fill="#1857C6" font-weight="700" text-anchor="middle">仍可推进</text>
-    <text x="641" y="714" font-size="23" fill="#30485F" font-weight="500" text-anchor="middle">逐行接收 Playbook JSONL</text>
+    <text x="641" y="714" font-size="23" fill="#30485F" font-weight="500" text-anchor="middle">按完整 JSON 对象接收指令</text>
     <rect x="850" y="627" width="382" height="120" rx="12" fill="#E5F6F0" stroke="none" stroke-width="2"/>
     <text x="1041" y="675" font-size="26" fill="#00735F" font-weight="700" text-anchor="middle">report</text>
-    <text x="1041" y="714" font-size="23" fill="#30485F" font-weight="500" text-anchor="middle">交回进展、差距与未决操作</text>
+    <text x="1041" y="714" font-size="23" fill="#30485F" font-weight="500" text-anchor="middle">交回阶段状态和摘要</text>
     <path d="M562 772V848" fill="none" stroke="#1857C6" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#go)"/>
     <text x="584" y="819" font-size="23" fill="#1857C6" font-weight="600" text-anchor="start">逐项提交批次内的调用</text>
     <path d="M925 848V774" fill="none" stroke="#00735F" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#back)"/>

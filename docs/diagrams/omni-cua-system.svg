@@ -3,7 +3,7 @@
      xml:lang="zh-CN" role="img" aria-labelledby="title desc"
      font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
   <title id="title">omni-cua 全系统目标架构</title>
-  <desc id="desc">调用方通过统一任务接口提交目标。多模态 Planner 每轮选择一个工具，委派执行、只读补证或汇报结果。SubAgent 用 report 交还委派，Planner 独立核验。模型服务整体验证 Planner 的 JSON 工具调用，逐行解析 SubAgent 的 Playbook JSONL。Runtime 为 Vision 和 Hybrid 独占设备，允许隔离的 AX 委派跨应用并行，按范围撤权和急停。工具调用经统一设备接口到同进程或远端节点，设备在五种操作系统上采集画面与控件状态、执行物理输入或语义动作，观测和回执逐层返回。停止指令直接进入设备急停路径。</desc>
+  <desc id="desc">调用方通过统一任务接口提交目标。多模态 Planner 每轮选择一个工具，委派执行、只读补证或汇报结果。SubAgent 用 report 交还委派，Planner 独立核验。模型协议层整体验证 Planner 的 JSON 工具调用，按完整对象增量解析 SubAgent 的 Playbook 指令。Runtime 为 Vision 和 Hybrid 独占设备，允许隔离的 AX 委派跨应用并行，按范围撤权和急停。工具调用经统一设备接口到同进程或远端节点，设备在五种操作系统上采集画面与控件状态、执行物理输入或语义动作，观测和回执逐层返回。停止指令直接进入设备急停路径。</desc>
   <defs>
     <marker id="go" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#1857C6"/></marker>
     <marker id="back" markerWidth="13" markerHeight="13" refX="12" refY="6.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L13 6.5 0 13Z" fill="#00735F"/></marker>
@@ -125,9 +125,9 @@
     <rect x="1330" y="260" width="310" height="648" rx="14" fill="#FFFFFF" stroke="#C4B4E4" stroke-width="2"/>
     <text x="1354" y="307" font-size="29" fill="#102941" font-weight="700" text-anchor="start">共享服务</text>
     <path d="M1354 326H1615" stroke="#D5C9F0" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-    <text x="1354" y="366" font-size="24" fill="#6443A9" font-weight="700" text-anchor="start">按角色调用模型</text>
+    <text x="1354" y="366" font-size="24" fill="#6443A9" font-weight="700" text-anchor="start">模型服务与协议层</text>
     <text x="1354" y="404" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">Planner · 图文输入 → JSON</text>
-    <text x="1354" y="440" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">SubAgent · 逐行 JSONL</text>
+    <text x="1354" y="440" font-size="22" fill="#30485F" font-weight="500" text-anchor="start">SubAgent · JSON 对象流</text>
     <rect x="1348" y="463" width="274" height="104" rx="10" fill="#F2EDFD" stroke="none" stroke-width="2"/>
     <text x="1485" y="504" font-size="23" fill="#6443A9" font-weight="700" text-anchor="middle">本地或云端推理</text>
     <text x="1485" y="543" font-size="22" fill="#30485F" font-weight="500" text-anchor="middle">LLM　/　VLM</text>
