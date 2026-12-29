@@ -221,11 +221,14 @@ impl Driver<'_> {
                 "manual_evidence":o.confirmations.last().filter(|(_,_,result)|relevant && o.state==*result).map(|_|format!("confirmation_{}",o.operation_id))}))
             }
         }
-        let (task, history) = {
+        let (task, history, dry_run) = {
             let r = self.control.lock();
-            (r.state.task.clone(), r.history.clone())
+            (r.state.task.clone(), r.history.clone(), r.state.dry_run)
         };
-        let required = json!({"task":task,"device_profile":self.live_profile,"operation_journal_available":models.store.writable(),"dry_run":self.control.lock().state.dry_run,"agents":models.available(self.node),"foreground_window":profile,"accessibility":ax,
+        let agents = models.available(self.node);
+        let example_agent = agents.first().copied().filter(|_| !dry_run);
+        let format = task.checklist.decision_format(example_agent);
+        let required = json!({"task":task,"device_profile":self.live_profile,"operation_journal_available":models.store.writable(),"dry_run":dry_run,"agents":agents,"decision_format":format,"foreground_window":profile,"accessibility":ax,
             "operations":ops,"observation":self.evidence.frame_info(),"tool_result":self.feedback,"evidence":self.evidence.latest,
             "valid_refs":self.evidence.delivered});
         let images = self
