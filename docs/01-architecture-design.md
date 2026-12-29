@@ -117,7 +117,7 @@ Runtime 管理各任务流，设备统一仲裁所有会话的写入。环境池
 - [Planner 的全局规划循环](#5-planner-全局规划与核验)核对用户目标与证据，决定委派给谁、是否需要补证，以及何时向用户汇报结果。
 - [SubAgent 的局部执行循环](#6-subagent-执行循环)在一次委派内依据观测生成操作批次，收到批次反馈后决定继续、纠错或交回报告。
 
-[![规划与执行的两个决策循环。Planner 通过 dispatch_agent 委派、inspect 补证或 report_task_result 汇报结果。SubAgent 在委派内多次调用工具并检查效果。左侧 Runtime 贯穿全程，管理执行权、运行保护、中断与终态。](diagrams/planner-decision-loops.png)](diagrams/planner-loops.svg)
+[![规划与执行的两个决策循环。Planner 通过 dispatch_agent 委派、inspect 补证或 report_task_result 汇报结果。SubAgent 在委派内多次调用工具并检查效果。左侧 Runtime 贯穿全程，管理执行权、运行保护、中断与终态。](diagrams/planner-loops.svg)](diagrams/planner-loops.svg)
 
 ### 4.1 Runtime 的职责边界
 
