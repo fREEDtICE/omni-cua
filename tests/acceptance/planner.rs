@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 mod catalog;
 mod trace;
 type Reply = mpsc::Sender<Result<Event, Infallible>>;
+mod guidance;
 struct Fixture {
     url: String,
     device: MockRemoteDevice,
