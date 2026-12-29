@@ -475,7 +475,7 @@ sequenceDiagram
 | GC-C，W3、W6、W8a 后，含已启用的 W2c | 合并别名、错误分类与恢复夹具。回放按键、局部纠错和重启编号 | 误转换、额外推理、旧代次提交和退役 ID 复用均为 0 |
 | GC-D，W8b、W8c、W9、W10 后 | 清理旧清单比较、无引用的缓存及跨角色组包路径。复跑全套、长任务和取消 | 条件与引用漂移、未释放输入、遗留有效授权和跨任务泄漏均为 0 |
 
-四次均独立使用 `refactor/gc-*` 或 `chore/gc-*` 分支、`gc-wave` 标签和本地 `GC_WAVE=1`。每次新增业务功能 0，断言与契约覆盖回退 0。提交覆盖率等价证明，执行 `python3 scripts/check-anti-bloat.py --base origin/main --gc-wave`，排除 `Cargo.lock` 后删除行数 ≥ 新增行数。不得为净删行弱化断言或擅自删除受保护测试。
+四次均独立使用 `refactor/gc-*` 或 `chore/gc-*` 分支、`gc-wave` 标签和本地 `GC_WAVE=1`。每次新增业务功能 0，断言与契约覆盖回退 0。提交覆盖率等价证明，按[工程规范 §3.3](../03-engineering-harness.md)执行 `python3 scripts/check-anti-bloat.py --base origin/<实际目标分支> --gc-wave`。排除 `Cargo.lock` 后删除行数 ≥ 新增行数。以 `codex/runtime-agent-base` 为目标时同时审计相对主线的累计净增量，清理后不得高于清理前。不得为净删行弱化断言或擅自删除受保护测试。
 
 ## 5. 如何判断是否达标
 

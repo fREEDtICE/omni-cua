@@ -123,4 +123,5 @@ authority: architecture
 - **授权范围（Sweep + Compact，零新业务功能）**：
   1. **Sweep（清冗余）**：删除零调用旧层与死分支、合并重复测试夹具、在提供 Red-Team **《覆盖率等价证明单》** 前提下退役已被高层真黑盒 E2E 完整覆盖的重复低层测试（CI 在 `gc-wave` 标签下同步绑定 `GC_WAVE=1` 与受控 `ALLOW_PROTECTED_TEST_EDIT=1`）、提纯 K3 文档与压降 `anti-bloat-baseline.json`；
   2. **Compact（小规模内部架构收敛）**：在**零新增外部业务功能、零改动 K0–K2 契约**的前提下，允许瘦身/拆分逼近阈值的大文件、抽取跨模块公共抽象、收紧内部模块边界，单次 GC 聚焦 2–3 个明确熵增点；
-- **硬验收目标**：① 零新增外部业务功能、全部不变量/契约与对应 `E2E-XX` 覆盖率零回退；② `python3 scripts/check-anti-bloat.py --base origin/main --gc-wave` 校验排除 `Cargo.lock` 后严格满足**净不膨胀（`deletions >= additions`）**。
+- **硬验收目标**：零新增外部业务功能，全部不变量、契约和对应 `E2E-XX` 覆盖率零回退。执行 `python3 scripts/check-anti-bloat.py --base origin/<实际目标分支> --gc-wave`。排除 `Cargo.lock`，计入未跟踪文件，要求相对目标分支共同祖先有实质变动且删除行数 ≥ 新增行数。
+- **主线审计**：所有 GC 都须取得 `origin/main` 并执行主线差量检查。默认对主线也要求有实质变动且净不增行。仅当实际目标为长期集成分支 `codex/runtime-agent-base` 时，以同一主线共同祖先分别统计本次 GC 前、后的累计净增行数并输出，两者之差必须 ≤ 0。已有增量保留在审计中，其他反膨胀检查不变。CI 按 PR 事件目标识别，本地按已获取的远端目标核对。缺少主线或无共同祖先时失败。目标无法确认为该集成分支时执行默认双重检查。最终向主线提交仍按主线全量差异验收。
