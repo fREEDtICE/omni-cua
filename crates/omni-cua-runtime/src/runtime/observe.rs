@@ -3,6 +3,7 @@ use super::{
     device::{EvidenceFact, Region, Tree},
     storage::now,
 };
+use crate::model_protocol::{Diagnostic, typed};
 use crate::{DeviceNode, FrameReceiver, planner::context::Answer};
 use omni_cua_model::{ModelImage, ModelTransport};
 use omni_cua_protocol::{FramePacket, ScanRequest};
@@ -161,22 +162,52 @@ enum Reading {
     History(Value),
 }
 
+fn parse_query(value: Value, index: usize) -> Result<Query, Diagnostic> {
+    let at = format!("arguments.queries[{index}]");
+    let tag = value["type"].as_str();
+    let field = if !matches!(
+        tag,
+        Some("screenshot" | "foreground_window" | "accessibility" | "history")
+    ) {
+        Some("type")
+    } else if tag == Some("accessibility")
+        && !matches!(
+            value["scope"].as_str(),
+            Some("active_window" | "focused_element")
+        )
+    {
+        Some("scope")
+    } else {
+        None
+    };
+    typed(value, &at, crate::planner::QUERIES).map_err(|mut e| {
+        if let Some(name) = field {
+            e.field = format!("{at}.{name}");
+        }
+        e
+    })
+}
+
 async fn query(
-    value: Value,
+    item: (usize, Value),
     node: &dyn DeviceNode,
     frames: &FrameReceiver,
     history: &[Answer],
     model: &str,
     after: Option<u64>,
-) -> Result<Reading, &'static str> {
-    let q: Query = serde_json::from_value(value).map_err(|_| "invalid structured query")?;
+) -> Result<Reading, Diagnostic> {
+    let (index, value) = item;
+    let q = parse_query(value, index)?;
     match q {
-        Query::Screenshot {} => screen(node, frames, after).await.map(Reading::Frame),
+        Query::Screenshot {} => screen(node, frames, after)
+            .await
+            .map(Reading::Frame)
+            .map_err(Into::into),
         Query::ForegroundWindow {} => node
             .scan(ScanRequest::default())
             .await
             .map(|s| Reading::Window(s.profile.foreground))
-            .map_err(|_| "foreground unavailable"),
+            .map_err(|_| Diagnostic::from("foreground unavailable")),
         Query::Accessibility { scope, role, name } => {
             let mut tree = tree(node, model, scope).await?;
             tree.filter(role.as_deref(), name.as_deref());
@@ -186,11 +217,23 @@ async fn query(
             task_id,
             offset,
             length,
-        } => history
-            .iter()
-            .find(|a| a.task_id == task_id)
-            .map(|a| Reading::History(a.range(offset.unwrap_or_default(), length.unwrap_or(4096))))
-            .ok_or("history unavailable"),
+        } => {
+            let invalid =
+                |key, rule| Diagnostic::rule(format!("arguments.queries[{index}].{key}"), rule);
+            let length = length.unwrap_or(4096);
+            if !(1..=4096).contains(&length) {
+                return Err(invalid("length", "1..4096 characters"));
+            }
+            let answer = history
+                .iter()
+                .find(|a| a.task_id == task_id)
+                .ok_or_else(|| invalid("task_id", "history unavailable"))?;
+            let slice = answer.range(offset.unwrap_or_default(), length);
+            if slice.get("error").is_some() {
+                return Err(invalid("offset", "offset within history"));
+            }
+            Ok(Reading::History(slice))
+        }
     }
 }
 
@@ -242,16 +285,17 @@ impl Driver<'_> {
         let node = self.node;
         self.trace
             .mark(json!({"event":"observe_start","queries":items.len()}));
-        let readings = futures_util::future::join_all(items.into_iter().map(|v| async {
-            let result = timeout(
-                Duration::from_secs(1),
-                query(v, node, frames, &history, model, after),
-            )
-            .await
-            .unwrap_or(Err("query timeout"));
-            (now(), result)
-        }))
-        .await;
+        let readings =
+            futures_util::future::join_all(items.into_iter().enumerate().map(|item| async {
+                let result = timeout(
+                    Duration::from_secs(1),
+                    query(item, node, frames, &history, model, after),
+                )
+                .await
+                .unwrap_or_else(|_| Err("query timeout".into()));
+                (now(), result)
+            }))
+            .await;
         self.trace
             .mark(json!({"event":"observe_end","readings":readings.len()}));
         let mut results = vec![];
@@ -283,7 +327,7 @@ impl Driver<'_> {
                 }
                 Ok(Reading::Window(None)) => json!({"error":"foreground unavailable"}),
                 Ok(Reading::History(h)) => h,
-                Err(e) => json!({"error":e}),
+                Err(e) => json!({"error":e.message(),"diagnostic":e}),
             };
             result["received_ms"] = json!(ts);
             results.push(result)

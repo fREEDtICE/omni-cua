@@ -42,7 +42,7 @@ fn object(props: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
 }
 
-fn parameters(name: &str) -> Value {
+pub(crate) fn parameters(name: &str) -> Value {
     let num = json!({"type":"number","minimum":0,"maximum":1});
     let point = json!({"type":"array","items":num,"minItems":2,"maxItems":2});
     let time = json!({"type":"integer","minimum":10,"maximum":30000,"multipleOf":10});
