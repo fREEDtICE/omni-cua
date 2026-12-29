@@ -152,6 +152,20 @@ class GateBaseTests(unittest.TestCase):
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         self.assertNotEqual(self.hook(GC_WAVE="1").returncode, 0)
 
+    def test_coincident_tips_keep_the_integration_audit(self):
+        self.integration_cleanup()
+        target = "codex/runtime-agent-base"
+        head = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", head)
+        for env in (dict(BASE_REF="origin/" + target), dict(GITHUB_BASE_REF=target, PR_BASE_SHA=head)):
+            with self.subTest(env=env):
+                result = self.hook(GC_WAVE="1", **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("main cumulative +0 -> -1", result.stdout)
+        main = self.hook(GITHUB_BASE_REF="main", PR_BASE_SHA=head, GC_WAVE="1")
+        self.assertEqual(main.returncode, 0, main.stderr)
+        self.assertNotIn("main cumulative", main.stdout)
+
     def test_direct_gc_ignores_shadow_branch_and_requires_remote(self):
         self.integration_cleanup()
         target = "origin/codex/runtime-agent-base"

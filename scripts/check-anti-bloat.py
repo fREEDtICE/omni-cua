@@ -430,8 +430,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[ANTI-BLOAT FAIL] GC Wave requires fetched {ref}.", file=sys.stderr)
                 return 1
             bases = [tip]
-        if bases[0] != main_sha:
-            before = integration_base(root, ref, resolve_merge_base)
+        before = integration_base(root, ref, resolve_merge_base)
+        if before or bases[0] != main_sha:
             bases.append(main_sha)
         # Link reachability depends on the working tree, not on either comparison base.
         docs_status = subprocess.call([sys.executable, str(root / "scripts/check_docs.py"), "--review"], cwd=root)
