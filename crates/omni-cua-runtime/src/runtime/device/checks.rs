@@ -19,6 +19,7 @@ mod sdk_tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    mod catalog;
     mod trace_matrix;
     struct TestNode {
         identity: String,
@@ -29,6 +30,7 @@ mod sdk_tests {
         input: Mutex<Option<InputHandler>>,
         read_only: bool,
         physical: bool,
+        denied: std::sync::atomic::AtomicBool,
         takeover_on_drag: bool,
         physical_stops: AtomicUsize,
         animate_corner: bool,
@@ -65,6 +67,7 @@ mod sdk_tests {
                 input: Mutex::default(),
                 read_only,
                 physical: false,
+                denied: Default::default(),
                 takeover_on_drag: false,
                 physical_stops: AtomicUsize::new(0),
                 animate_corner: false,
@@ -91,7 +94,7 @@ mod sdk_tests {
             })
         }
         fn physical_input_available(&self) -> bool {
-            self.physical
+            self.physical && !self.denied.load(Ordering::SeqCst)
         }
         async fn execute_managed(
             &self,
@@ -179,7 +182,7 @@ mod sdk_tests {
             ["planner", "text"].contains(&m)
         }
         fn can_write(&self) -> bool {
-            true
+            !self.denied.load(Ordering::SeqCst)
         }
         async fn read(&self, _: Region) -> Result<Tree, DeviceNodeError> {
             if self.delayed_tree.swap(false, Ordering::SeqCst) {
