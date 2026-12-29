@@ -4,7 +4,7 @@ use super::*;
 use crate::model_protocol::{Fields, VERSION, object, typed};
 use serde_json::json;
 
-pub(crate) const QUERIES: &str = "queries: 1..32 objects. Each requires type. screenshot or foreground_window: no other fields. accessibility: required scope active_window|focused_element, optional role/name strings. history: required task_id string, optional offset (integer >=0, default 0), length (1..4096 characters, default 4096). operation_id: owned operation string.";
+const QUERIES: &str = "queries: 1..32 objects. Each requires type. screenshot or foreground_window: no other fields. accessibility: required scope active_window|focused_element, optional role/name strings. history: required task_id string, optional offset (integer >=0, default 0), length (1..4096 characters, default 4096). operation_id: owned operation string.";
 const DISPATCH: &str = "agent: vision|ax|hybrid from available agents. objective: nonblank string. success_criteria: nonempty array of nonblank strings. constraints: array of nonblank strings, [] allowed. context: string. irreversible: boolean (default false). limits requires timeout_ms: positive integer, can only tighten the deadline. evidence_refs: valid string IDs, default [], no screenshot refs to AX.";
 const REPORT: &str = "status: completed|blocked. Nonblank summary string. blocked requires nonblank reason string. evidence_refs: array of current valid IDs, nonempty for completed or whenever evidence exists. Cover every verified criterion for completed.";
 const ENVELOPE: &str = "Nonblank progress string, tool name and arguments object. Follow decision_format for the checklist. No extra fields.";

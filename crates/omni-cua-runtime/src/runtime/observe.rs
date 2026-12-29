@@ -16,7 +16,7 @@ use std::{
 use tokio::time::timeout;
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Query {
     Screenshot {},
     ForegroundWindow {},
@@ -162,29 +162,35 @@ enum Reading {
     History(Value),
 }
 
-fn parse_query(value: Value, index: usize) -> Result<Query, Diagnostic> {
+fn parse_query(mut value: Value, index: usize) -> Result<Query, Diagnostic> {
     let at = format!("arguments.queries[{index}]");
-    let tag = value["type"].as_str();
-    let field = if !matches!(
-        tag,
-        Some("screenshot" | "foreground_window" | "accessibility" | "history")
-    ) {
-        Some("type")
-    } else if tag == Some("accessibility")
-        && !matches!(
-            value["scope"].as_str(),
-            Some("active_window" | "focused_element")
-        )
-    {
-        Some("scope")
-    } else {
-        None
-    };
-    typed(value, &at, crate::planner::QUERIES).map_err(|mut e| {
-        if let Some(name) = field {
-            e.field = format!("{at}.{name}");
+    // Expose the variant to serde before decoding the payload. Internally
+    // tagged enums buffer fields and lose paths on type errors.
+    let tag = value
+        .as_object_mut()
+        .and_then(|m| m.remove("type"))
+        .ok_or_else(|| Diagnostic::new("required", format!("{at}.type"), "query type"))?;
+    let tag = tag.as_str().ok_or_else(|| {
+        Diagnostic::new("invalid_type", format!("{at}.type"), "query type string")
+    })?;
+    let mut variant = serde_json::Map::new();
+    variant.insert(tag.into(), value);
+    typed(Value::Object(variant), &at, "only declared query fields").map_err(|mut error| {
+        if error.field == at && error.code == "invalid_enum" {
+            error.field.push_str(".type");
         }
-        e
+        // The protocol already describes all queries once in the prefix.
+        // A batch can return 32 independent diagnostics in one context.
+        error.expected = match error.field.rsplit('.').next() {
+            Some("type") => "screenshot|foreground_window|accessibility|history",
+            Some("scope") => "active_window|focused_element",
+            Some("task_id") => "historical task ID string",
+            Some("offset") => "nonnegative integer",
+            Some("length") => "integer 1..4096",
+            Some("role" | "name") => "string",
+            _ => error.expected,
+        };
+        error
     })
 }
 
@@ -447,6 +453,45 @@ impl Driver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_query_fields_retain_their_index_and_safe_path() {
+        for (v, key) in [
+            (
+                json!({"type":"history","task_id":"t","length":"PRIVATE_MARKER"}),
+                "length",
+            ),
+            (
+                json!({"type":"history","task_id":"t","offset":-1}),
+                "offset",
+            ),
+            (json!({"type":"history","task_id":false}), "task_id"),
+            (json!({"type":"history"}), "task_id"),
+            (
+                json!({"type":"accessibility","scope":"PRIVATE_MARKER"}),
+                "scope",
+            ),
+            (
+                json!({"type":"accessibility","scope":"focused_element","role":false}),
+                "role",
+            ),
+            (
+                json!({"type":"accessibility","scope":"active_window","name":[]}),
+                "name",
+            ),
+            (json!({"type":"PRIVATE_MARKER"}), "type"),
+        ] {
+            let err = parse_query(v, 7).err().unwrap();
+            assert_eq!(err.field, format!("arguments.queries[7].{key}"));
+            assert!(!err.message().contains("PRIVATE_MARKER"));
+        }
+        for bad in [
+            json!({"type":"foreground_window","PRIVATE_MARKER":1}),
+            json!({"type":"screenshot","focus":true}),
+            json!({"history":{"task_id":"t"}}),
+        ] {
+            assert!(parse_query(bad, 0).is_err());
+        }
+    }
     #[test]
     fn observe_only_batch_does_not_clear_a_warning_without_progress() {
         let mut progress = Progress::default();

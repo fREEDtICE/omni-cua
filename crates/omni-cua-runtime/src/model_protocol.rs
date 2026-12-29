@@ -65,6 +65,7 @@ pub(crate) fn typed<T: DeserializeOwned>(
         let mut path = at.to_owned();
         for part in err.path() {
             match part {
+                Segment::Enum { .. } => continue,
                 Segment::Seq { index } => path.push_str(&format!("[{index}]")),
                 Segment::Map { key } if known(key) => append(&mut path, key),
                 _ => break,

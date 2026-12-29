@@ -257,3 +257,26 @@ async fn e2e_08_invalid_limits_and_foreign_operation_do_not_reach_the_agent() {
     f.no_write();
     assert!(f.requests.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn e2e_19_full_inspection_delivers_every_result_in_a_32k_window() {
+    let mut dev = MockRemoteDevice::new();
+    dev.foreground = Some(("app.notes", "Notes"));
+    let mut f = Fixture::new(dev, 32768).await;
+    let r = f.task("检查窗口").await;
+    let (_, tx) = f.plan().await;
+    let mut queries = vec![json!({"type":"accessibility"}); 32];
+    queries[0] = json!({"type":"foreground_window"});
+    answer(&tx,json!({"progress":"核对","criteria":[{"id":1,"description":"查看窗口"}],"tool":"inspect","arguments":{"queries":queries}})).await;
+    let (ctx, tx) = f.plan().await;
+    let results = ctx["tool_result"].as_array().unwrap();
+    assert_eq!(results.len(), 32);
+    assert_eq!(results[0]["window"]["title"], "Notes");
+    for (idx, result) in results.iter().enumerate().skip(1) {
+        diagnostic(result, &format!("arguments.queries[{idx}].scope"));
+    }
+    answer(&tx, done(&ctx, "已检查")).await;
+    terminal(r, "completed").await;
+    f.no_write();
+    assert!(f.requests.try_recv().is_err());
+}
