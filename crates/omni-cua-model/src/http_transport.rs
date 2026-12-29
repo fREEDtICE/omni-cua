@@ -65,14 +65,14 @@ struct ChatCompletionChunk {
 
 #[derive(Debug, Deserialize)]
 struct WireUsage {
-    #[serde(default)]
-    prompt_tokens: u64,
+    #[serde(default, deserialize_with = "present_tokens")]
+    prompt_tokens: Option<u64>,
     #[serde(default)]
     prompt_cache_hit_tokens: Option<u64>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
-    #[serde(default)]
-    completion_tokens: u64,
+    #[serde(default, deserialize_with = "present_tokens")]
+    completion_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionTokensDetails>,
 }
@@ -95,19 +95,29 @@ enum SseLineOutcome {
     ReceiverClosed,
 }
 
+// Preserve rejection of explicit null, while distinguishing omission from zero.
+fn present_tokens<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 impl WireUsage {
     fn into_event(self, ttft_ms: u64) -> ModelEvent {
         let cache_hits = self
             .prompt_cache_hit_tokens
-            .or_else(|| self.prompt_tokens_details.and_then(|d| d.cached_tokens))
-            .unwrap_or(0);
+            .or_else(|| self.prompt_tokens_details.and_then(|d| d.cached_tokens));
         let reasoning_tokens = self
             .completion_tokens_details
             .and_then(|d| d.reasoning_tokens);
+        crate::diagnostics::Capture::usage(
+            self.prompt_tokens,
+            self.completion_tokens,
+            cache_hits,
+            reasoning_tokens,
+        );
         ModelEvent::Usage {
-            prompt_tokens: self.prompt_tokens,
-            prompt_cache_hit_tokens: cache_hits,
-            completion_tokens: self.completion_tokens,
+            prompt_tokens: self.prompt_tokens.unwrap_or(0),
+            prompt_cache_hit_tokens: cache_hits.unwrap_or(0),
+            completion_tokens: self.completion_tokens.unwrap_or(0),
             reasoning_tokens,
             ttft_ms,
         }
@@ -428,7 +438,7 @@ impl OpenAiCompatibleTransport {
     async fn read_entity(
         mut response: reqwest::Response,
         api_key: Option<&str>,
-        trace: &mut Option<Exchange<'_>>,
+        trace: &mut Option<Exchange>,
     ) -> Result<String, ModelTransportError> {
         let mut data = Vec::new();
         while let Some(bytes) = response.chunk().await.map_err(|err| {
@@ -449,7 +459,7 @@ impl OpenAiCompatibleTransport {
         &self,
         body: Vec<u8>,
         api_key: Option<&str>,
-        trace: &mut Option<Exchange<'_>>,
+        trace: &mut Option<Exchange>,
     ) -> Result<reqwest::Response, ModelTransportError> {
         let mut builder = self
             .client
@@ -461,6 +471,13 @@ impl OpenAiCompatibleTransport {
             builder = builder.bearer_auth(secret);
         }
         let resp = builder.send().await.map_err(|err| {
+            if let Some(t) = trace {
+                t.outcome = if err.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport_error"
+                };
+            }
             let clean = Self::scrub_secret(&err.to_string(), api_key);
             ModelTransportError::StreamAborted(format!("model HTTP request failed: {clean}"))
         })?;
@@ -489,7 +506,7 @@ impl OpenAiCompatibleTransport {
         started_at: Instant,
         api_key: Option<&str>,
         tx: &mpsc::Sender<ModelEvent>,
-        trace: &mut Option<Exchange<'_>>,
+        trace: &mut Option<Exchange>,
     ) -> Result<(), ModelTransportError> {
         let mut parser = self.parser(request);
         let mut byte_stream = resp.bytes_stream();
@@ -507,6 +524,15 @@ impl OpenAiCompatibleTransport {
                 )));
             }
             let chunk = chunk_res.map_err(|err| {
+                if self.assistant
+                    && let Some(t) = trace
+                {
+                    t.outcome = if err.is_timeout() {
+                        "timeout"
+                    } else {
+                        "stream_error"
+                    };
+                }
                 let clean = Self::scrub_secret(&err.to_string(), api_key);
                 ModelTransportError::StreamAborted(format!("model stream read failed: {clean}"))
             })?;
@@ -580,7 +606,7 @@ impl OpenAiCompatibleTransport {
         started_at: Instant,
         api_key: Option<&str>,
         tx: &mpsc::Sender<ModelEvent>,
-        trace: &mut Option<Exchange<'_>>,
+        trace: &mut Option<Exchange>,
     ) -> Result<(), ModelTransportError> {
         let body = Self::read_entity(resp, api_key, trace).await?;
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -695,11 +721,12 @@ impl ModelTransport for OpenAiCompatibleTransport {
         let body = serde_json::to_vec(&self.build_request_body(request)?).map_err(|_| {
             ModelTransportError::InvalidConfig("model request serialization failed".into())
         })?;
-        let mut trace = if self.assistant {
-            None
-        } else {
-            Exchange::begin(&body, api_key.as_deref(), self.config.stream)
-        };
+        let mut trace = Exchange::begin(
+            &body,
+            api_key.as_deref(),
+            self.config.stream,
+            self.assistant,
+        );
         let resp = self
             .send_request(body, api_key.as_deref(), &mut trace)
             .await?;
@@ -732,5 +759,27 @@ impl ModelTransport for OpenAiCompatibleTransport {
             t.outcome = "complete";
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    #[test]
+    fn missing_counts_are_unknown_to_trace_but_public_defaults_stay_zero() {
+        let usage: WireUsage = serde_json::from_str(r#"{"prompt_tokens":7}"#).unwrap();
+        assert_eq!(
+            (usage.prompt_tokens, usage.completion_tokens),
+            (Some(7), None)
+        );
+        assert!(matches!(
+            usage.into_event(1),
+            ModelEvent::Usage {
+                prompt_tokens: 7,
+                completion_tokens: 0,
+                ..
+            }
+        ));
+        assert!(serde_json::from_str::<WireUsage>(r#"{"prompt_tokens":null}"#).is_err());
     }
 }

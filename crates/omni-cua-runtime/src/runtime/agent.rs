@@ -74,6 +74,9 @@ impl Driver<'_> {
         }
         self.valid()?;
         self.grant(d.agent).await?;
+        self.trace.mark(
+            json!({"event":"assignment_start","role":d.agent,"assignment_id":self.generation}),
+        );
         let limit = d
             .limits
             .as_ref()
@@ -97,7 +100,10 @@ impl Driver<'_> {
                 assignment.run(self,model).await
             }=>match result{
                 Ok(value)=>value,
-                Err(reason)=>json!({"status":"blocked","reason":reason,"stop_reason":"interrupted"})
+                Err(reason)=>{
+                    self.trace.mark(json!({"event":"assignment_error","reason":reason}));
+                    json!({"status":"blocked","reason":reason,"stop_reason":"interrupted"})
+                }
             }
         };
         if report["reason"] == "action limit reached" {
@@ -133,6 +139,7 @@ impl Driver<'_> {
                 .latest
                 .push(json!({"source":"accessibility","tree":tree,"evidence_ref":reference}));
         }
+        self.trace.mark(json!({"event":"assignment_end","status":report["status"],"stop_reason":report["stop_reason"],"assignment_id":generation,"effects":report["effects"]}));
         Ok(report)
     }
     async fn validate_grant(&mut self, d: &Dispatch, app: Option<&String>) -> Result<(), Failure> {
@@ -340,6 +347,9 @@ impl Assignment {
         .join("\n");
         loop {
             driver.valid()?;
+            driver
+                .trace
+                .mark(json!({"event":"prepare_start","role":role}));
             let request = self.request(driver, &model, &system).await?;
             self.calls += 1;
             {
@@ -349,7 +359,11 @@ impl Assignment {
                 }
                 r.state.task.usage.calls += 1;
             }
-            let mut turn = Turn::start(model.clone(), request);
+            let mut turn = Turn::start(
+                model.clone(),
+                request,
+                driver.start_trace(Some(role), self.calls == 1),
+            );
             let mut buf = String::new();
             let mut batch = vec![];
             let mut independent = None;
@@ -367,7 +381,10 @@ impl Assignment {
                     if driver.session.models.clean(&line) != line {
                         return Err("sensitive model output refused");
                     }
-                    let value = record(&line)?;
+                    let value = record(&line).inspect_err(|e| {
+                        driver.trace.mark(json!({"event":"parse_error","reason":e}))
+                    })?;
+                    driver.trace.mark(json!({"event":"line","op":value["op"]}));
                     match value["op"].as_str() {
                         Some("look" | "end") if value.as_object().is_some_and(|o| o.len() == 1) => {
                             boundary = Some(value);
@@ -378,7 +395,8 @@ impl Assignment {
                             independent = Some(value)
                         }
                         _ => {
-                            let result = self.execute(driver, value.clone()).await?;
+                            let result =
+                                self.traced_execute(driver, &value, batch.len() + 1).await?;
                             let failed = result["ok"] == false;
                             batch.push(json!({"call":value,"result":result}));
                             if failed {
@@ -402,7 +420,11 @@ impl Assignment {
                     .and_then(|o| o.remove("op"))
                     .ok_or("invalid op")?;
                 if op == "report" {
-                    return report(value, role, &driver.evidence.frame_id);
+                    let result = report(value, role, &driver.evidence.frame_id);
+                    driver
+                        .trace
+                        .mark(json!({"event":"stage_report","valid":result.is_ok()}));
+                    return result;
                 }
                 let history = if op == "history" && value == json!({}) {
                     json!({"batches":self.pairs.len()})
@@ -431,10 +453,17 @@ impl Assignment {
                     .progress
                     .enter(&end, &self.sample, driver.threshold)?;
             }
+            driver
+                .trace
+                .mark(json!({"event":"batch_end","calls":batch.len(),"boundary":end["op"]}));
             self.post_action = true;
             self.pairs.push(json!({"batch":batch,"boundary":end}));
             if role != Agent::Ax {
+                driver.trace.mark(json!({"event":"observe_start"}));
                 driver.sample_after(look_only).await?;
+                driver
+                    .trace
+                    .mark(json!({"event":"observe_end","frame_id":driver.evidence.frame_id}));
             }
         }
     }
@@ -486,6 +515,21 @@ fn physical_plan(role: Agent, op: &str, command: &Value) -> Result<Plan, Failure
 }
 
 impl Assignment {
+    async fn traced_execute(
+        &mut self,
+        driver: &mut Driver<'_>,
+        value: &Value,
+        index: usize,
+    ) -> Result<Value, Failure> {
+        let batch = driver.trace.turn();
+        driver
+            .trace
+            .mark(json!({"event":"call","batch_id":batch,"call_id":index,"op":value["op"]}));
+        let result = self.execute(driver, value.clone()).await;
+        driver.trace.mark(json!({"event":"call_end","batch_id":batch,"call_id":index,
+            "error":result.as_ref().err(),"operation_id":result.as_ref().ok().map(|v|&v["operation_id"])}));
+        result
+    }
     async fn execute(
         &mut self,
         driver: &mut Driver<'_>,
@@ -549,6 +593,9 @@ impl Assignment {
                     .map(|s| json!(s.profile.installed_apps))
                     .map_err(|_| "scan failed");
             }
+            driver
+                .trace
+                .mark(json!({"event":"compiled","atoms":atoms.len()}));
             commands::validate_execution(&atoms)?;
             (atoms, None)
         };
@@ -561,6 +608,7 @@ impl Assignment {
         driver
             .progress
             .enter(&strategy, &self.sample, driver.threshold)?;
+        driver.trace.mark(json!({"event":"precondition_check"}));
         let (business, message_only) = driver.protected_target(&self.dispatch, &atoms, baseline)?;
         let intent = driver.control.lock().state.task.intent();
         let operation = Operation {
@@ -582,6 +630,7 @@ impl Assignment {
             observations: vec![],
         };
         let step = driver.register(operation).await?;
+        driver.trace.mark(json!({"event":"registered","step":step,"operation_id":operation_id,"baseline":baseline}));
         if ax.is_none() {
             driver.planned(&atoms, step, &operation_id).await?;
         }
@@ -597,6 +646,9 @@ impl Assignment {
         let receipts = submit(driver, ax, &generation, &operation_id, &atoms).await?;
         let (ok, count, missing) =
             driver.apply_receipts(&operation_id, &atoms, receipts.as_deref())?;
+        driver.trace.mark(
+            json!({"event":"operation_end","operation_id":operation_id,"ok":ok,"executed":count}),
+        );
         driver.pending_op = None;
         if let Some(last) = driver
             .frames
@@ -635,6 +687,28 @@ pub(super) fn is_launch(atoms: &[AtomOp]) -> bool {
 }
 
 async fn submit(
+    driver: &Driver<'_>,
+    ax: Option<SetValue<'_>>,
+    generation: &str,
+    operation_id: &str,
+    atoms: &[AtomOp],
+) -> Result<Option<Vec<AtomReceipt>>, Failure> {
+    driver
+        .trace
+        .mark(json!({"event":"device_submit","operation_id":operation_id}));
+    let result = send_to_device(driver, ax, generation, operation_id, atoms).await;
+    let tag = if result.is_ok() {
+        "device_receipt"
+    } else {
+        "device_error"
+    };
+    driver
+        .trace
+        .mark(json!({"event":tag,"operation_id":operation_id}));
+    result
+}
+
+async fn send_to_device(
     driver: &Driver<'_>,
     ax: Option<SetValue<'_>>,
     generation: &str,

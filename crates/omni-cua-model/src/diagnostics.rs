@@ -67,17 +67,30 @@ impl TaskTrace {
     pub fn record(&self, turn: u32, event: &impl serde::Serialize, secrets: &[String]) {
         let entry =
             json!({"elapsed_us":self.start.elapsed().as_micros(),"turn":turn,"event":event});
+        if self.append(&entry, secrets).is_err() {
+            eprintln!("omni-cua: diagnostic event write failed");
+        }
+    }
+    /// Append a producer-timestamped event from the managed trace writer.
+    pub fn append(&self, entry: &Value, secrets: &[String]) -> io::Result<()> {
         let raw = entry.to_string();
         let keys = secrets.iter().map(String::as_str).collect::<Vec<_>>();
         let mut out = &self.events;
         let mut line =
             crate::redact_secrets(&raw, &keys).replace("Bearer [REDACTED]", "[REDACTED]");
         if !line.starts_with('{') || serde_json::from_str::<Value>(&line).is_err() {
-            line = json!({"turn":turn,"event":"withheld"}).to_string();
+            line = json!({"turn":entry["turn"],"event":"withheld"}).to_string();
         }
-        if writeln!(out, "{line}").is_err() {
-            eprintln!("omni-cua: diagnostic event write failed");
-        }
+        writeln!(out, "{line}")
+    }
+
+    /// Publish only after all enqueued turns, including aborted streams, have drained.
+    pub fn close(self, dropped: u64, errors: u64) -> io::Result<()> {
+        let tmp = self.root.join("closed.tmp");
+        let mut f = file(&tmp)?;
+        writeln!(f, "{}", json!({"dropped":dropped,"errors":errors}))?;
+        drop(f);
+        fs::rename(tmp, self.root.join("closed.json"))
     }
 
     pub fn turn(&self, n: u32) -> PathBuf {
@@ -92,76 +105,9 @@ impl TaskTrace {
 const LIMIT: usize = 32 * 1024 * 1024;
 const CHUNK_LIMIT: usize = 65536;
 
-pub(super) struct Exchange<'a> {
-    dir: PathBuf,
-    key: Option<&'a str>,
-    start: Instant,
-    request: &'static str,
-    pub status: Option<u16>,
-    pub outcome: &'static str,
-    stream: bool,
-    data: Vec<u8>,
-    chunks: Vec<(u128, usize)>,
-    last_chunk_unix_us: Option<u128>,
-    overflow: bool,
-}
-
-impl<'a> Exchange<'a> {
-    pub fn begin(body: &[u8], key: Option<&'a str>, stream: bool) -> Option<Self> {
-        let dir = TURN.try_with(Clone::clone).ok().flatten()?;
-        directory(&dir)
-            .map_err(|_| eprintln!("omni-cua: cannot create model trace"))
-            .ok()?;
-        let mut log = Self {
-            dir,
-            key,
-            start: Instant::now(),
-            request: "pending",
-            status: None,
-            outcome: "aborted",
-            stream,
-            data: Vec::new(),
-            chunks: Vec::new(),
-            last_chunk_unix_us: None,
-            overflow: false,
-        };
-        log.request = log.save("request.json", body);
-        Some(log)
-    }
-    pub fn chunk(&mut self, bytes: &[u8]) {
-        self.last_chunk_unix_us = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_micros());
-        if self.chunks.len() >= CHUNK_LIMIT || bytes.len() > LIMIT.saturating_sub(self.data.len()) {
-            self.overflow = true;
-        } else if !self.overflow {
-            self.chunks
-                .push((self.start.elapsed().as_micros(), bytes.len()));
-            self.data.extend_from_slice(bytes);
-        }
-    }
-    fn save(&self, name: &str, bytes: &[u8]) -> &'static str {
-        if bytes.len() > LIMIT {
-            return "too_large";
-        }
-        let Ok(body) = std::str::from_utf8(bytes) else {
-            return "invalid_utf8";
-        };
-        let secrets = self.key.iter().copied().collect::<Vec<_>>();
-        if crate::redact_secrets(body, &secrets) != body || has_encoded_secret(body, &secrets) {
-            return "withheld";
-        }
-        if file(&self.dir.join(name))
-            .and_then(|mut f| f.write_all(bytes))
-            .is_err()
-        {
-            eprintln!("omni-cua: diagnostic body write failed");
-            return "write_failed";
-        }
-        "saved"
-    }
-}
+mod wire;
+pub(super) use wire::Exchange;
+pub use wire::{Capture, Wire, WireEvent};
 
 // Scan decoded fields too: JSON escapes and multiple SSE deltas can hide a credential.
 fn has_encoded_secret(text: &str, secrets: &[&str]) -> bool {
@@ -180,7 +126,15 @@ fn has_encoded_secret(text: &str, secrets: &[&str]) -> bool {
     }
     let mut streams = std::collections::BTreeMap::<String, String>::new();
     for line in text.lines().filter_map(|s| s.trim().strip_prefix("data:")) {
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
+        // An incomplete delta may contain the other half of a key from an
+        // earlier record. Never archive SSE that cannot be scanned in full.
+        if line.trim() == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return true;
+        };
+        {
             if check(&v, secrets) {
                 return true;
             }
@@ -211,31 +165,6 @@ fn has_encoded_secret(text: &str, secrets: &[&str]) -> bool {
         .any(|s| crate::redact_secrets(s, secrets) != *s)
 }
 
-impl Drop for Exchange<'_> {
-    fn drop(&mut self) {
-        let name = if self.stream {
-            "response.sse"
-        } else {
-            "response.json"
-        };
-        let response = if self.overflow {
-            "too_large"
-        } else if self.status.is_none() {
-            "no_response"
-        } else {
-            self.save(name, &self.data)
-        };
-        let meta = json!({"status":self.status,"outcome":self.outcome,"request":self.request,"response":response,
-            "elapsed_us":self.start.elapsed().as_micros(),"last_chunk_unix_us":self.last_chunk_unix_us,"chunks":self.chunks});
-        if file(&self.dir.join("meta.json"))
-            .and_then(|mut f| f.write_all(meta.to_string().as_bytes()))
-            .is_err()
-        {
-            eprintln!("omni-cua: diagnostic metadata write failed");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +175,11 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"token\"}}]}\n"
         );
         assert!(has_encoded_secret(raw, &["synthetictoken"]));
+        assert!(has_encoded_secret(
+            &raw[..raw.len() - 2],
+            &["synthetictoken"]
+        ));
+        assert!(!has_encoded_secret("prefix", &["synthetictoken"]));
         assert!(has_encoded_secret(
             r#"{"sample":"synthetic\u0074oken"}"#,
             &["synthetictoken"]

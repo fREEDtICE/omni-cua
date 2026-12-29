@@ -30,6 +30,7 @@ struct Binding {
 pub(super) struct Models {
     pub planner: Arc<OpenAiCompatibleTransport>,
     agents: Vec<(Agent, Arc<OpenAiCompatibleTransport>)>,
+    names: Roles,
     keys: Vec<String>,
     initial_keys: Vec<String>,
     pub store: Arc<Store>,
@@ -130,13 +131,13 @@ impl Models {
         for (role, name, needs) in [
             (
                 Agent::Vision,
-                roles.vision,
+                roles.vision.clone(),
                 &["text", "image", "vision"][..],
             ),
-            (Agent::Ax, roles.ax, &["text", "ax"][..]),
+            (Agent::Ax, roles.ax.clone(), &["text", "ax"][..]),
             (
                 Agent::Hybrid,
-                roles.hybrid,
+                roles.hybrid.clone(),
                 &["text", "image", "vision", "ax"][..],
             ),
         ] {
@@ -153,6 +154,7 @@ impl Models {
             .join("runtime-state");
         Ok(Self {
             planner,
+            names: roles,
             agents,
             initial_keys: keys
                 .iter()
@@ -196,13 +198,23 @@ impl Models {
         }
         serde_json::from_str(&safe).map_err(|_| "unsafe event suppressed")
     }
-    pub fn clean(&self, text: &str) -> String {
-        let keys: Vec<_> = self
-            .keys
+    pub fn alias(&self, agent: Option<Agent>) -> Option<&str> {
+        match agent {
+            None => Some(&self.names.planner),
+            Some(Agent::Vision) => self.names.vision.as_deref(),
+            Some(Agent::Ax) => self.names.ax.as_deref(),
+            Some(Agent::Hybrid) => self.names.hybrid.as_deref(),
+        }
+    }
+    pub fn secrets(&self) -> Vec<String> {
+        self.keys
             .iter()
             .flat_map(|key| crate::task_context::resolve_exact_secrets(Some(key)))
             .chain(self.initial_keys.iter().cloned())
-            .collect();
+            .collect()
+    }
+    pub fn clean(&self, text: &str) -> String {
+        let keys = self.secrets();
         crate::redact_secrets(text, &keys.iter().map(String::as_str).collect::<Vec<_>>())
     }
 }

@@ -9,6 +9,7 @@ mod effects;
 mod models;
 mod observe;
 mod storage;
+mod trace;
 pub use access::{Input, Preference, Scope};
 pub use device::{BusinessObject, EvidenceFact, Node, Region, SemanticDevice, SetValue, Tree};
 #[cfg(target_os = "macos")]
@@ -189,6 +190,7 @@ pub(crate) struct Invocation<'a> {
 }
 
 struct Driver<'a> {
+    trace: trace::Trace,
     session: &'a Session,
     node: &'a dyn DeviceNode,
     control: Control,
@@ -247,6 +249,7 @@ impl Session {
         } = inv;
         let permit = control.lock().permit;
         let mut driver = Driver {
+            trace: trace::Trace::open(&control, &self.models),
             session: self,
             node: self.node.as_ref(),
             control,
@@ -289,6 +292,11 @@ impl Session {
                 Err("runtime interrupted")
             }
         };
+        if let Err(reason) = &outcome {
+            driver
+                .trace
+                .mark(json!({"event":"run_stopped","reason":reason}));
+        }
         driver.finish(outcome).await;
     }
 
@@ -371,7 +379,7 @@ impl Driver<'_> {
                 biased;
                 _=crate::frame_wait::wait_single_cancel(cancel)=>return Err(CANCEL),
                 _=sse.closed()=>return Err(CANCEL),
-                _=signals.changed()=>continue,
+                _=signals.changed()=>{self.trace.mark(json!({"event":"control_changed"}));continue},
                 _=elapsed(duration)=>return Err(LIMIT),
                 _=async{if let Some(rx)=frames{crate::wait_disconnected(&rx).await}else{std::future::pending().await}}=>return Err("device disconnected"),
                 result=async{
@@ -477,6 +485,8 @@ impl Driver<'_> {
             dirty_rects: p.dirty_rects.clone(),
         })
         .await?;
+        self.trace
+            .mark(json!({"event":"first_frame","frame_seq":initial.packet.frame_seq}));
         self.evidence.set_frame(initial);
         let mut r = self.control.lock();
         if !r.valid(self.epoch) {
@@ -489,6 +499,7 @@ impl Driver<'_> {
 
     async fn send(&self, event: SseEvent) -> Result<(), Failure> {
         let event = self.session.models.redacted(event)?;
+        self.trace.sse(&event);
         timeout(TIMEOUT, self.sse.send(event))
             .await
             .map_err(|_| "event client stalled")?
@@ -613,6 +624,7 @@ impl Driver<'_> {
         // Cleanup and the durable in-process result precede delivery. Never
         // turn a full channel into silent EOF or hold a device slot waiting
         // on a client. Only the single committed terminal can be pending.
+        self.trace.sse(&terminal);
         if let Err(mpsc::error::TrySendError::Full(event)) = self.sse.try_send(terminal) {
             let tx = self.sse.clone();
             tokio::spawn(async move {

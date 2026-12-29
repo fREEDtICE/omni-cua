@@ -9,20 +9,47 @@ use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 /// Dropping the receiving turn aborts its HTTP stream. A sender disappearing
 /// doesn't seal a decision; the transport must also validate the finish reason.
 pub(super) struct Turn {
+    first: bool,
     rx: mpsc::Receiver<ModelEvent>,
     worker: JoinSet<Result<(), omni_cua_model::ModelTransportError>>,
 }
 impl Turn {
-    pub fn start(model: Arc<OpenAiCompatibleTransport>, request: ModelTurnRequest) -> Self {
+    pub fn start(
+        model: Arc<OpenAiCompatibleTransport>,
+        request: ModelTurnRequest,
+        sink: Option<super::trace::Sink>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(16);
         let mut worker = JoinSet::new();
-        worker.spawn(async move { model.stream_assistant(&request, tx).await });
-        Self { rx, worker }
+        worker.spawn(async move {
+            let stream = model.stream_assistant(&request, tx);
+            if let Some(sink) = sink {
+                omni_cua_model::diagnostics::Capture::scope(
+                    sink.private,
+                    move |e| sink.wire(e),
+                    stream,
+                )
+                .await
+            } else {
+                stream.await
+            }
+        });
+        Self {
+            first: true,
+            rx,
+            worker,
+        }
     }
     pub async fn piece(&mut self, driver: &Driver<'_>) -> Result<Option<String>, Failure> {
         while let Some(event) = self.rx.recv().await {
             match event {
-                ModelEvent::AssistantDelta(text) => return Ok(Some(text)),
+                ModelEvent::AssistantDelta(text) => {
+                    if self.first && !text.trim().is_empty() {
+                        self.first = false;
+                        driver.trace.mark(json!({"event":"first_content"}));
+                    }
+                    return Ok(Some(text));
+                }
                 ModelEvent::Usage {
                     prompt_tokens,
                     prompt_cache_hit_tokens,
@@ -77,11 +104,15 @@ impl Driver<'_> {
         Ok(())
     }
     fn correct(&mut self, reason: impl Into<String>) -> Result<Step, Failure> {
+        let reason = reason.into();
+        self.trace
+            .mark(json!({"event":"planner_rejection","reason":reason}));
+        self.trace.trigger = Some("planner_correction");
         self.errors += 1;
         if self.errors > 2 {
             return Err("Planner protocol failure after two corrections");
         }
-        self.feedback = json!({"error":reason.into(),"correction":self.errors});
+        self.feedback = json!({"error":reason,"correction":self.errors});
         Ok(Step::Next)
     }
 
@@ -102,6 +133,8 @@ impl Driver<'_> {
                 // change was detected. Wait for a later source sample.
                 return Ok(());
             }
+            self.trace.mark(json!({"event":"refresh","frame_seq":screen.packet.frame_seq,
+                "same_pixels":self.evidence.image.as_ref().map(|f| f.fingerprint==screen.fingerprint)}));
             self.evidence.set_frame(screen);
             self.evidence.summary = None;
             self.cancel_summary();
@@ -128,6 +161,8 @@ impl Driver<'_> {
                 s.can_share_with_model(&self.session.models.planner.config().model)
             });
         if moved || revoked {
+            self.trace
+                .mark(json!({"event":"window_changed","revoked":revoked}));
             let cached = self
                 .frames
                 .as_ref()
@@ -261,6 +296,8 @@ impl Driver<'_> {
             }
             run.state.task.checklist.expire(&self.evidence.delivered);
         }
+        self.trace
+            .mark(json!({"event":"prepare_start","role":"planner"}));
         let mut request = self.context()?;
         self.prepare(&mut request)?;
         let model = self.session.models.planner.clone();
@@ -268,7 +305,8 @@ impl Driver<'_> {
         let token = self.control.lock().request(self.epoch)?;
         self.control.save().await?;
         self.valid()?;
-        let mut turn = Turn::start(model, request);
+        let first = self.pairs.is_empty() && self.errors == 0;
+        let mut turn = Turn::start(model, request, self.start_trace(None, first));
         let mut output = String::new();
         timeout(limit, async {
             while let Some(delta) = turn.piece(self).await? {
@@ -280,7 +318,10 @@ impl Driver<'_> {
         .map_err(|_| "Planner request timeout")??;
         let mut checklist = self.control.lock().state.task.checklist.clone();
         let clean = self.session.models.clean(&output);
+        self.trace.mark(json!({"event":"validation_start"}));
         let result = checklist.decide(&clean, &self.evidence.delivered);
+        self.trace
+            .mark(json!({"event":"planner_validation","valid":result.is_ok()}));
         self.valid()?;
         self.control.lock().consume(self.epoch, token, checklist)?;
         self.control.save().await?;
@@ -332,8 +373,12 @@ impl Driver<'_> {
             self.repeats = 0
         }
         self.previous = Some(strategy);
+        self.trace
+            .mark(json!({"event":"planner_tool","tool":call_json["tool"]}));
+        let planner_turn = self.trace.turn();
         let feedback = match call.tool {
             Tool::Inspect(q) => {
+                self.trace.trigger = Some("inspection_result");
                 if q.operation_id
                     .as_ref()
                     .is_some_and(|id| !self.control.lock().state.operations.contains(id))
@@ -346,7 +391,10 @@ impl Driver<'_> {
                 self.progress(&call.progress)?;
                 self.inspect(q.queries, q.operation_id.as_deref()).await?
             }
-            Tool::Dispatch(d) => self.dispatch(d, &call.progress).await?,
+            Tool::Dispatch(d) => {
+                self.trace.trigger = Some("assignment_result");
+                self.dispatch(d, &call.progress).await?
+            }
             Tool::Report(r) => {
                 let ok = r.status == ResultStatus::Completed;
                 if ok {
@@ -377,12 +425,17 @@ impl Driver<'_> {
                 }
                 let mut run = self.control.lock();
                 let advance = run.advance(self.epoch, summary, ok)?;
+                self.trace
+                    .mark(json!({"event":"report_accepted","completed":ok}));
                 return Ok(match advance {
                     Advance::Finish(a) => Step::End(a),
                     Advance::Continue => Step::Goal,
                 });
             }
         };
+        self.trace.mark(
+            json!({"event":"tool_result","planner_turn":planner_turn,"status":feedback["status"]}),
+        );
         self.errors = 0;
         self.feedback = feedback;
         if self.repeats == self.threshold {

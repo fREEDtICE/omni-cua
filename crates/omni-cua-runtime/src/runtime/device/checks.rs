@@ -19,6 +19,7 @@ mod sdk_tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    mod trace_matrix;
     struct TestNode {
         identity: String,
         frames: watch::Sender<Option<FramePacket>>,

@@ -240,6 +240,8 @@ impl Driver<'_> {
             None
         };
         let node = self.node;
+        self.trace
+            .mark(json!({"event":"observe_start","queries":items.len()}));
         let readings = futures_util::future::join_all(items.into_iter().map(|v| async {
             let result = timeout(
                 Duration::from_secs(1),
@@ -250,6 +252,8 @@ impl Driver<'_> {
             (now(), result)
         }))
         .await;
+        self.trace
+            .mark(json!({"event":"observe_end","readings":readings.len()}));
         let mut results = vec![];
         for (ts, reading) in readings {
             let mut result = match reading {
