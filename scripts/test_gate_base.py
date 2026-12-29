@@ -124,6 +124,76 @@ class GateBaseTests(unittest.TestCase):
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         self.assertNotEqual(self.hook(GC_WAVE="1").returncode, 0)
 
+    def integration_cleanup(self):
+        self.install_gate_scripts()
+        extra = self.repo / "extra"
+        extra.write_text("one\ntwo\nthree\n")
+        self.git("add", "extra")
+        self.git("commit", "-qm", "previous growth")
+        self.git("update-ref", "refs/remotes/origin/codex/runtime-agent-base", "HEAD")
+        extra.write_text("one\ntwo\n")
+        return extra
+
+    def test_integrated_gc_counts_only_cleanup_and_audits_main(self):
+        extra = self.integration_cleanup()
+        target = "origin/codex/runtime-agent-base"
+        self.git("branch", target, self.main)
+        result = self.hook(BASE_REF=target, GC_WAVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("main cumulative +3 -> +2", result.stdout)
+        self.git("config", "branch.feature.gh-merge-base", "codex/runtime-agent-base")
+        self.assertEqual(self.hook(GC_WAVE="1").returncode, 0)
+        (self.repo / "untracked").write_text("four\nfive\n")
+        self.assertNotEqual(self.hook(GC_WAVE="1").returncode, 0)
+        (self.repo / "untracked").unlink()
+        extra.write_text("one\ntwo\nthree\n")
+        self.assertNotEqual(self.hook(GC_WAVE="1").returncode, 0)
+        extra.write_text("one\n")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.assertNotEqual(self.hook(GC_WAVE="1").returncode, 0)
+
+    def test_coincident_tips_keep_the_integration_audit(self):
+        self.integration_cleanup()
+        target = "codex/runtime-agent-base"
+        head = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", head)
+        for env in (dict(BASE_REF="origin/" + target), dict(GITHUB_BASE_REF=target, PR_BASE_SHA=head)):
+            with self.subTest(env=env):
+                result = self.hook(GC_WAVE="1", **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("main cumulative +0 -> -1", result.stdout)
+        main = self.hook(GITHUB_BASE_REF="main", PR_BASE_SHA=head, GC_WAVE="1")
+        self.assertEqual(main.returncode, 0, main.stderr)
+        self.assertNotIn("main cumulative", main.stdout)
+
+    def test_direct_gc_ignores_shadow_branch_and_requires_remote(self):
+        self.integration_cleanup()
+        target = "origin/codex/runtime-agent-base"
+        self.git("branch", target, self.main)
+
+        def check():
+            return subprocess.run(
+                ["python3", "scripts/check-anti-bloat.py", "--base", target, "--gc-wave"],
+                cwd=self.repo, env=self.env, capture_output=True, text=True,
+            )
+
+        result = check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("main cumulative +3 -> +2", result.stdout)
+        self.git("update-ref", "-d", "refs/remotes/" + target)
+        self.assertNotEqual(check().returncode, 0)
+
+    def test_integrated_gc_requires_actual_event_target(self):
+        self.integration_cleanup()
+        target = "codex/runtime-agent-base"
+        self.git("update-ref", "refs/remotes/origin/team/integration", "HEAD")
+        self.assertNotEqual(self.hook(GC_WAVE="1").returncode, 0)
+        result = self.hook(GITHUB_BASE_REF=target, GC_WAVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("main cumulative +3 -> +2", result.stdout)
+        other = self.hook(GITHUB_BASE_REF="team/integration", BASE_REF="origin/" + target, GC_WAVE="1")
+        self.assertNotEqual(other.returncode, 0)
+
     def test_diverged_target_uses_the_fork_point(self):
         self.git("checkout", "-q", "--detach", self.integration)
         new_tip = self.commit("target-only")

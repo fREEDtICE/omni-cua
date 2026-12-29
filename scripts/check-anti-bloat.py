@@ -29,6 +29,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from gc_wave import check_gc_wave, integration_base, remote_tip
 from rust_lexer import IDENT_RE, PUB_USE_BLOCK_RE, norm_ident, strip_rust_comments  # noqa: E402
 from rust_syntax import (  # noqa: E402
     body_calls_fn,
@@ -72,7 +73,6 @@ SKIP_PUB_FN_NAMES = {
 DUAL_TRACK_SUFFIX_RE = re.compile(
     r"^([a-z][a-z0-9_]{2,})_(with_[a-z0-9_]+|v[1-9]\d*|new|old|detached|strict|atomic|safe|checked|honest|legacy|compat|next|alt|impl)$"
 )
-GENERATED_OR_LOCK_FILES = {"Cargo.lock"}
 
 
 def list_repo_files(root: Path) -> list[str]:
@@ -296,45 +296,9 @@ def check_dual_track_diff(root: Path, merge_base: str, scan: dict) -> list[str]:
     return errors
 
 
-def check_gc_wave(root: Path, merge_base: str) -> tuple[list[str], int, int]:
-    """Verify deletions >= additions (net <= 0) across non-lock tracked + untracked files for GC Wave PRs."""
-    numstat = subprocess.check_output(
-        ["git", "-c", "core.quotepath=false", "diff", "--no-renames", "--numstat", merge_base],
-        cwd=root,
-        text=True,
-    )
-    additions = deletions = 0
-    for line in numstat.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 3 and parts[0] != "-" and parts[1] != "-" and parts[2] not in GENERATED_OR_LOCK_FILES:
-            additions += int(parts[0])
-            deletions += int(parts[1])
-
-    untracked = (
-        subprocess.check_output(
-            ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard"],
-            cwd=root,
-        )
-        .decode("utf-8", errors="replace")
-        .split("\0")
-    )
-    for rel in untracked:
-        if rel and rel not in GENERATED_OR_LOCK_FILES and (root / rel).is_file():
-            additions += len((root / rel).read_text(encoding="utf-8", errors="replace").splitlines())
-
-    errs = []
-    if additions == 0 and deletions == 0:
-        errs.append("GC-WAVE VIOLATION: empty non-lock diff (+0 / -0); a GC Wave must perform real cleanup/compaction.")
-    elif deletions < additions:
-        errs.append(
-            f"GC-WAVE VIOLATION: expected deletions >= additions (net <= 0, excluding lock files), "
-            f"got +{additions} / -{deletions} (net {additions - deletions:+d})."
-        )
-    return errs, additions, deletions
-
-
 def evaluate(
-    root: Path, baseline_path: Path, base_ref: str | None = None, gc_wave: bool = False
+    root: Path, baseline_path: Path, base_ref: str | None = None, gc_wave: bool = False,
+    audit_before: str | None = None,
 ) -> tuple[int, list[str], str]:
     """Run all anti-bloat gates against `root` and `baseline_path`."""
     merge_base: str | None = None
@@ -390,7 +354,7 @@ def evaluate(
     if merge_base:
         errors.extend(check_dual_track_diff(root, merge_base, scan))
         if gc_wave:
-            gw_errs, a, d = check_gc_wave(root, merge_base)
+            gw_errs, a, d = check_gc_wave(root, merge_base, audit_before)
             errors.extend(gw_errs)
             gc_summary = f"; gc-wave +{a}/-{d} (net {a - d:+d})"
 
@@ -407,7 +371,7 @@ def evaluate(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="omni-cua Unified Mechanical Anti-Bloat Gate")
     parser.add_argument("--base", default=None, help="Git base ref for dual-track, ratchet & gc-wave checks")
-    parser.add_argument("--gc-wave", action="store_true", help="Require net non-growth vs --base and origin/main")
+    parser.add_argument("--gc-wave", action="store_true", help="Require net non-growth vs --base and audit origin/main per engineering §3.3")
     parser.add_argument("--write-baseline", action="store_true", help="Regenerate scripts/anti-bloat-baseline.json")
     parser.add_argument("--self-test", action="store_true", help="Run tests/contracts/anti_bloat_test.py")
     args = parser.parse_args(argv)
@@ -451,27 +415,32 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     bases = [args.base]
+    before = None
     docs_status = 0
     if gc_wave:
-        # Engineering harness §3.3 also requires non-growth against main, even for stacked PRs.
-        main_ref = subprocess.run(
-            ["git", "show-ref", "--verify", "--hash", "refs/remotes/origin/main"],
-            cwd=root, capture_output=True, text=True,
-        )
-        if main_ref.returncode != 0:
+        # Always run the full ratchet and dual-track checks against main.
+        main_sha = remote_tip(root, "refs/remotes/origin/main")
+        if not main_sha:
             print("[ANTI-BLOAT FAIL] GC Wave requires fetched origin/main.", file=sys.stderr)
             return 1
-        main_sha = main_ref.stdout.strip()
-        if args.base in ("origin/main", "refs/remotes/origin/main", main_sha):
-            bases = [main_sha]
-        else:
+        ref = "refs/remotes/" + args.base if args.base.startswith("origin/") else args.base
+        if ref.startswith("refs/remotes/"):
+            tip = remote_tip(root, ref)
+            if not tip:
+                print(f"[ANTI-BLOAT FAIL] GC Wave requires fetched {ref}.", file=sys.stderr)
+                return 1
+            bases = [tip]
+        before = integration_base(root, ref, resolve_merge_base)
+        if before or bases[0] != main_sha:
             bases.append(main_sha)
         # Link reachability depends on the working tree, not on either comparison base.
         docs_status = subprocess.call([sys.executable, str(root / "scripts/check_docs.py"), "--review"], cwd=root)
-    for base in bases:
+    for index, base in enumerate(bases):
         if gc_wave:
             print(f"[GC-WAVE] Checking {base}")
-        code, errors, summary = evaluate(root, baseline_path, base_ref=base, gc_wave=gc_wave)
+        code, errors, summary = evaluate(
+            root, baseline_path, base_ref=base, gc_wave=gc_wave, audit_before=before if index else None
+        )
         if code != 0:
             for e in errors:
                 print(f"[ANTI-BLOAT FAIL] {e}", file=sys.stderr)

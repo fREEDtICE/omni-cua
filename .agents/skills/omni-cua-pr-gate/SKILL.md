@@ -44,7 +44,9 @@ Commit 后、Push 前，刷新实际目标分支并复核差量门禁。GC Wave 
 
 ```bash
 git fetch origin
-base=$(bash scripts/resolve-gate-base.sh) || exit 1
+resolved=$(bash scripts/resolve-gate-base.sh --with-target) || exit 1
+base=${resolved%% *}
+export GATE_TARGET="${resolved#* }"
 bash scripts/check-anti-cheat.sh "$base"
 python3 scripts/check-anti-bloat.py --base "$base"
 bash scripts/check-knowledge-layers.sh "$base"
