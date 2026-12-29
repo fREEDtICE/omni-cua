@@ -39,6 +39,7 @@ python3 scripts/check-arch-deps.py
 python3 scripts/affected-crates.py --self-test
 python3 scripts/test_gate_base.py
 python3 scripts/test_e2e_attribution.py
+python3 scripts/test_managed_trace.py
 python3 scripts/check-anti-bloat.py --self-test
 python3 scripts/check-anti-bloat.py --base "$BASE_REF"
 

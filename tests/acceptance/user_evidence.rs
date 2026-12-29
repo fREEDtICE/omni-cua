@@ -486,6 +486,53 @@ impl Timeline {
         }
     }
 
+    pub(super) fn first_plan(&self) -> Option<Value> {
+        self.wire
+            .split(|&b| b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Value>(l.strip_prefix(b"data:")?).ok())
+            .find(|e| e["event"] == "action_planned")
+    }
+
+    pub(super) fn alpha_first(&self, state: &Value) -> Option<bool> {
+        let plan = self.first_plan()?;
+        let atom = &plan["atoms"][0];
+        if atom["op"] != "text_input" {
+            return Some(false);
+        }
+        if atom["text"] != "[REDACTED]" {
+            return atom["text"].as_str().map(|s| s == "alpha");
+        }
+        let mut actions = self
+            .timings
+            .iter()
+            .filter(|(name, _)| matches!(name.as_str(), "action_planned" | "action_executed"));
+        let (start, a) = actions.next()?;
+        let (end, b) = actions.next()?;
+        let ack = self
+            .wire
+            .split(|&b| b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Value>(l.strip_prefix(b"data:")?).ok())
+            .find(|e| e["event"] == "action_executed")?;
+        let change = state["changeTimes"].as_array()?.first()?;
+        let us = change[0].as_u64()? as u128;
+        if plan["step"] != 1
+            || ack["step"] != 1
+            || ack["receipts"][0]["op"] != "text_input"
+            || ack["receipts"][0]["ok"] != true
+            || start != "action_planned"
+            || end != "action_executed"
+            || us < *a
+            || us > *b
+        {
+            return None;
+        }
+        match change[1].as_i64()? {
+            1 => Some(true),
+            2..=6 => Some(false),
+            _ => None,
+        }
+    }
+
     pub(super) fn ack(&self) -> Option<u128> {
         self.timings
             .iter()
@@ -702,4 +749,18 @@ fn e2e_01_requires_real_scroll_and_final_bottom_position() {
         assert!(!page_at_bottom(&wrong));
     }
     assert!(!page_at_bottom(&json!({"top":0,"limit":0,"scrolled":true})));
+}
+
+#[test]
+fn e2e_08_redacted_input_needs_a_corresponding_editor_change() {
+    let mut log = Timeline::default();
+    log.receive(b"event: action_planned\ndata: {\"event\":\"action_planned\",\"step\":1,\"atoms\":[{\"op\":\"text_input\",\"text\":\"[REDACTED]\"}]}\n\n",100);
+    assert_eq!(log.alpha_first(&serde_json::json!({})), None);
+    log.receive(b"event: action_executed\ndata: {\"event\":\"action_executed\",\"step\":1,\"receipts\":[{\"op\":\"text_input\",\"ok\":true}]}\n\n",130);
+    let first = |t, v| log.alpha_first(&serde_json::json!({"changeTimes":[[t,v]]}));
+    assert_eq!(first(117, 1), Some(true));
+    assert_eq!(first(117, 3), Some(false));
+    assert_eq!(first(117, -1), None);
+    assert_eq!(first(95, 1), None);
+    assert_eq!(first(132, 1), None);
 }

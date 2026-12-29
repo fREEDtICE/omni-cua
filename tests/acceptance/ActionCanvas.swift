@@ -13,6 +13,18 @@ final class Editor: NSTextView {
     private let prefixes = ["alpha", "alpha\nbeta", "alpha\nbeta\ngamma"]
     private(set) var returns: [Int] = []
     private(set) var returnSequenceOK = true
+    // Record only ordinal progress against the known fixture. Never log text.
+    private(set) var changeTimes: [[Int]] = []
+    var prefixIndex: Int {
+        ["", "alpha", "alpha\n", "alpha\nbeta", "alpha\nbeta\n", "alpha\nbeta\ngamma",
+         "alpha\nbeta\ngamma\n"].firstIndex(of: string) ?? -1
+    }
+    override func didChangeText() {
+        super.didChangeText()
+        if changeTimes.count < 64 {
+            changeTimes.append([Int(Date().timeIntervalSince1970 * 1_000_000), prefixIndex])
+        }
+    }
 
     override func keyDown(with event: NSEvent) {
         guard event.keyCode == 36 || event.keyCode == 76 else {
@@ -253,6 +265,7 @@ final class Canvas: NSView, WKScriptMessageHandler {
             "down": down || CGEventSource.buttonState(.combinedSessionState, button: .left),
             "pressed": down, "selected": selected.count, "slider": slider,
             "scrolled": scrolled, "text": editor?.string ?? text, "strokes": ink.count,
+            "prefixIndex": editor?.prefixIndex ?? -1, "changeTimes": editor?.changeTimes ?? [],
             "returns": editor?.returns ?? [], "returnSequenceOK": editor?.returnSequenceOK ?? false,
             "editing": editor != nil && window?.firstResponder === editor,
             "points": (ink.last ?? []).map { [$0.x, $0.y] }

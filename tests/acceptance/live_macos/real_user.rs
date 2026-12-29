@@ -383,7 +383,7 @@ async fn e2e_18_circle() {
     );
 }
 
-fn first_action_end(dir: &std::path::Path, pid: u32) -> Option<u64> {
+fn task_dir(dir: &std::path::Path, pid: u32) -> Option<std::path::PathBuf> {
     let mut tasks = std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
@@ -397,12 +397,53 @@ fn first_action_end(dir: &std::path::Path, pid: u32) -> Option<u64> {
     if tasks.next().is_some() {
         return None;
     }
-    let events = std::fs::read_to_string(task.join("events.jsonl")).ok()?;
-    let n = crate::user_evidence::first_receipt_turn(&events)?;
+    Some(task)
+}
+
+fn first_action_end(
+    task: &std::path::Path,
+    events: &str,
+    operation: Option<&str>,
+    managed: bool,
+) -> Option<u64> {
+    let n = crate::user_evidence::first_receipt_turn(events)?;
+    if managed {
+        let op = operation?;
+        let closed: Value =
+            serde_json::from_slice(&std::fs::read(task.join("closed.json")).ok()?).ok()?;
+        if closed != json!({"dropped":0,"errors":0}) {
+            return None;
+        }
+        let same = events
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["turn"] == n);
+        let count = |tag: &str| same.clone().filter(|r| r["event"]["event"] == tag).count();
+        if count("turn_start") != 1
+            || count("request_start") != 1
+            || count("request_end") != 1
+            || !same.clone().any(|r| {
+                r["event"]["event"] == "turn_start"
+                    && matches!(r["event"]["role"].as_str(), Some("vision" | "hybrid"))
+            })
+            || !same.clone().any(|r| {
+                r["event"]["event"] == "registered"
+                    && r["event"]["step"] == 1
+                    && r["event"]["operation_id"] == op
+            })
+        {
+            return None;
+        }
+    }
     let turn = task.join(format!("turn-{n:03}"));
     let meta: Value = serde_json::from_slice(&std::fs::read(turn.join("meta.json")).ok()?).ok()?;
     let body = std::fs::read_to_string(turn.join("response.sse")).ok()?;
     if meta["outcome"] != "complete"
+        || meta["response"] != "saved"
+        || meta["request"] != "saved"
+        || !meta["status"]
+            .as_u64()
+            .is_some_and(|s| (200..300).contains(&s))
         || !body.lines().any(|l| {
             l.strip_prefix("data:")
                 .is_some_and(|s| s.trim() == "[DONE]")
@@ -433,6 +474,10 @@ async fn e2e_08_streaming_editor() {
         None => Desktop::open(false, config).await,
     };
     let mut timeline = crate::user_evidence::Timeline::default();
+    let submit_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros();
     let result = async {
         let mut response = d
             .client
@@ -459,21 +504,43 @@ async fn e2e_08_streaming_editor() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let state = editor.read("state");
     let ack = timeline.ack();
-    let end = root
+    let managed = std::env::var_os("OMNI_CUA_MODELS").is_some();
+    let task = root
         .as_deref()
-        .and_then(|dir| first_action_end(std::path::Path::new(dir), d._runtime.0.id()))
+        .and_then(|dir| task_dir(std::path::Path::new(dir), d._runtime.0.id()));
+    if managed && let Some(path) = &task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while !path.join("closed.json").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+    let log = task
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p.join("events.jsonl")).ok())
+        .unwrap_or_default();
+    let run_id = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|r| r["event"]["event"] == "run_start")
+        .map(|r| r["event"]["run_id"].clone());
+    let operation = timeline
+        .first_plan()
+        .filter(|_| managed)
+        .and_then(|p| p["raw_macro"].as_str().map(str::to_owned))
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let end = task
+        .as_deref()
+        .and_then(|p| first_action_end(p, &log, operation.as_deref(), managed))
         .map(u128::from);
     d.close().await;
     let early = timeline.ack_before_end(end);
-    let first = timeline
-        .wire
-        .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line.strip_prefix(b"data:")?).ok())
-        .find(|e| e["event"] == "action_planned")
-        .map(|e| e["atoms"][0] == json!({"op":"text_input","text":"alpha"}));
+    let first = timeline.alpha_first(&state);
     let evidence = json!({"case":"08","editor_ok":editor_result(&state),
         "returns_ok":editor_returns(&state),"ack_before_end":early,"alpha_first":first,
-        "ack_us":ack,"model_end_us":end,"sse":timeline.timings});
+        "trace_run_id":run_id,"first_operation_id":operation,"client_submit_us":submit_us,"released":released(&state),"editor_prefix":state["prefixIndex"],
+        "return_offsets":state["returns"],"editor_changes":state["changeTimes"],"ack_us":ack,"model_end_us":end,"sse":timeline.timings});
     eprintln!("USER_E2E {evidence}");
     result.expect("user task SSE failed");
     let events = assert_terminal(

@@ -7,13 +7,14 @@ use axum::{
     routing::post,
 };
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::atomic::Ordering};
+use std::{convert::Infallible, path::Path, sync::atomic::Ordering};
 use tokio::{
     sync::mpsc,
     time::{Duration, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
 
+mod trace;
 type Reply = mpsc::Sender<Result<Event, Infallible>>;
 struct Fixture {
     url: String,
@@ -35,7 +36,10 @@ impl Fixture {
     async fn start() -> Self {
         Self::new(MockRemoteDevice::new(), 128000).await
     }
-    async fn new(mut device: MockRemoteDevice, window: u32) -> Self {
+    async fn new(device: MockRemoteDevice, window: u32) -> Self {
+        Self::configured(device, window, None).await
+    }
+    async fn configured(mut device: MockRemoteDevice, window: u32, trace: Option<&Path>) -> Self {
         // Each fixture starts a separate multi-threaded binary and durable
         // journal. Bound concurrent fixtures before starting any task clocks.
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -83,7 +87,7 @@ capabilities=["text","image","json","vision"]
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let (api, runtime) = spawn_with_env(None, &[("OMNI_CUA_MODELS", path.to_str().unwrap())]);
+        let (api, runtime) = trace::spawn(&path, trace);
         let created=reqwest::Client::new().post(format!("{api}/v1/sessions")).json(&json!({
             "remote_node_url":node,"model":{"model":"unused","provider":"openai_compatible","coord_space":"normalized_1","stream":true,
             "base_url":"http://127.0.0.1:1","image_max_long_edge":640}
