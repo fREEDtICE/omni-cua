@@ -3,7 +3,7 @@ use super::{
     device::{EvidenceFact, Region, Tree},
     storage::now,
 };
-use crate::model_protocol::{Diagnostic, typed};
+use crate::model_protocol::{Diagnostic, tagged_fields, typed};
 use crate::{DeviceNode, FrameReceiver, planner::context::Answer};
 use omni_cua_model::{ModelImage, ModelTransport};
 use omni_cua_protocol::{FramePacket, ScanRequest};
@@ -16,20 +16,28 @@ use std::{
 use tokio::time::timeout;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Query {
     Screenshot {},
     ForegroundWindow {},
-    Accessibility {
-        scope: Region,
-        role: Option<String>,
-        name: Option<String>,
-    },
-    History {
-        task_id: String,
-        offset: Option<usize>,
-        length: Option<usize>,
-    },
+    Accessibility(#[serde(deserialize_with = "tagged_fields")] Accessibility),
+    History(#[serde(deserialize_with = "tagged_fields")] History),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Accessibility {
+    scope: Region,
+    role: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    task_id: String,
+    offset: Option<usize>,
+    length: Option<usize>,
 }
 
 pub(super) struct Frame {
@@ -162,21 +170,13 @@ enum Reading {
     History(Value),
 }
 
-fn parse_query(mut value: Value, index: usize) -> Result<Query, Diagnostic> {
+fn parse_query(value: Value, index: usize) -> Result<Query, Diagnostic> {
     let at = format!("arguments.queries[{index}]");
-    // Expose the variant to serde before decoding the payload. Internally
-    // tagged enums buffer fields and lose paths on type errors.
-    let tag = value
-        .as_object_mut()
-        .and_then(|m| m.remove("type"))
-        .ok_or_else(|| Diagnostic::new("required", format!("{at}.type"), "query type"))?;
-    let tag = tag.as_str().ok_or_else(|| {
-        Diagnostic::new("invalid_type", format!("{at}.type"), "query type string")
-    })?;
-    let mut variant = serde_json::Map::new();
-    variant.insert(tag.into(), value);
-    typed(Value::Object(variant), &at, "only declared query fields").map_err(|mut error| {
-        if error.field == at && error.code == "invalid_enum" {
+    let has_tag = value.get("type").is_some_and(Value::is_string);
+    typed(value, &at, "only declared query fields").map_err(|mut error| {
+        if error.field == at
+            && (error.code == "invalid_enum" || !has_tag && error.code == "invalid_type")
+        {
             error.field.push_str(".type");
         }
         // The protocol already describes all queries once in the prefix.
@@ -214,16 +214,16 @@ async fn query(
             .await
             .map(|s| Reading::Window(s.profile.foreground))
             .map_err(|_| Diagnostic::from("foreground unavailable")),
-        Query::Accessibility { scope, role, name } => {
+        Query::Accessibility(Accessibility { scope, role, name }) => {
             let mut tree = tree(node, model, scope).await?;
             tree.filter(role.as_deref(), name.as_deref());
             Ok(Reading::Tree(tree))
         }
-        Query::History {
+        Query::History(History {
             task_id,
             offset,
             length,
-        } => {
+        }) => {
             let invalid =
                 |key, rule| Diagnostic::rule(format!("arguments.queries[{index}].{key}"), rule);
             let length = length.unwrap_or(4096);
@@ -453,6 +453,24 @@ impl Driver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn query_diagnostics_preserve_serde_tagged_payloads() {
+        for value in [
+            json!({"type":"accessibility","scope":{"focused_element":{}}}),
+            json!(["accessibility", "focused_element", null, null]),
+        ] {
+            assert!(matches!(
+                parse_query(value, 0),
+                Ok(Query::Accessibility(Accessibility {
+                    scope: Region::FocusedElement,
+                    role: None,
+                    name: None,
+                }))
+            ));
+        }
+        assert!(parse_query(json!(["accessibility", "active_window"]), 0).is_err());
+    }
+
     #[test]
     fn malformed_query_fields_retain_their_index_and_safe_path() {
         for (v, key) in [

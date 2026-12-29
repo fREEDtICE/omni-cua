@@ -280,3 +280,34 @@ async fn e2e_19_full_inspection_delivers_every_result_in_a_32k_window() {
     f.no_write();
     assert!(f.requests.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn e2e_19_inspect_preserves_positional_query_boundaries() {
+    let mut device = MockRemoteDevice::new();
+    device.foreground = Some(("app.notes", "Notes"));
+    let mut f = Fixture::new(device, 32768).await;
+    let prior = f.task("查历史").await;
+    let (ctx, tx) = f.plan().await;
+    answer(&tx, done(&ctx, "abc")).await;
+    terminal(prior, "completed").await;
+    let r = f.task("核对").await;
+    let (ctx, tx) = f.plan().await;
+    let id = ctx["records"][0]["task_id"].as_str().unwrap();
+    answer(&tx,json!({"progress":"核对","criteria":[{"id":1,"description":"查看窗口"}],"tool":"inspect","arguments":{"queries":[
+        ["foreground_window"], ["screenshot"], ["history",id,1,1],
+        ["history",id], ["foreground_window",false], [], [1], ["history",id,-1,1]
+    ]}})).await;
+    let (ctx, tx) = f.plan().await;
+    let results = ctx["tool_result"].as_array().unwrap();
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[0]["window"]["title"], "Notes");
+    assert_eq!(results[1]["source"], "screenshot");
+    assert_eq!(results[2]["summary"], "b");
+    for invalid in &results[3..] {
+        assert!(invalid["error"].is_string());
+    }
+    answer(&tx, done(&ctx, "已检查")).await;
+    terminal(r, "completed").await;
+    f.no_write();
+    assert!(f.requests.try_recv().is_err());
+}

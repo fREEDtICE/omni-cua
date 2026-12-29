@@ -65,7 +65,6 @@ pub(crate) fn typed<T: DeserializeOwned>(
         let mut path = at.to_owned();
         for part in err.path() {
             match part {
-                Segment::Enum { .. } => continue,
                 Segment::Seq { index } => path.push_str(&format!("[{index}]")),
                 Segment::Map { key } if known(key) => append(&mut path, key),
                 _ => break,
@@ -80,6 +79,12 @@ pub(crate) fn typed<T: DeserializeOwned>(
         {
             append(&mut path, name);
             code = "required";
+        } else if let Some(name) = error
+            .strip_prefix("invalid tagged field `")
+            .and_then(|s| s.strip_suffix('`'))
+            .filter(|s| known(s))
+        {
+            append(&mut path, name);
         } else if error.starts_with("unknown field `") {
             code = "unknown_field";
         } else if error.starts_with("unknown variant `") {
@@ -89,6 +94,21 @@ pub(crate) fn typed<T: DeserializeOwned>(
             path.push('$');
         }
         Diagnostic::new(code, path, rule)
+    })
+}
+
+// Internally tagged enums buffer their payload. Track fields inside that
+// buffer without reinterpreting the original map or positional sequence.
+pub(crate) fn tagged_fields<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde_path_to_error::deserialize(input).map_err(|err| match err.path().iter().next() {
+        Some(Segment::Map { key }) if known(key) => {
+            serde::de::Error::custom(format!("invalid tagged field `{key}`"))
+        }
+        _ => err.into_inner(),
     })
 }
 
