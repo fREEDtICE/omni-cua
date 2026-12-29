@@ -44,8 +44,7 @@ async fn e2e_08_managed_wire_and_partial_execution_match_the_two_receivers() {
     let mut f = Fixture::configured(MockRemoteDevice::new(), 128000, Some(root.path())).await;
     let response = f.task("private-marker").await;
     let (p, t) = f.next().await;
-    answer(&t, dispatch()).await;
-    let (v, t) = f.next().await;
+    let (v, t) = f.delegate(&t).await;
     piece(
         &t,
         "{\"op\":\"vision.type\",\"text\":\"alpha\"}\n",

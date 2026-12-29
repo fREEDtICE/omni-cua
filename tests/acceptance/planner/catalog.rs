@@ -15,8 +15,7 @@ async fn e2e_08_vision_receives_the_allowed_keys_and_rejects_invalid_commands() 
         let mut f = Fixture::start().await;
         let r = f.task("检查允许的输入").await;
         let (_, tx) = f.plan().await;
-        answer(&tx, dispatch()).await;
-        let (body, agent) = f.next().await;
+        let (body, agent) = f.delegate(&tx).await;
         let prompt = body["messages"][0]["content"].as_str().unwrap();
         for rule in [
             "vision.press",

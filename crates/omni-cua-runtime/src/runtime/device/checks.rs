@@ -48,6 +48,12 @@ mod sdk_tests {
             self.frames
                 .send_modify(|p| p.as_mut().unwrap().frame_seq += 1);
         }
+        fn for_role(role: &str) -> Self {
+            let mut node = Self::new(false);
+            node.physical = role != "ax";
+            node.takeover_on_drag = role == "hybrid";
+            node
+        }
         fn new(read_only: bool) -> Self {
             let frame = FramePacket {
                 frame_seq: 8,
@@ -480,9 +486,7 @@ mod sdk_tests {
     }
     #[tokio::test]
     async fn isolated_16_local_slider() {
-        let mut node = TestNode::new(false);
-        node.physical = true;
-        let mut f = Fixture::with_node(node).await;
+        let mut f = Fixture::with_node(TestNode::for_role("vision")).await;
         let mut rx = f.start();
         let (_, tx) = f.next("planner").await;
         tx.send(json!({"progress":"拖动滑块","criteria":[{"id":1,"description":"名称测试，进度80%"}],"tool":"dispatch_agent",
@@ -616,8 +620,7 @@ mod sdk_tests {
     }
     #[tokio::test]
     async fn protected_action_without_preconditions_is_rejected() {
-        let mut n = TestNode::new(false);
-        n.physical = true;
+        let mut n = TestNode::for_role("vision");
         n.protected = true;
         let mut f = Fixture::with_node(n).await;
         let rx = f.start();
@@ -637,9 +640,8 @@ mod sdk_tests {
     #[tokio::test]
     async fn quiet_pixels_across_frames_warn_exactly_on_third_post_action_turn() {
         for (x, animated) in [(0.1, false), (0.10000000001, false), (0.1, true)] {
-            let mut n = TestNode::new(false);
+            let mut n = TestNode::for_role("vision");
             n.animate_corner = animated;
-            n.physical = true;
             let mut f = Fixture::with_node(n).await;
             let mut rx = f.start();
             let (_, mut tx) = f.delegate("vision").await;
@@ -696,9 +698,7 @@ mod sdk_tests {
     }
     #[tokio::test]
     async fn standalone_look_takes_new_sample_without_an_action() {
-        let mut node = TestNode::new(false);
-        node.physical = true;
-        let mut f = Fixture::with_node(node).await;
+        let mut f = Fixture::with_node(TestNode::for_role("vision")).await;
         let rx = f.start();
         let (_, tx) = f.delegate("vision").await;
         tx.send("{\"op\":\"look\"}\n".into()).unwrap();
@@ -774,10 +774,7 @@ mod sdk_tests {
     }
     #[tokio::test]
     async fn hybrid_takeover_during_drag_revokes_both_channels_and_cancels_once() {
-        let mut node = TestNode::new(false);
-        node.physical = true;
-        node.takeover_on_drag = true;
-        let mut f = Fixture::with_node(node).await;
+        let mut f = Fixture::with_node(TestNode::for_role("hybrid")).await;
         let rx = f.start();
         let (agent, tx) = f.delegate("hybrid").await;
         assert_eq!(agent["tree"]["window"], "window1");

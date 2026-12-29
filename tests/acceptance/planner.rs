@@ -151,7 +151,7 @@ capabilities=["text","image","json","vision"]
         (body, reply)
     }
     async fn plan(&mut self) -> (Value, Reply) {
-        let (body, reply) = self.next().await;
+        let (body, context, reply) = guidance::planner_input(self).await;
         assert!(
             body["messages"][0]["content"]
                 .as_str()
@@ -159,9 +159,11 @@ capabilities=["text","image","json","vision"]
                 .contains("read-only Planner")
         );
         assert_eq!(image_count(&body), 1);
-        let context =
-            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
         (context, reply)
+    }
+    async fn delegate(&mut self, tx: &Reply) -> (Value, Reply) {
+        answer(tx, dispatch()).await;
+        self.next().await
     }
     async fn interrupt(
         &mut self,
@@ -171,8 +173,7 @@ capabilities=["text","image","json","vision"]
     ) -> (reqwest::Response, Value, Reply) {
         let response = self.task(goal).await;
         let (_, tx) = self.plan().await;
-        answer(&tx, dispatch()).await;
-        let (_, agent) = self.next().await;
+        let (_, agent) = self.delegate(&tx).await;
         piece(&agent, &format!("{cmd}\n"), Value::Null).await;
         timeout(Duration::from_secs(2), self.device.atom_started.notified())
             .await
@@ -415,8 +416,7 @@ async fn e2e_13_cancel_after_first_task_and_disconnect_retain_uncertain_effect()
     answer(&reply, done(&a, "result A")).await;
     let (b, reply) = f.plan().await;
     assert_eq!(b["task"]["goal"], "B");
-    answer(&reply, dispatch()).await;
-    let (_, actor) = f.next().await;
+    let (_, actor) = f.delegate(&reply).await;
     piece(
         &actor,
         "{\"op\":\"vision.type\",\"text\":\"sensitive text\"}\n",
@@ -465,8 +465,7 @@ async fn e2e_14_single_stage_block_is_not_a_terminal_and_may_be_verified() {
     let mut f = Fixture::start().await;
     let r = f.task("查询").await;
     let (_, reply) = f.plan().await;
-    answer(&reply, dispatch()).await;
-    let (_, agent) = f.next().await;
+    let (_, agent) = f.delegate(&reply).await;
     finish(
         &agent,
         "{\"op\":\"report\",\"status\":\"blocked\",\"reason\":\"联系人重名\"}\n",
@@ -850,8 +849,7 @@ async fn e2e_13_hard_step_limit_stops_mid_batch_and_never_starts_queued_task() {
     let response = f.post("tasks", json!({"goal":"输入","max_steps":1})).await;
     let (_, tx) = f.plan().await;
     f.steer("enqueue", "不可接力").await;
-    answer(&tx, dispatch()).await;
-    let (_, agent) = f.next().await;
+    let (_, agent) = f.delegate(&tx).await;
     piece(&agent,"{\"op\":\"vision.type\",\"text\":\"first\"}\n{\"op\":\"vision.type\",\"text\":\"second\"}\n",Value::Null).await;
     let body = terminal(response, "failed").await;
     assert_eq!(body.matches("event: action_executed").count(), 1);
