@@ -4,9 +4,7 @@ mod cases {
     use std::{fs, path::Path};
 
     async fn scenario(role: &str, exit: &str) {
-        let mut node = TestNode::new(false);
-        node.physical = role != "ax";
-        node.takeover_on_drag = role == "hybrid";
+        let node = TestNode::for_role(role);
         let mut f = Fixture::with_node(node).await;
         let (events_tx, rx) = mpsc::channel(32);
         let goal = format!("test-{role}-{exit}");

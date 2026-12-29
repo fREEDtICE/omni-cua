@@ -7,9 +7,7 @@ mod cases {
     async fn role_catalog_matches_device_authority_before_and_after_inference() {
         for role in ["vision", "ax", "hybrid"] {
             for state in ["available", "missing", "revoked"] {
-                let mut node = TestNode::new(false);
-                node.physical = role != "ax";
-                node.takeover_on_drag = role == "hybrid";
+                let node = TestNode::for_role(role);
                 node.denied.store(state == "missing", Ordering::SeqCst);
                 let mut f = Fixture::with_node(node).await;
                 let stream = f.start();

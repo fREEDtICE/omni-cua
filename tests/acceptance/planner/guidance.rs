@@ -1,10 +1,14 @@
 use super::*;
 
+pub(super) async fn planner_input(f: &mut Fixture) -> (Value, Value, Reply) {
+    let (body, reply) = f.next().await;
+    let context = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    (body, context, reply)
+}
+
 async fn decision(f: &mut Fixture, mode: &str) -> (String, Value, Reply) {
-    let (body, tx) = f.next().await;
+    let (body, ctx, tx) = planner_input(f).await;
     let system = body["messages"][0]["content"].as_str().unwrap();
-    let ctx: Value =
-        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
     let format = &ctx["decision_format"];
     assert_eq!(format["mode"], mode);
     assert!(!system.contains("\"criteria\":["));
