@@ -18,6 +18,7 @@ mod catalog;
 mod trace;
 type Reply = mpsc::Sender<Result<Event, Infallible>>;
 mod guidance;
+mod protocol;
 mod stale;
 struct Fixture {
     url: String,
