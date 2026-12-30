@@ -12,8 +12,8 @@ fn report_requires_non_empty_summary_for_every_status_without_reason() {
     ] {
         let value = json!({"status":status,"summary":"进展"});
         assert_eq!(
-            report(value.clone(), Agent::Vision, "frame").unwrap(),
-            value
+            report(value.clone(), Agent::Vision, "frame").ok(),
+            Some(value)
         );
         assert_eq!(
             report(
