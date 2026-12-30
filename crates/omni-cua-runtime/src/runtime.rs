@@ -228,6 +228,7 @@ type Failure = &'static str;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const CANCEL: Failure = "task cancelled";
 const LIMIT: Failure = "task deadline exceeded";
+const DISCONNECTED: Failure = "device disconnected";
 
 async fn elapsed(d: Option<Duration>) {
     if let Some(d) = d {
@@ -381,7 +382,7 @@ impl Driver<'_> {
                 _=sse.closed()=>return Err(CANCEL),
                 _=signals.changed()=>{self.trace.mark(json!({"event":"control_changed"}));continue},
                 _=elapsed(duration)=>return Err(LIMIT),
-                _=async{if let Some(rx)=frames{crate::wait_disconnected(&rx).await}else{std::future::pending().await}}=>return Err("device disconnected"),
+                _=async{if let Some(rx)=frames{crate::wait_disconnected(&rx).await}else{std::future::pending().await}}=>return Err(DISCONNECTED),
                 result=async{
                     if self.frames.is_none(){self.init(session_id,deploy,&config).await}
                     else{self.decision().await}
@@ -606,15 +607,20 @@ impl Driver<'_> {
                         total_steps,
                         total_elapsed_ms,
                     },
-                    other => SseEvent::TaskFailed {
-                        reason: format!(
-                            "{}{suffix}",
-                            r.failure.or(other.err()).unwrap_or("cleanup failed")
-                        ),
-                        error_code: Some(AtomErrorCode::InternalError),
-                        total_steps,
-                        total_elapsed_ms,
-                    },
+                    other => {
+                        let failure = r.failure.or(other.err());
+                        let error_code = if failure == Some(DISCONNECTED) {
+                            AtomErrorCode::DeviceDisconnected
+                        } else {
+                            AtomErrorCode::InternalError
+                        };
+                        SseEvent::TaskFailed {
+                            reason: format!("{}{suffix}", failure.unwrap_or("cleanup failed")),
+                            error_code: Some(error_code),
+                            total_steps,
+                            total_elapsed_ms,
+                        }
+                    }
                 }
             };
             r.terminal = Some(event.clone());
