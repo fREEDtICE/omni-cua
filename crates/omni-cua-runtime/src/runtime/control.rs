@@ -83,6 +83,9 @@ pub(crate) struct Snapshot {
     pub device: String,
     pub version: u64,
     pub(super) task: Task,
+    // Keep provenance with the committed checklist across crash recovery.
+    #[serde(default)]
+    pub(super) restricted_items: std::collections::BTreeSet<u32>,
     pub(super) queue: VecDeque<Task>,
     pub results: Vec<Answer>,
     pub completed_tasks: u32,
@@ -103,6 +106,7 @@ pub(super) struct Run {
     pub terminal: Option<omni_cua_protocol::SseEvent>,
     pub cancelled: bool,
     pub reset: u64,
+    pub steers: Vec<&'static str>,
     pub failure: Option<&'static str>,
     pub signals: watch::Sender<u64>,
     pub cleanup: watch::Sender<Option<bool>>,
@@ -137,6 +141,7 @@ impl Control {
                 (req.timeout_ms > 0).then_some(req.timeout_ms),
                 initiated,
             ),
+            restricted_items: Default::default(),
             queue: VecDeque::new(),
             results: vec![],
             completed_tasks: 0,
@@ -157,6 +162,7 @@ impl Control {
             terminal: None,
             cancelled: false,
             reset: 0,
+            steers: vec![],
             failure: None,
             signals: watch::channel(0).0,
             cleanup: watch::channel(None).0,
@@ -189,16 +195,21 @@ impl Control {
                 SteerMode::Enqueue => r.state.queue.push_back(Task::new(text, timeout, false)),
                 SteerMode::AddSubgoal => r.state.task.subgoals.push_back(text),
                 SteerMode::SteerAmend => {
+                    r.steers.push("steer_amend");
                     r.state.task.amendments.push(text);
                     r.state.task.revision += 1;
-                    r.state.task.checklist = Checklist::default();
+                    r.state.task.checklist.invalidate();
+                    let progress = std::mem::take(&mut r.progress);
                     r.interrupt();
+                    r.progress = progress;
                 }
                 SteerMode::PreemptReset => {
+                    r.steers.push("preempt_reset");
                     r.history.clear();
                     r.state.queue.clear();
                     r.state.results.clear();
                     r.state.operations.clear();
+                    r.state.restricted_items.clear();
                     r.state.task = Task::new(text, timeout, false);
                     r.started = Instant::now();
                     r.reset += 1;
@@ -313,6 +324,7 @@ impl Run {
             task.amendments.clear();
             task.revision = 1;
             task.checklist = Checklist::default();
+            self.state.restricted_items.clear();
             self.epoch += 1;
             return Ok(Advance::Continue);
         }
@@ -333,6 +345,7 @@ impl Run {
             self.state.completed_tasks += 1;
             if let Some(task) = self.state.queue.pop_front() {
                 self.state.task = task;
+                self.state.restricted_items.clear();
                 self.state.operations.clear();
                 self.started = Instant::now();
                 self.epoch += 1;
@@ -436,6 +449,8 @@ mod tests {
         assert!(c.lock().advance(1, "late".into(), true).is_err());
         assert_eq!(c.lock().state.completed_tasks, 0);
     }
+
+    mod amendment;
 
     #[test]
     fn operation_journal_survives_restarts_manual_conflict_and_snapshot_cleanup() {
