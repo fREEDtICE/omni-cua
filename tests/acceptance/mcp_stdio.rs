@@ -237,15 +237,20 @@ fn e2e_13_mcp_healthy_reader_receives_every_pipelined_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn e2e_17_eof_must_drain_a_legacy_write_when_delete_fails() {
-    legacy_write_on_eof(false).await;
+    legacy_write_on_eof(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn e2e_17_eof_must_compensate_before_a_legacy_node_unlinks_the_session() {
-    legacy_write_on_eof(true).await;
+    legacy_write_on_eof(true, false).await;
 }
 
-async fn legacy_write_on_eof(delete_ok: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn e2e_17_eof_must_preserve_the_stop_route_after_a_gateway_timeout() {
+    legacy_write_on_eof(true, true).await;
+}
+
+async fn legacy_write_on_eof(delete_ok: bool, proxy: bool) {
     use super::e2e_harness::spawn_http_router;
     use axum::{
         Json, Router,
@@ -267,6 +272,8 @@ async fn legacy_write_on_eof(delete_ok: bool) {
     let released = flushed.clone();
     let removed = Arc::new(AtomicBool::new(false));
     let (closed, unlink) = (removed.clone(), removed.clone());
+    let retired = Arc::new(AtomicBool::new(false));
+    let proof = retired.clone();
     let router = Router::new()
         .route(
             "/node/v1/sessions",
@@ -282,14 +289,24 @@ async fn legacy_write_on_eof(delete_ok: bool) {
                         tokio::time::sleep(Duration::from_secs(4)).await;
                         down.store(true, Ordering::SeqCst);
                     });
+                    if proxy {
+                        return Err(axum::http::StatusCode::GATEWAY_TIMEOUT);
+                    }
                     worker.await.unwrap();
-                    Json(json!({"receipts":[]}))
+                    Ok(Json(json!({"receipts":[]})))
                 }
             }),
         )
         .route(
             "/node/v1/sessions/one/stop",
-            post(move || {
+            post(move |incoming: axum::http::HeaderMap| {
+                let mut headers = axum::http::HeaderMap::new();
+                if proof.load(Ordering::SeqCst) {
+                    headers.insert(
+                        "omni-direct-retired",
+                        incoming["omni-direct-retire"].clone(),
+                    );
+                }
                 let missing = closed.load(Ordering::SeqCst);
                 if !missing && up.swap(false, Ordering::SeqCst) {
                     released.notify_one();
@@ -298,7 +315,7 @@ async fn legacy_write_on_eof(delete_ok: bool) {
                     if missing {
                         Err(axum::http::StatusCode::NOT_FOUND)
                     } else {
-                        Ok(Json(json!({"stopped":true})))
+                        Ok((headers, Json(json!({"stopped":true}))))
                     }
                 }
             }),
@@ -340,11 +357,22 @@ async fn legacy_write_on_eof(delete_ok: bool) {
     tokio::time::timeout(Duration::from_secs(3), arrived.notified())
         .await
         .unwrap();
+    if proxy {
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+    }
     drop(input);
     tokio::time::timeout(Duration::from_secs(6), flushed.notified())
         .await
         .expect("process left a delayed key down");
     assert!(!held.load(Ordering::SeqCst));
+    if proxy {
+        assert!(!removed.load(Ordering::SeqCst));
+        assert!(child.0.try_wait().unwrap().is_none());
+        retired.store(true, Ordering::SeqCst);
+    }
     assert_eq!(exit_code(&mut child), 0);
     assert_eq!(removed.load(Ordering::SeqCst), delete_ok);
     node.abort();

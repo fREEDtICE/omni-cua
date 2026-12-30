@@ -583,7 +583,10 @@ impl DeviceNode for RemoteDeviceNode {
             };
             *reader_guard = None;
         }
-        let _ = tokio::spawn(self.close_direct()).await;
+        if !matches!(tokio::spawn(self.close_direct()).await, Ok(Ok(()))) {
+            let _ =
+                crate::session_brain::direct::CLEANUP_FAILED.try_with(|failed| failed.set(true));
+        }
     }
 }
 

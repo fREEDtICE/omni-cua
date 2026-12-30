@@ -27,13 +27,19 @@ where
     let cleanup = tokio::spawn(async move {
         let _ = closed.await;
         let remaining = owner.sessions().take().unwrap_or_default();
-        join_all(remaining.values().map(|s| s.brain.shutdown())).await;
+        use crate::session_brain::direct::CLEANUP_FAILED;
+        CLEANUP_FAILED
+            .scope(std::cell::Cell::new(false), async {
+                join_all(remaining.values().map(|s| s.brain.shutdown())).await;
+                CLEANUP_FAILED.with(std::cell::Cell::get)
+            })
+            .await
     });
     let mut backlog = String::new();
     let result = receive(&state, reader, &tx, &mut jobs, &mut backlog).await;
     drop(lifetime);
     // Close admissions and release active input before polling queued writes.
-    cleanup.await.map_err(io::Error::other)?;
+    let unconfirmed = cleanup.await.map_err(io::Error::other)?;
     if !backlog.is_empty() {
         let _ = tx.send(backlog).await;
     }
@@ -42,6 +48,9 @@ where
     }
     drop(tx);
     output.await.map_err(io::Error::other)??;
+    if unconfirmed {
+        return Err(io::Error::other("remote input release is unconfirmed"));
+    }
     result
 }
 

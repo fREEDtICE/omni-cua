@@ -112,6 +112,9 @@ tokio::task_local! {
     static INPUT: Input;
     // Never close a peer alias or turn an ordinary emergency stop into DELETE.
     pub(crate) static DELETING: bool;
+    // Report unresolved teardown through DeviceNode adapters whose
+    // shutdown() has no return value. Only the owning MCP drain observes it.
+    pub(crate) static CLEANUP_FAILED: std::cell::Cell<bool>;
 }
 
 pub(crate) fn mcp_input() -> bool {

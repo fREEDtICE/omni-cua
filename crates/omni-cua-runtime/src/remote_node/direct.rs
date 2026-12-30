@@ -16,6 +16,7 @@ pub(super) struct Pending {
     retired: tokio::sync::watch::Sender<u64>,
     serial: Mutex<u64>,
     loss: AtomicU8,
+    overdue: AtomicBool,
     retired_session: AtomicBool,
 }
 
@@ -55,6 +56,7 @@ impl RemoteDeviceNode {
             LOST_WRITE
         };
         let fence = self.direct.clone();
+        let seals = self.seals_on_delete;
         let allowed = crate::session_brain::direct::remote_admission();
         let client = self.client.clone();
         let url = self.session_url("/stop");
@@ -107,16 +109,32 @@ impl RemoteDeviceNode {
                     }
                 },
             };
-            // A gateway can respond before the device has finished. Publish
-            // the loss while we still own this batch's read guard.
-            if !response
+            // Return the request result promptly, independently of settling
+            // a write that can still reach the device through a gateway.
+            let lost = !response
                 .as_ref()
-                .is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
-            {
+                .is_ok_and(|r| r.status() == reqwest::StatusCode::OK);
+            if lost {
                 fence.loss.fetch_max(loss, Ordering::AcqRel);
             }
-            let response = response.map_err(|err| disconnected_err("execute_atoms", &err));
-            if tx.send(response).is_err() {
+            let detached = tx
+                .send(response.map_err(|e| disconnected_err("execute_atoms", &e)))
+                .is_err();
+            if lost && loss == LOST_WRITE && !seals {
+                // Own the same read guard through compensation. A generic
+                // stop can release a late key but cannot rule out another.
+                let compensate = async {
+                    while !matches!(stop().await, Ok(true)) {
+                        tokio::time::sleep(Duration::from_millis(32)).await;
+                    }
+                };
+                if tokio::time::timeout(ATOMS_TIMEOUT, compensate)
+                    .await
+                    .is_err()
+                {
+                    fence.overdue.store(true, Ordering::Release);
+                }
+            } else if detached {
                 let _ = stop().await;
             }
         });
@@ -180,50 +198,56 @@ impl RemoteDeviceNode {
         self.request_stop(None, Some(serial)).await
     }
 
-    // Explicit deletion can retire a lost read after a generic stop.
-    // It cannot establish that an old physical write has been revoked.
-    async fn retire_session(&self, fence: &Pending) -> Result<(), DeviceNodeError> {
-        let response = self
-            .client
-            .delete(self.session_url(""))
-            .timeout(STOP_TIMEOUT)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| uncertain())?;
-        let ack = response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|_| uncertain())?;
-        if ack["deleted"] != true || ack["node_session_id"] != self.node_session_id {
-            return Err(uncertain());
-        }
-        fence.retired_session.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    // Both shutdown and Drop seal admission before handing off cleanup.
-    // DELETE may interrupt a suspended call only on a node that explicitly
-    // supports revocation. A legacy node would unlink the last stop route.
-    pub(super) fn close_direct(&self) -> impl Future<Output = ()> + Send + 'static {
-        let fence = self.direct.clone();
-        fence.retired.send_replace(u64::MAX);
-        let seals = self.seals_on_delete;
-        let delete = self
+    fn delete_session(&self) -> impl Future<Output = Result<(), DeviceNodeError>> + Send + 'static {
+        let request = self
             .client
             .delete(self.session_url(""))
             .timeout(STOP_TIMEOUT);
+        let id = self.node_session_id.clone();
+        async move {
+            let response = request
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|_| uncertain())?;
+            let ack = response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|_| uncertain())?;
+            if ack["deleted"] != true || ack["node_session_id"] != id {
+                return Err(uncertain());
+            }
+            Ok(())
+        }
+    }
+
+    // Closing and Drop share the same retirement order. Only a node that
+    // can synchronously revoke pending input may unlink a live batch.
+    pub(super) fn close_direct(
+        &self,
+    ) -> impl Future<Output = Result<(), DeviceNodeError>> + Send + 'static {
+        let fence = self.direct.clone();
+        fence.retired.send_replace(u64::MAX);
+        let seals = self.seals_on_delete;
+        let delete = self.delete_session();
         async move {
             if fence.retired_session.load(Ordering::Acquire) {
-                return;
+                return Ok(());
             }
-            let drain = fence.writes.write();
             if seals {
-                let _ = tokio::join!(drain, delete.send());
+                let (_drained, ack) = tokio::join!(fence.writes.write(), delete);
+                if fence.loss.load(Ordering::Acquire) == LOST_WRITE {
+                    ack?;
+                }
             } else {
-                let _drained = drain.await;
-                let _ = delete.send().await;
+                let _drained = fence.writes.write().await;
+                if fence.overdue.load(Ordering::Acquire) {
+                    // Preserve the last stop route on an unresolved node.
+                    return Err(uncertain());
+                }
+                let _ = delete.await;
             }
+            Ok(())
         }
     }
 
@@ -236,7 +260,10 @@ impl RemoteDeviceNode {
         let _exclusive = if let Ok(idle) = fence.writes.try_write() {
             idle
         } else {
-            self.retire_inputs(fence).await?;
+            if !self.retire_inputs(fence).await? && fence.loss.load(Ordering::Acquire) == LOST_WRITE
+            {
+                return Err(uncertain());
+            }
             tokio::time::timeout(Duration::from_secs(3), fence.writes.write())
                 .await
                 .map_err(|_| uncertain())?
@@ -245,6 +272,7 @@ impl RemoteDeviceNode {
         match fence.loss.load(Ordering::Acquire) {
             CLEAR => Ok(()),
             _ if proof => {
+                fence.overdue.store(false, Ordering::Release);
                 fence.loss.store(CLEAR, Ordering::Release);
                 Ok(())
             }
@@ -253,7 +281,9 @@ impl RemoteDeviceNode {
                     .try_with(|v| *v)
                     .unwrap_or(false) =>
             {
-                self.retire_session(fence).await
+                self.delete_session().await?;
+                fence.retired_session.store(true, Ordering::Release);
+                Ok(())
             }
             _ => Err(uncertain()),
         }
