@@ -100,6 +100,21 @@ pub(super) fn resolve(role: Agent, op: &str) -> Result<Handler, Failure> {
         .ok_or("unsupported command")
 }
 
+pub(super) fn coordinate(atoms: &[AtomOp]) -> bool {
+    atoms.iter().any(|a| {
+        matches!(
+            a,
+            AtomOp::PointerMove { .. } | AtomOp::PointerDown { .. } | AtomOp::PointerUp { .. }
+        )
+    })
+}
+
+pub(super) fn moves_view(atoms: &[AtomOp]) -> bool {
+    atoms
+        .iter()
+        .any(|a| matches!(a, AtomOp::Wheel { .. } | AtomOp::OsOpen { .. }))
+}
+
 // Use the target device, including for remote sessions on a different host OS.
 pub(super) fn target(profile: &serde_json::Value) -> Result<TargetOs, Failure> {
     TargetOs::deserialize(&profile["os"]).map_err(|_| "missing target OS")
@@ -384,6 +399,55 @@ mod tests {
             ("scan_apps", json!({"query":true})),
         ] {
             assert!(commands::compile(name, args).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_pointer_positioning_commands_require_a_fresh_frame() {
+        for (name, args) in [
+            ("click", json!({"x":0.5,"y":0.5})),
+            (
+                "drag",
+                json!({"from":[0.2,0.5],"to":[0.8,0.5],"duration_ms":10}),
+            ),
+            ("pointer_move", json!({"x":0.5,"y":0.5})),
+            (
+                "draw_path",
+                json!({"points":[[0.2,0.4],[0.3,0.5]],"duration_ms":0}),
+            ),
+        ] {
+            let commands::Plan::Batch { atoms, .. } = commands::compile(name, args).unwrap().0
+            else {
+                panic!("unexpected observation {name}");
+            };
+            assert!(coordinate(&atoms), "{name}");
+            assert!(!moves_view(&atoms), "{name}");
+        }
+        for (name, args) in [
+            ("text_input", json!({"text":"hello"})),
+            ("press_key", json!({"key":"enter"})),
+            ("key_combo", json!({"keys":["primary",{"char":"a"}]})),
+        ] {
+            let commands::Plan::Batch { atoms, .. } = commands::compile(name, args).unwrap().0
+            else {
+                panic!("unexpected observation {name}");
+            };
+            assert!(!coordinate(&atoms), "{name}");
+            assert!(!moves_view(&atoms), "{name}");
+        }
+        for (name, args) in [
+            ("wheel", json!({"dx":0,"dy":-5})),
+            (
+                "os_open",
+                json!({"target":{"kind":"app_id","value":"com.apple.Safari"}}),
+            ),
+        ] {
+            let commands::Plan::Batch { atoms, .. } = commands::compile(name, args).unwrap().0
+            else {
+                panic!("unexpected observation {name}");
+            };
+            assert!(!coordinate(&atoms), "{name}");
+            assert!(moves_view(&atoms), "{name}");
         }
     }
 }

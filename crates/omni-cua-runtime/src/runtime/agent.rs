@@ -28,6 +28,7 @@ struct Assignment {
     calls: u64,
     records: Vec<Value>,
     sample: observe::Sample,
+    positioning: bool,
     post_action: bool,
     started: Instant,
 }
@@ -80,6 +81,7 @@ impl Driver<'_> {
             records: vec![],
             calls: 0,
             sample: Default::default(),
+            positioning: false,
             post_action: false,
             started: Instant::now(),
         };
@@ -302,6 +304,7 @@ impl Assignment {
             let f = driver.evidence.image.as_ref().ok_or("no current screen")?;
             images.push((driver.evidence.frame_id.clone(), f.image.clone()));
             required["observation"] = driver.evidence.frame_info();
+            self.positioning = !driver.evidence.frame_id.is_empty();
         }
         self.sample = observe::Sample::new(&driver.evidence, self.tree.as_ref(), role != Agent::Ax);
         if std::mem::take(&mut self.post_action)
@@ -562,6 +565,9 @@ impl Assignment {
             }
             None => json!(atoms),
         };
+        if ax.is_none() && tools::coordinate(&atoms) && !self.positioning {
+            return Err("stale observation; inspect again before coordinate input");
+        }
         driver
             .progress
             .enter(&strategy, &self.sample, driver.threshold)?;
@@ -603,6 +609,9 @@ impl Assignment {
         let receipts = submit(driver, ax, &generation, &operation_id, &atoms).await?;
         let (ok, count, missing) =
             driver.apply_receipts(&operation_id, &atoms, receipts.as_deref())?;
+        if tools::moves_view(&atoms) {
+            self.positioning = false;
+        }
         driver.trace.mark(
             json!({"event":"operation_end","operation_id":operation_id,"ok":ok,"executed":count}),
         );
