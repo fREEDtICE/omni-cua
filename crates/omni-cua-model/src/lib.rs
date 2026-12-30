@@ -8,6 +8,7 @@ mod tool_stream;
 pub use tool_stream::ToolCall;
 pub mod diagnostics;
 pub mod http_transport;
+pub mod managed;
 pub mod redact;
 
 use async_trait::async_trait;

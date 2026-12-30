@@ -1,4 +1,5 @@
 use super::{Driver, Failure, Operation, Outcome, Step, TIMEOUT, control::Advance, observe};
+use crate::model_protocol::Diagnostic;
 use crate::planner::{self, Effect, ResultStatus, Tool, context::PlanningContext};
 use omni_cua_model::{ModelEvent, ModelTransport, ModelTurnRequest, OpenAiCompatibleTransport};
 use omni_cua_protocol::SseEvent;
@@ -103,16 +104,17 @@ impl Driver<'_> {
         }
         Ok(())
     }
-    fn correct(&mut self, reason: impl Into<String>) -> Result<Step, Failure> {
-        let reason = reason.into();
+    fn correct(&mut self, issue: impl Into<Diagnostic>) -> Result<Step, Failure> {
+        let diagnostic = issue.into();
+        let reason = diagnostic.message();
         self.trace
-            .mark(json!({"event":"planner_rejection","reason":reason}));
+            .mark(json!({"event":"planner_rejection","reason":reason,"diagnostic":diagnostic}));
         self.trace.trigger = Some("planner_correction");
         self.errors += 1;
         if self.errors > 2 {
             return Err("Planner protocol failure after two corrections");
         }
-        self.feedback = json!({"error":reason,"correction":self.errors});
+        self.feedback = json!({"error":reason,"diagnostic":diagnostic,"correction":self.errors});
         Ok(Step::Next)
     }
 
@@ -247,16 +249,16 @@ impl Driver<'_> {
         .build(
             &format!(
                 "{}\nInitial device profile: {}",
-                planner::SYSTEM,
+                planner::instructions(),
                 self.profile
             ),
             models.planner.context_config(),
         )
     }
 
-    fn settle(&mut self, effects: &[Effect]) -> Result<(), Failure> {
+    fn settle(&mut self, effects: &[Effect]) -> Result<(), Diagnostic> {
         let mut changes = vec![];
-        for effect in effects {
+        for (i, effect) in effects.iter().enumerate() {
             let fact = effect
                 .evidence_refs
                 .iter()
@@ -269,9 +271,12 @@ impl Driver<'_> {
                                 | ("not_applied", Outcome::NotApplied)
                         )
                 })
-                .ok_or("effects require correlated business evidence")?;
+                .ok_or_else(||Diagnostic::rule(format!("arguments.effects[{i}].{}",if matches!(effect.state.as_str(),"confirmed"|"not_applied") {"evidence_refs"} else {"state"}),"effects require confirmed or not_applied with correlated business evidence"))?;
             if !planner::refs_valid(&effect.evidence_refs, &self.evidence.delivered) {
-                return Err("effect evidence expired");
+                return Err(Diagnostic::rule(
+                    format!("arguments.effects[{i}].evidence_refs"),
+                    "effect evidence expired",
+                ));
             }
             changes.push(fact);
         }
@@ -291,7 +296,7 @@ impl Driver<'_> {
     }
     async fn infer(
         &mut self,
-    ) -> Result<(String, Result<planner::PlannerToolCall, String>), Failure> {
+    ) -> Result<(String, Result<planner::PlannerToolCall, Diagnostic>), Failure> {
         {
             let mut run = self.control.lock();
             if !run.valid(self.epoch) {
@@ -389,7 +394,10 @@ impl Driver<'_> {
                         Some(&o.operation_id) == q.operation_id.as_ref() && o.state.unresolved()
                     })
                 {
-                    return self.correct("unknown operation_id");
+                    return self.correct(Diagnostic::rule(
+                        "arguments.operation_id",
+                        "unknown operation_id",
+                    ));
                 }
                 self.progress(&call.progress)?;
                 self.inspect(q.queries, q.operation_id.as_deref()).await?

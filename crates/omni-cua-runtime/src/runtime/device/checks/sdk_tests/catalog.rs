@@ -27,6 +27,7 @@ mod cases {
                     assert_eq!(body.to_string().contains("image_url"), role != "ax");
                     assert!(!body.to_string().contains("not-for-model"));
                     if state == "available" {
+                        crate::runtime::agent::protocol_tests::check_received(role, system);
                         f.cancel(stream, tx).await;
                         continue;
                     }
