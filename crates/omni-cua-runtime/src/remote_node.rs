@@ -157,6 +157,7 @@ pub struct RemoteDeviceNode {
     base_url: String,
     identity: String,
     managed: bool,
+    seals_on_delete: bool,
     direct: Arc<direct::Pending>,
     node_session_id: String,
     client: reqwest::Client,
@@ -181,16 +182,11 @@ impl Drop for RemoteDeviceNode {
         // Best-effort remote session release if dropped on cancellation/early-return without
         // explicit `shutdown().await`, preventing orphaned remote capture streams.
         if !self.shutdown_done.swap(true, Ordering::SeqCst)
-            && !self.direct.retired_session.load(Ordering::Acquire)
             && let Some(handle) = tokio::runtime::Handle::try_current()
                 .ok()
                 .or_else(|| self.runtime_handle.clone())
         {
-            let client = self.client.clone();
-            let delete_url = self.session_url("");
-            handle.spawn(async move {
-                let _ = client.delete(delete_url).timeout(STOP_TIMEOUT).send().await;
-            });
+            handle.spawn(self.close_direct());
         }
     }
 }
@@ -249,6 +245,10 @@ impl RemoteDeviceNode {
                 .headers()
                 .get("omni-managed-input")
                 .is_some_and(|h| h == "2");
+        let seals_on_delete = resp
+            .headers()
+            .get("omni-direct-seal")
+            .is_some_and(|v| v == "1");
         let created: NodeCreateSessionResponse =
             resp.json()
                 .await
@@ -261,6 +261,7 @@ impl RemoteDeviceNode {
             base_url: normalized,
             identity,
             managed,
+            seals_on_delete,
             direct: Default::default(),
             node_session_id: created.node_session_id,
             client,
@@ -583,7 +584,7 @@ impl DeviceNode for RemoteDeviceNode {
             };
             *reader_guard = None;
         }
-        self.close_direct().await;
+        let _ = tokio::spawn(self.close_direct()).await;
     }
 }
 

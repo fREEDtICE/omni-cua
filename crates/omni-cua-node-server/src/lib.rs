@@ -251,6 +251,7 @@ async fn create_session_handler(
         StatusCode::CREATED,
         [
             ("omni-device-key", key.as_str()),
+            ("omni-direct-seal", "1"),
             (
                 "omni-managed-input",
                 if device.physical_input_available() {

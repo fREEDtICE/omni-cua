@@ -237,6 +237,15 @@ fn e2e_13_mcp_healthy_reader_receives_every_pipelined_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn e2e_17_eof_must_drain_a_legacy_write_when_delete_fails() {
+    legacy_write_on_eof(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn e2e_17_eof_must_compensate_before_a_legacy_node_unlinks_the_session() {
+    legacy_write_on_eof(true).await;
+}
+
+async fn legacy_write_on_eof(delete_ok: bool) {
     use super::e2e_harness::spawn_http_router;
     use axum::{
         Json, Router,
@@ -256,6 +265,8 @@ async fn e2e_17_eof_must_drain_a_legacy_write_when_delete_fails() {
     let (down, up) = (held.clone(), held.clone());
     let flushed = Arc::new(Notify::new());
     let released = flushed.clone();
+    let removed = Arc::new(AtomicBool::new(false));
+    let (closed, unlink) = (removed.clone(), removed.clone());
     let router = Router::new()
         .route(
             "/node/v1/sessions",
@@ -279,15 +290,31 @@ async fn e2e_17_eof_must_drain_a_legacy_write_when_delete_fails() {
         .route(
             "/node/v1/sessions/one/stop",
             post(move || {
-                if up.swap(false, Ordering::SeqCst) {
+                let missing = closed.load(Ordering::SeqCst);
+                if !missing && up.swap(false, Ordering::SeqCst) {
                     released.notify_one();
                 }
-                async { Json(json!({"stopped":true})) }
+                async move {
+                    if missing {
+                        Err(axum::http::StatusCode::NOT_FOUND)
+                    } else {
+                        Ok(Json(json!({"stopped":true})))
+                    }
+                }
             }),
         )
         .route(
             "/node/v1/sessions/one",
-            delete(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            delete(move || {
+                let unlink = unlink.clone();
+                async move {
+                    if !delete_ok {
+                        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    unlink.store(true, Ordering::SeqCst);
+                    Ok(Json(json!({"deleted":true,"node_session_id":"one"})))
+                }
+            }),
         );
     let (url, node) = spawn_http_router(router).await;
     let mut child = server();
@@ -319,5 +346,6 @@ async fn e2e_17_eof_must_drain_a_legacy_write_when_delete_fails() {
         .expect("process left a delayed key down");
     assert!(!held.load(Ordering::SeqCst));
     assert_eq!(exit_code(&mut child), 0);
+    assert_eq!(removed.load(Ordering::SeqCst), delete_ok);
     node.abort();
 }

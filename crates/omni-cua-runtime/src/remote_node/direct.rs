@@ -11,7 +11,7 @@ pub(super) struct Pending {
     retired: tokio::sync::watch::Sender<u64>,
     serial: Mutex<u64>,
     unknown: AtomicBool,
-    pub(super) retired_session: AtomicBool,
+    retired_session: AtomicBool,
 }
 
 impl Pending {
@@ -179,15 +179,28 @@ impl RemoteDeviceNode {
         Ok(())
     }
 
-    pub(super) async fn close_direct(&self) {
-        let fence = &self.direct;
+    // Both shutdown and Drop seal admission before handing off cleanup.
+    // DELETE may interrupt a suspended call only on a node that explicitly
+    // supports revocation. A legacy node would unlink the last stop route.
+    pub(super) fn close_direct(&self) -> impl Future<Output = ()> + Send + 'static {
+        let fence = self.direct.clone();
         fence.retired.send_replace(u64::MAX);
-        if !fence.retired_session.load(Ordering::Acquire)
-            && self.retire_session(fence).await.is_err()
-        {
-            // An unconfirmed DELETE is not a substitute for settling an
-            // already issued legacy write. EOF must not drop its worker.
-            let _drained = fence.writes.write().await;
+        let seals = self.seals_on_delete;
+        let delete = self
+            .client
+            .delete(self.session_url(""))
+            .timeout(STOP_TIMEOUT);
+        async move {
+            if fence.retired_session.load(Ordering::Acquire) {
+                return;
+            }
+            let drain = fence.writes.write();
+            if seals {
+                let _ = tokio::join!(drain, delete.send());
+            } else {
+                let _drained = drain.await;
+                let _ = delete.send().await;
+            }
         }
     }
 
