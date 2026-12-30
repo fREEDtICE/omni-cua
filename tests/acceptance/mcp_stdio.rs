@@ -237,20 +237,27 @@ fn e2e_13_mcp_healthy_reader_receives_every_pipelined_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn e2e_17_eof_must_drain_a_legacy_write_when_delete_fails() {
-    legacy_write_on_eof(false, false).await;
+    legacy_write_on_eof(false, false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn e2e_17_eof_must_compensate_before_a_legacy_node_unlinks_the_session() {
-    legacy_write_on_eof(true, false).await;
+    legacy_write_on_eof(true, false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn e2e_17_eof_must_preserve_the_stop_route_after_a_gateway_timeout() {
-    legacy_write_on_eof(true, true).await;
+    legacy_write_on_eof(true, true, None).await;
 }
 
-async fn legacy_write_on_eof(delete_ok: bool, proxy: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn e2e_17_eof_cannot_report_success_if_the_held_key_cannot_be_released() {
+    for seals in [false, true] {
+        legacy_write_on_eof(false, false, Some(seals)).await;
+    }
+}
+
+async fn legacy_write_on_eof(delete_ok: bool, proxy: bool, failed: Option<bool>) {
     use super::e2e_harness::spawn_http_router;
     use axum::{
         Json, Router,
@@ -277,7 +284,16 @@ async fn legacy_write_on_eof(delete_ok: bool, proxy: bool) {
     let router = Router::new()
         .route(
             "/node/v1/sessions",
-            post(|| async { Json(json!({"node_session_id":"one"})) }),
+            post(move || async move {
+                let mut headers = axum::http::HeaderMap::new();
+                if failed == Some(true) {
+                    headers.insert(
+                        "omni-direct-seal",
+                        axum::http::HeaderValue::from_static("1"),
+                    );
+                }
+                (headers, Json(json!({"node_session_id":"one"})))
+            }),
         )
         .route(
             "/node/v1/sessions/one/atoms",
@@ -286,7 +302,9 @@ async fn legacy_write_on_eof(delete_ok: bool, proxy: bool) {
                 async move {
                     let worker = tokio::spawn(async move {
                         seen.notify_one();
-                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        if failed.is_none() {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
                         down.store(true, Ordering::SeqCst);
                     });
                     if proxy {
@@ -308,11 +326,13 @@ async fn legacy_write_on_eof(delete_ok: bool, proxy: bool) {
                     );
                 }
                 let missing = closed.load(Ordering::SeqCst);
-                if !missing && up.swap(false, Ordering::SeqCst) {
+                if failed.is_none() && !missing && up.swap(false, Ordering::SeqCst) {
                     released.notify_one();
                 }
                 async move {
-                    if missing {
+                    if failed.is_some() {
+                        Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                    } else if missing {
                         Err(axum::http::StatusCode::NOT_FOUND)
                     } else {
                         Ok((headers, Json(json!({"stopped":true}))))
@@ -357,13 +377,22 @@ async fn legacy_write_on_eof(delete_ok: bool, proxy: bool) {
     tokio::time::timeout(Duration::from_secs(3), arrived.notified())
         .await
         .unwrap();
-    if proxy {
+    if proxy || failed.is_some() {
         line.clear();
         output.read_line(&mut line).unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["isError"], proxy);
     }
     drop(input);
+    if failed.is_some() {
+        assert!(held.load(Ordering::SeqCst));
+        assert_eq!(exit_code(&mut child), 1);
+        let error = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+        assert!(error.contains("unconfirmed"), "{error}");
+        assert!(!removed.load(Ordering::SeqCst));
+        node.abort();
+        return;
+    }
     tokio::time::timeout(Duration::from_secs(6), flushed.notified())
         .await
         .expect("process left a delayed key down");

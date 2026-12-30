@@ -1,6 +1,7 @@
 //! A single admission record per device. A waiting generation retains its
 //! position across retries. Only an explicit release transfers a goal lease.
 use axum::http::HeaderMap;
+use omni_cua_runtime::session_brain::HostedInput;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -17,6 +18,7 @@ struct Device {
     queue: VecDeque<Ticket>,
     active: Option<(String, watch::Sender<bool>)>,
     busy: usize,
+    direct: Option<Arc<HostedInput>>,
     releasing: HashMap<String, (usize, bool)>,
     closed: HashSet<String>,
     retired: HashSet<(String, String)>,
@@ -25,6 +27,7 @@ struct Device {
 }
 #[derive(Default)]
 pub(super) struct Fence {
+    pub direct: Arc<HostedInput>,
     id: String,
     device: Shared,
 }
@@ -65,6 +68,7 @@ impl Devices {
     pub fn attach(&self, device: &str, session: &str) -> Fence {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Fence {
+            direct: Default::default(),
             id: session.into(),
             device: all.entry(device.to_owned()).or_default().clone(),
         }
@@ -126,6 +130,11 @@ impl Fence {
             confirmed: false,
         }
     }
+    fn peer_active(&self, d: &Device) -> bool {
+        d.direct.as_ref().is_some_and(|peer| {
+            !Arc::ptr_eq(peer, &self.direct) && (d.busy != 0 || peer.holds_input())
+        })
+    }
     fn owns(&self, d: &Device) -> bool {
         d.owner.as_ref().is_some_and(|(s, _)| s == &self.id)
     }
@@ -140,7 +149,7 @@ impl Fence {
         {
             return Err(());
         }
-        if !d.releasing.is_empty() {
+        if !d.releasing.is_empty() || d.direct.as_ref().is_some_and(|active| active.holds_input()) {
             return Ok(false);
         }
         if self.owns(&d) {
@@ -187,7 +196,15 @@ impl Fence {
             return Err(());
         }
         let command = match (field(h, "omni-generation")?, field(h, "omni-operation")?) {
-            (None, None) if d.owner.is_none() && d.queue.is_empty() => None,
+            (None, None)
+                if d.owner.is_none()
+                    && d.queue.is_empty()
+                    && d.busy == 0
+                    && !self.peer_active(&d) =>
+            {
+                d.direct = Some(self.direct.clone());
+                None
+            }
             (Some(g), Some(op)) if d.busy == 0 && self.owns(&d) => {
                 let (active, tx) = d.active.as_ref().ok_or(())?;
                 if active != g || *tx.borrow() {
@@ -230,7 +247,7 @@ impl Fence {
         if g.is_some() {
             return Ok(Stop::Retired);
         }
-        if d.owner.is_some() {
+        if d.owner.is_some() || self.peer_active(&d) {
             return Err(());
         }
         if d.closed.contains(&self.id) {
@@ -254,7 +271,7 @@ impl Fence {
         let mut d = self.device.lock().unwrap_or_else(|e| e.into_inner());
         d.closed.insert(self.id.clone());
         d.queue.retain(|(s, _, _)| s != &self.id);
-        if d.owner.is_none() {
+        if d.owner.is_none() && !self.peer_active(&d) {
             return (None, Some(self.releasing(&mut d)));
         }
         if self.owns(&d)

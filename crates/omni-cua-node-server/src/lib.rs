@@ -45,7 +45,6 @@ pub fn health_payload() -> serde_json::Value {
 }
 
 struct HostedSession {
-    direct: omni_cua_runtime::session_brain::HostedInput,
     fence: managed::Fence,
     device: Arc<dyn DeviceNode>,
     closed_tx: watch::Sender<bool>,
@@ -221,7 +220,6 @@ async fn create_session_handler(
     let node_session_id = format!("node_{id_num:06}");
     let (closed_tx, _closed_rx) = watch::channel(false);
     let hosted = Arc::new(HostedSession {
-        direct: Default::default(),
         fence: state.devices.attach(&device.device_key(), &node_session_id),
         device: Arc::clone(&device),
         closed_tx,
@@ -273,12 +271,12 @@ impl HostedSession {
         self: Arc<Self>,
         shared: bool,
     ) -> impl Future<Output = Result<(), DeviceNodeError>> + Send + 'static {
-        self.direct.seal();
+        self.fence.direct.seal();
         let (active, mut release) = self.fence.close();
         self.closed_tx.send_replace(true);
         async move {
             let result = if release.is_some() {
-                self.direct.stop(self.device.as_ref(), u64::MAX).await
+                self.fence.direct.stop(self.device.as_ref(), u64::MAX).await
             } else if let Some(g) = active {
                 self.device.revoke_managed(&g).await
             } else {
@@ -494,6 +492,7 @@ async fn execute_atoms_handler(
         }
     } else {
         let Some(result) = hosted
+            .fence
             .direct
             .run(
                 hosted.device.as_ref(),
@@ -533,6 +532,7 @@ async fn emergency_stop_handler(
         }
         Ok(managed::Stop::Legacy(mut guard)) => {
             let result = hosted
+                .fence
                 .direct
                 .stop(hosted.device.as_ref(), retire.unwrap_or_default())
                 .await;

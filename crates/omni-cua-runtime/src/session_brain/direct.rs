@@ -33,10 +33,16 @@ pub struct HostedInput {
     retired: watch::Sender<u64>,
     confirmed: tokio::sync::RwLock<u64>,
     submitted: Mutex<u64>,
+    held: Mutex<omni_cua_action::ActiveState>,
     stop: tokio::sync::Mutex<()>,
 }
 
 impl HostedInput {
+    /// A completed batch can still own a key or pointer between calls.
+    pub fn holds_input(&self) -> bool {
+        !self.held.lock().is_ok_and(|held| held.is_clean())
+    }
+
     /// A rejected or retired submission must not reach the driver.
     pub async fn run(
         &self,
@@ -65,12 +71,31 @@ impl HostedInput {
             *submitted = (*submitted).max(id);
             id
         };
+        // The device admission record serializes direct batches. Keep
+        // conservative down intents across cancellation and partial results.
+        let count = atoms.len();
+        let completed = {
+            let mut held = self.held.lock().ok()?;
+            let mut final_state = held.clone();
+            for atom in &atoms {
+                held.record_down_intent(atom);
+                final_state.record_executed(atom);
+            }
+            final_state
+        };
         let input = Input::Hosted(retired.clone(), id);
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = retired.wait_for(|last| *last >= id) => None,
-            result = INPUT.scope(input, device.execute_atoms(atoms)) => Some(result),
+            _ = retired.wait_for(|last| *last >= id) => return None,
+            result = INPUT.scope(input, device.execute_atoms(atoms)) => result,
+        };
+        if let Ok(receipts) = &result
+            && receipts.len() == count
+            && receipts.iter().all(|r| r.ok)
+        {
+            *self.held.lock().ok()? = completed;
         }
+        Some(result)
     }
 
     /// Withdraw all admissions synchronously before unlinking the session.
@@ -101,6 +126,7 @@ impl HostedInput {
         if through != u64::MAX || *self.submitted.lock().unwrap_or_else(|e| e.into_inner()) > done {
             device.emergency_stop().await?;
         }
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         *confirmed = through;
         Ok(())
     }

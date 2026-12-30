@@ -17,6 +17,7 @@ pub(super) struct Pending {
     serial: Mutex<u64>,
     loss: AtomicU8,
     overdue: AtomicBool,
+    exposed: AtomicBool,
     retired_session: AtomicBool,
 }
 
@@ -56,6 +57,9 @@ impl RemoteDeviceNode {
             LOST_WRITE
         };
         let fence = self.direct.clone();
+        let may_hold = atoms
+            .iter()
+            .any(|atom| matches!(atom, AtomOp::KeyDown { .. } | AtomOp::PointerDown { .. }));
         let seals = self.seals_on_delete;
         let allowed = crate::session_brain::direct::remote_admission();
         let client = self.client.clone();
@@ -83,6 +87,9 @@ impl RemoteDeviceNode {
             {
                 let _ = tx.send(Err(ActionExecError::EmergencyStopped.into()));
                 return;
+            }
+            if may_hold {
+                fence.exposed.store(true, Ordering::Release);
             }
             let mut retirement = fence.retired.subscribe();
             let stop = || Self::stop_ack(client.post(&url), Some(serial));
@@ -230,13 +237,16 @@ impl RemoteDeviceNode {
         fence.retired.send_replace(u64::MAX);
         let seals = self.seals_on_delete;
         let delete = self.delete_session();
+        let stop = self.client.post(self.session_url("/stop"));
         async move {
             if fence.retired_session.load(Ordering::Acquire) {
                 return Ok(());
             }
             if seals {
                 let (_drained, ack) = tokio::join!(fence.writes.write(), delete);
-                if fence.loss.load(Ordering::Acquire) == LOST_WRITE {
+                if fence.exposed.load(Ordering::Acquire)
+                    || fence.loss.load(Ordering::Acquire) == LOST_WRITE
+                {
                     ack?;
                 }
             } else {
@@ -244,6 +254,12 @@ impl RemoteDeviceNode {
                 if fence.overdue.load(Ordering::Acquire) {
                     // Preserve the last stop route on an unresolved node.
                     return Err(uncertain());
+                }
+                // Even a successful input reply may leave a key held. Don't
+                // unlink a legacy route until release has been acknowledged.
+                if fence.exposed.load(Ordering::Acquire) {
+                    let serial = *fence.serial.lock().map_err(|_| uncertain())?;
+                    Self::stop_ack(stop, Some(serial)).await?;
                 }
                 let _ = delete.await;
             }
@@ -269,6 +285,7 @@ impl RemoteDeviceNode {
                 .map_err(|_| uncertain())?
         };
         let proof = self.retire_inputs(fence).await?;
+        fence.exposed.store(false, Ordering::Release);
         match fence.loss.load(Ordering::Acquire) {
             CLEAR => Ok(()),
             _ if proof => {

@@ -239,6 +239,15 @@ async fn recover_after_loss(legacy: bool, gateway_timeout: Option<bool>) {
 
 #[tokio::test]
 async fn deleting_a_stopped_legacy_session_must_not_release_the_new_owner() {
+    shared_handoff(false).await;
+}
+
+#[tokio::test]
+async fn held_direct_input_must_prevent_handoff_until_release() {
+    shared_handoff(true).await;
+}
+
+async fn shared_handoff(held: bool) {
     use omni_cua_protocol::DeviceEndpoint;
     use omni_cua_runtime::RemoteDeviceNode;
     let driver = Arc::new(TrackingDriver::default());
@@ -257,11 +266,31 @@ async fn deleting_a_stopped_legacy_session_must_not_release_the_new_owner() {
     let b = RemoteDeviceNode::connect(&url, &DeviceEndpoint::LocalDesktop)
         .await
         .unwrap();
-    a.execute_atoms(vec![AtomOp::Sleep { ms: 1 }])
+    let (goal, generation) = ("2".repeat(32), "b".repeat(32));
+    if held {
+        a.execute_atoms(vec![AtomOp::KeyDown {
+            key: KeyCode::Shift,
+        }])
         .await
         .unwrap();
-    a.emergency_stop().await.unwrap();
-    let (goal, generation) = ("2".repeat(32), "b".repeat(32));
+        assert!(!b.grant_managed(&goal, &generation).await.unwrap());
+        assert!(
+            b.execute_atoms(vec![AtomOp::KeyDown { key: KeyCode::Ctrl }])
+                .await
+                .is_err()
+        );
+        assert_eq!(driver.log.lock().unwrap().len(), 1);
+        a.emergency_stop().await.unwrap();
+        assert!(matches!(
+            driver.log.lock().unwrap().last(),
+            Some(AtomOp::KeyUp { .. })
+        ));
+    } else {
+        a.execute_atoms(vec![AtomOp::Sleep { ms: 1 }])
+            .await
+            .unwrap();
+        a.emergency_stop().await.unwrap();
+    }
     assert!(b.grant_managed(&goal, &generation).await.unwrap());
     b.execute_managed(
         &generation,
