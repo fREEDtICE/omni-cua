@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 #[derive(Default)]
 pub(super) struct Pending {
     writes: RwLock<()>,
+    retired: tokio::sync::watch::Sender<u64>,
     serial: Mutex<u64>,
     unknown: AtomicBool,
     pub(super) retired_session: AtomicBool,
@@ -36,11 +37,9 @@ impl RemoteDeviceNode {
     ) -> Result<reqwest::Response, DeviceNodeError> {
         let fence = self.direct.clone();
         let allowed = crate::session_brain::direct::remote_admission();
-        let stop = self
-            .client
-            .post(self.session_url("/stop"))
-            .timeout(STOP_TIMEOUT);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let client = self.client.clone();
+        let url = self.session_url("/stop");
+        let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             // The receiver belongs to precisely one batch. Preemption, a
             // deadline or a lost frame stream can drop it without ending
@@ -63,18 +62,37 @@ impl RemoteDeviceNode {
                 let _ = tx.send(Err(ActionExecError::EmergencyStopped.into()));
                 return;
             }
-            let response = req
-                .header("omni-direct-input", serial)
-                .send()
-                .await
-                .map_err(|err| {
-                    fence.unknown.store(true, Ordering::Release);
-                    disconnected_err("execute_atoms", &err)
-                });
-            // The owner can disappear on disconnect or timeout. Release any
-            // late down even if no caller remains to join the stop.
+            let mut retirement = fence.retired.subscribe();
+            let stop = || Self::stop_ack(client.post(&url), Some(serial));
+            let request = req.header("omni-direct-input", serial).send();
+            tokio::pin!(request);
+            // The write, not the stop RPC, owns compensation. An old node
+            // can still press after the caller has received a timeout or
+            // a failed stop. Keep the read permit until the final flush.
+            let cancelled = async {
+                tokio::select! {
+                    _ = tx.closed() => (),
+                    _ = retirement.wait_for(|last| *last >= serial) => (),
+                }
+            };
+            let response = tokio::select! {
+                res = &mut request => res,
+                _ = cancelled => loop {
+                    tokio::select! {
+                        res = &mut request => break res,
+                        _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                    }
+                    if matches!(stop().await, Ok(true)) {
+                        break request.await;
+                    }
+                },
+            };
+            let response = response.map_err(|err| {
+                fence.unknown.store(true, Ordering::Release);
+                disconnected_err("execute_atoms", &err)
+            });
             if tx.send(response).is_err() {
-                let _ = stop.header("omni-direct-retire", serial).send().await;
+                let _ = stop().await;
             }
         });
         rx.await.map_err(|_| uncertain())?
@@ -89,6 +107,13 @@ impl RemoteDeviceNode {
         if let Some(generation) = generation {
             req = req.header("omni-generation", generation);
         }
+        Self::stop_ack(req, retire).await
+    }
+
+    async fn stop_ack(
+        mut req: reqwest::RequestBuilder,
+        retire: Option<u64>,
+    ) -> Result<bool, DeviceNodeError> {
         if let Some(serial) = retire {
             req = req.header("omni-direct-retire", serial);
         }
@@ -123,8 +148,11 @@ impl RemoteDeviceNode {
     }
 
     async fn retire_inputs(&self, fence: &Pending) -> Result<bool, DeviceNodeError> {
-        let serial = *fence.serial.lock().map_err(|_| uncertain())?;
-        self.request_stop(None, Some(serial.max(1))).await
+        let serial = (*fence.serial.lock().map_err(|_| uncertain())?).max(1);
+        fence
+            .retired
+            .send_modify(|last| *last = (*last).max(serial));
+        self.request_stop(None, Some(serial)).await
     }
 
     // A legacy node cannot prove a retirement. Only an explicit user
@@ -154,27 +182,15 @@ impl RemoteDeviceNode {
         if fence.retired_session.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Never wait for a request to complete before interrupting it.
-        // Legacy peers lack a watermark. Compensate while the original
-        // request is still in flight as well as after its final response.
+        // Interrupt first. Bound this caller's wait, never the writer's
+        // obligation to compensate a delayed input.
         let _exclusive = if let Ok(idle) = fence.writes.try_write() {
             idle
         } else {
-            tokio::time::timeout(Duration::from_secs(3), async {
-                let drain = fence.writes.write();
-                tokio::pin!(drain);
-                loop {
-                    if self.retire_inputs(fence).await? {
-                        return Ok::<_, DeviceNodeError>(drain.await);
-                    }
-                    tokio::select! {
-                        lock = &mut drain => return Ok(lock),
-                        _ = tokio::time::sleep(Duration::from_millis(12)) => {}
-                    }
-                }
-            })
-            .await
-            .map_err(|_| uncertain())??
+            self.retire_inputs(fence).await?;
+            tokio::time::timeout(Duration::from_secs(3), fence.writes.write())
+                .await
+                .map_err(|_| uncertain())?
         };
         let proof = self.retire_inputs(fence).await?;
         if fence.unknown.load(Ordering::Acquire) {

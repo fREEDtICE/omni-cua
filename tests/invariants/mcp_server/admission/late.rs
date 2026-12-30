@@ -2,15 +2,22 @@ use super::*;
 
 #[tokio::test]
 async fn remote_stop_must_cover_late_atom_completion() {
-    delayed_remote(false).await;
+    delayed_remote(false, None).await;
 }
 
 #[tokio::test]
 async fn factory_remote_stop_must_cover_late_atom_completion() {
-    delayed_remote(true).await;
+    delayed_remote(true, None).await;
 }
 
-async fn delayed_remote(factory: bool) {
+#[tokio::test]
+async fn the_remote_writer_outlives_a_failed_or_timed_out_stop() {
+    for fail in [false, true] {
+        delayed_remote(false, Some(fail)).await;
+    }
+}
+
+async fn delayed_remote(factory: bool, failed_stop: Option<bool>) {
     let entered = Arc::new(Notify::new());
     let started = entered.clone();
     let resume = Arc::new(Semaphore::new(0));
@@ -21,6 +28,8 @@ async fn delayed_remote(factory: bool) {
     let released = flushed.clone();
     let reply = Arc::new(Notify::new());
     let headers = reply.clone();
+    let failing = Arc::new(AtomicBool::new(failed_stop == Some(true)));
+    let unavailable = failing.clone();
     let stopping = Arc::new(Notify::new());
     let stopped = stopping.clone();
     let app = Router::new()
@@ -56,7 +65,12 @@ async fn delayed_remote(factory: bool) {
             post(move || {
                 let (up, stopped) = (up.clone(), stopped.clone());
                 let released = released.clone();
+                let unavailable = unavailable.clone();
                 async move {
+                    if unavailable.load(Ordering::SeqCst) {
+                        stopped.notify_one();
+                        return Json(json!({"stopped":false}));
+                    }
                     if up.swap(false, Ordering::SeqCst) {
                         released.notify_one();
                     }
@@ -103,12 +117,29 @@ async fn delayed_remote(factory: bool) {
         .await
         .unwrap();
     let mut replies = Vec::new();
-    let early = timeout(Duration::from_millis(100), async {
+    if failed_stop.is_some() {
+        // Wait for a real failure response, then let the legacy node
+        // execute the original request while still withholding its headers.
         while replies.len() < 2 {
             replies.push(recv_rpc(&mut rx).await);
         }
-    })
-    .await;
+        assert_eq!(
+            replies.iter().find(|r| r["id"] == 3).unwrap()["result"]["isError"],
+            true
+        );
+        failing.store(false, Ordering::SeqCst);
+    } else {
+        let early = timeout(Duration::from_millis(100), async {
+            while replies.len() < 2 {
+                replies.push(recv_rpc(&mut rx).await);
+            }
+        })
+        .await;
+        assert!(
+            early.is_err(),
+            "stop acknowledged before delayed write settled"
+        );
+    }
     resume.add_permits(1);
     // An older node may press after the first stop and stall before
     // returning any response. Cleanup must not depend on those headers.
@@ -119,14 +150,18 @@ async fn delayed_remote(factory: bool) {
     while replies.len() < 2 {
         replies.push(recv_rpc(&mut rx).await);
     }
-    assert!(
-        early.is_err(),
-        "stop acknowledged before delayed write settled"
-    );
-    assert_eq!(
-        replies.iter().find(|r| r["id"] == 3).unwrap()["result"]["structuredContent"]["stopped"],
-        true
-    );
+    if failed_stop.is_none() {
+        assert_eq!(
+            replies.iter().find(|r| r["id"] == 3).unwrap()["result"]["structuredContent"]["stopped"],
+            true
+        );
+    } else {
+        send_rpc(&mut tx, &call(4, "stop_session", json!({"session_id":sid}))).await;
+        assert_eq!(
+            recv_rpc(&mut rx).await["result"]["structuredContent"]["stopped"],
+            true
+        );
+    }
     assert!(!held.load(Ordering::SeqCst));
     drop(tx);
     server.await.unwrap().unwrap();
