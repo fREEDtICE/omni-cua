@@ -82,11 +82,27 @@ async fn node_refuses_a_batch_delivered_after_its_stop() {
 #[tokio::test]
 async fn unconfirmed_remote_write_can_recover_after_verified_retirement() {
     for legacy in [false, true] {
-        recover_after_loss(legacy).await;
+        recover_after_loss(legacy, None).await;
     }
 }
 
-async fn recover_after_loss(legacy: bool) {
+#[tokio::test]
+async fn dropped_input_needs_proof_before_stop_delete_or_handoff() {
+    recover_after_loss(true, Some(false)).await;
+}
+
+#[tokio::test]
+async fn gateway_timeout_needs_proof_before_stop_delete_or_handoff() {
+    recover_after_loss(true, Some(true)).await;
+}
+
+async fn recover_after_loss(legacy: bool, gateway_timeout: Option<bool>) {
+    let held = Arc::new(AtomicBool::new(false));
+    let pressed = held.clone();
+    let resume = Arc::new(Notify::new());
+    let paused = resume.clone();
+    let finished = Arc::new(Notify::new());
+    let applied = finished.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let proof = Arc::new(AtomicBool::new(false));
@@ -129,12 +145,25 @@ async fn recover_after_loss(legacy: bool) {
                 json!({"node_session_id":serial.to_string()})
             } else if route.ends_with("/atoms") {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if let Some(proxy) = gateway_timeout {
+                        let (pressed, paused, applied) = (pressed.clone(), paused.clone(), applied.clone());
+                        tokio::spawn(async move {
+                            paused.notified().await;
+                            pressed.store(true, Ordering::SeqCst);
+                            applied.notify_one();
+                        });
+                        if proxy {
+                            stream.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                        }
+                    }
                     continue;
                 }
                 json!({"receipts":[]})
             } else {
                 assert!(route.ends_with("/stop"));
-                if !legacy && let Some(id) = headers.get("omni-direct-retire") {
+                pressed.store(false, Ordering::SeqCst);
+                if (!legacy || (gateway_timeout.is_some() && enabled.load(Ordering::SeqCst)))
+                    && let Some(id) = headers.get("omni-direct-retire") {
                     let ack = if enabled.load(Ordering::SeqCst) {
                         id.as_str()
                     } else {
@@ -156,13 +185,34 @@ async fn recover_after_loss(legacy: bool) {
     let args = json!({"remote_node_url":url});
     let a = create(&mut tx, &mut rx, args.clone()).await;
     let b = create(&mut tx, &mut rx, args).await;
-    let atoms = |sid: &str| json!({"session_id":sid,"atoms":[{"op":"sleep","ms":1}]});
+    let batch = if gateway_timeout.is_some() {
+        json!([{"op":"sleep","ms":1},{"op":"key_down","key":"shift"}])
+    } else {
+        json!([{"op":"sleep","ms":1}])
+    };
+    let atoms = |sid: &str| json!({"session_id":sid,"atoms":batch});
     send_rpc(&mut tx, &call(2, "execute_atoms", atoms(&a))).await;
     assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], true);
     send_rpc(&mut tx, &call(3, "execute_atoms", atoms(&b))).await;
     assert_eq!(recv_rpc(&mut rx).await["error"]["code"], -32000);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert_eq!(deletes.load(Ordering::SeqCst), 0);
+    if gateway_timeout.is_some() {
+        for (id, action) in [(7, "stop_session"), (8, "delete_session")] {
+            send_rpc(&mut tx, &call(id, action, json!({"session_id":a}))).await;
+            let reply = recv_rpc(&mut rx).await;
+            assert_eq!(reply["result"]["isError"], true, "{action}: {reply}");
+        }
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+        resume.notify_one();
+        timeout(Duration::from_secs(1), finished.notified())
+            .await
+            .unwrap();
+        assert!(held.load(Ordering::SeqCst));
+        send_rpc(&mut tx, &call(9, "execute_atoms", atoms(&b))).await;
+        assert_eq!(recv_rpc(&mut rx).await["error"]["code"], -32000);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
     proof.store(true, Ordering::SeqCst);
     if !legacy {
         send_rpc(&mut tx, &call(6, "stop_session", json!({"session_id":a}))).await;
@@ -177,6 +227,7 @@ async fn recover_after_loss(legacy: bool) {
         recv_rpc(&mut rx).await["result"]["structuredContent"]["deleted"],
         true
     );
+    assert!(!held.load(Ordering::SeqCst));
     send_rpc(&mut tx, &call(5, "execute_atoms", atoms(&b))).await;
     assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], false);
     assert_eq!(writes.load(Ordering::SeqCst), 2);

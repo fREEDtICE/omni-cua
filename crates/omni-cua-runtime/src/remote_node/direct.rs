@@ -1,16 +1,21 @@
 //! Tag each direct batch with a session-local sequence. Dropping the HTTP
 //! client future does not withdraw the request at the device. Keep ownership
-//! until response headers (the server has finished the batch), not through
-//! potentially large body decoding.
+//! through dispatch. A lost reply or a proxy error cannot prove completion.
 use super::*;
+use std::sync::atomic::AtomicU8;
 use tokio::sync::RwLock;
+
+// Concurrent failures accumulate the strongest outstanding obligation.
+const CLEAR: u8 = 0;
+const LOST_READ: u8 = 1;
+const LOST_WRITE: u8 = 2;
 
 #[derive(Default)]
 pub(super) struct Pending {
     writes: RwLock<()>,
     retired: tokio::sync::watch::Sender<u64>,
     serial: Mutex<u64>,
-    unknown: AtomicBool,
+    loss: AtomicU8,
     retired_session: AtomicBool,
 }
 
@@ -34,7 +39,21 @@ impl RemoteDeviceNode {
     pub(super) async fn send_direct(
         &self,
         req: reqwest::RequestBuilder,
+        atoms: &[AtomOp],
     ) -> Result<reqwest::Response, DeviceNodeError> {
+        let loss = if atoms.iter().all(|atom| {
+            matches!(
+                atom,
+                AtomOp::Sleep { .. }
+                    | AtomOp::ScanApps { .. }
+                    | AtomOp::ScanDevice
+                    | AtomOp::ClipboardGet
+            )
+        }) {
+            LOST_READ
+        } else {
+            LOST_WRITE
+        };
         let fence = self.direct.clone();
         let allowed = crate::session_brain::direct::remote_admission();
         let client = self.client.clone();
@@ -54,7 +73,7 @@ impl RemoteDeviceNode {
                 let _ = tx.send(Err(uncertain()));
                 return;
             };
-            if fence.unknown.load(Ordering::Acquire)
+            if fence.loss.load(Ordering::Acquire) != CLEAR
                 || fence.retired_session.load(Ordering::Acquire)
                 || *fence.retired.borrow() >= serial
                 || !allowed()
@@ -88,10 +107,15 @@ impl RemoteDeviceNode {
                     }
                 },
             };
-            let response = response.map_err(|err| {
-                fence.unknown.store(true, Ordering::Release);
-                disconnected_err("execute_atoms", &err)
-            });
+            // A gateway can respond before the device has finished. Publish
+            // the loss while we still own this batch's read guard.
+            if !response
+                .as_ref()
+                .is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
+            {
+                fence.loss.fetch_max(loss, Ordering::AcqRel);
+            }
+            let response = response.map_err(|err| disconnected_err("execute_atoms", &err));
             if tx.send(response).is_err() {
                 let _ = stop().await;
             }
@@ -156,9 +180,8 @@ impl RemoteDeviceNode {
         self.request_stop(None, Some(serial)).await
     }
 
-    // A legacy node cannot prove a retirement. Only an explicit user
-    // deletion with both a stop and a matching close acknowledgement can
-    // release an uncertain connection in that case.
+    // Explicit deletion can retire a lost read after a generic stop.
+    // It cannot establish that an old physical write has been revoked.
     async fn retire_session(&self, fence: &Pending) -> Result<(), DeviceNodeError> {
         let response = self
             .client
@@ -219,18 +242,20 @@ impl RemoteDeviceNode {
                 .map_err(|_| uncertain())?
         };
         let proof = self.retire_inputs(fence).await?;
-        if fence.unknown.load(Ordering::Acquire) {
-            if proof {
-                fence.unknown.store(false, Ordering::Release);
-            } else if crate::session_brain::direct::DELETING
-                .try_with(|v| *v)
-                .unwrap_or(false)
-            {
-                self.retire_session(fence).await?;
-            } else {
-                return Err(uncertain());
+        match fence.loss.load(Ordering::Acquire) {
+            CLEAR => Ok(()),
+            _ if proof => {
+                fence.loss.store(CLEAR, Ordering::Release);
+                Ok(())
             }
+            LOST_READ
+                if crate::session_brain::direct::DELETING
+                    .try_with(|v| *v)
+                    .unwrap_or(false) =>
+            {
+                self.retire_session(fence).await
+            }
+            _ => Err(uncertain()),
         }
-        Ok(())
     }
 }

@@ -300,14 +300,13 @@ impl RemoteDeviceNode {
                 .header("omni-generation", generation)
                 .header("omni-operation", operation);
         }
-        let req = req
-            .timeout(ATOMS_TIMEOUT)
-            .json(&NodeAtomsRequest { atoms: batch });
+        let payload = NodeAtomsRequest { atoms: batch };
+        let req = req.timeout(ATOMS_TIMEOUT).json(&payload);
         if crate::session_brain::direct::cancelled() {
             return Err(omni_cua_action::ActionExecError::EmergencyStopped.into());
         }
         let resp = if managed.is_none() && crate::session_brain::direct::mcp_input() {
-            self.send_direct(req).await?
+            self.send_direct(req, &payload.atoms).await?
         } else {
             req.send()
                 .await
