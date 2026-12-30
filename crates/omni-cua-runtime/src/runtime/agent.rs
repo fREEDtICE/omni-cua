@@ -22,6 +22,7 @@ mod tools;
 use control::{Control, record};
 
 struct Assignment {
+    derived: bool,
     dispatch: Dispatch,
     tree: Option<Tree>,
     pairs: Vec<Value>,
@@ -34,7 +35,12 @@ struct Assignment {
 }
 
 impl Driver<'_> {
-    pub(super) async fn dispatch(&mut self, d: Dispatch, progress: &str) -> Result<Value, Failure> {
+    pub(super) async fn dispatch(
+        &mut self,
+        d: Dispatch,
+        progress: &str,
+        derived: bool,
+    ) -> Result<Value, Failure> {
         if self.control.lock().state.dry_run {
             return Ok(json!({"error":"dry_run forbids writes"}));
         }
@@ -76,6 +82,7 @@ impl Driver<'_> {
             .map(|l| Duration::from_millis(l.timeout_ms));
         let mut assignment = Assignment {
             dispatch: d,
+            derived,
             tree: None,
             pairs: vec![],
             records: vec![],
@@ -138,8 +145,7 @@ impl Driver<'_> {
         Ok(report)
     }
     async fn validate_grant(&mut self, d: &Dispatch, app: Option<&String>) -> Result<(), Failure> {
-        self.refresh().await?;
-        if self.recheck_window().await?
+        if self.assignment_changed().await?
             || !crate::planner::refs_valid(&d.evidence_refs, &self.evidence.delivered)
         {
             return Err("critical observation changed while waiting");
@@ -288,8 +294,7 @@ impl Assignment {
             required["tree"] = json!(t)
         }
         if role != Agent::Ax {
-            driver.refresh().await?;
-            if driver.recheck_window().await? {
+            if driver.assignment_changed().await? {
                 return Err("window changed; inspect again");
             }
             required["foreground_window"] = json!(driver.evidence.window);
@@ -350,10 +355,15 @@ impl Assignment {
                 }
                 r.state.task.usage.calls += 1;
             }
-            let mut turn = Turn::start(
+            // Free text can quote a restricted reading even without refs.
+            // Check the actual receiving model inside its sender task.
+            let restricted =
+                (self.derived || role != Agent::Vision).then(|| driver.session.node.clone());
+            let mut turn = Turn::launch(
                 model.clone(),
                 request,
                 driver.start_trace(Some(role), self.calls == 1),
+                restricted,
             );
             let mut buf = String::new();
             let mut batch = vec![];
