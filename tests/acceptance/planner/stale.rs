@@ -457,6 +457,12 @@ async fn e2e_08_malformed_incremental_rounds_stop_without_tail() {
             true,
         ),
         (
+            "closed action runs once but EOF cannot replace the batch boundary",
+            String::from(r#"{"op":"vision.type","text":"held"}"#),
+            1,
+            true,
+        ),
+        (
             "truncated action",
             String::from("{\"op\":\"vision.type\",\"text\":\"alpha\""),
             0,

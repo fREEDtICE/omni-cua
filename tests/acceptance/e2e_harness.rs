@@ -41,6 +41,7 @@ pub(crate) struct MockRemoteDevice {
     pub(crate) is_keyframe: fn(u64) -> bool,
     pub(crate) clipboard_read: Option<&'static str>,
     pub(crate) pause_readback: bool,
+    pub(crate) foreground: Option<(&'static str, &'static str)>,
 }
 
 impl MockRemoteDevice {
@@ -70,6 +71,7 @@ impl MockRemoteDevice {
             is_keyframe: |n| n == 1,
             clipboard_read: None,
             pause_readback: false,
+            foreground: None,
         }
     }
 
@@ -83,6 +85,7 @@ impl MockRemoteDevice {
 pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
     let dev_stop = dev.clone();
     let scans = dev.scans.clone();
+    let foreground = dev.foreground;
     let delay = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let post_grant = delay.clone();
     let ms = dev.post_grant_scan_delay_ms;
@@ -126,7 +129,8 @@ pub(crate) fn build_external_device_router(dev: MockRemoteDevice) -> Router {
                             "scale_factor": 1.0,
                             "rotation": 0
                         },
-                        "installed_apps": apps
+                        "installed_apps": apps,
+                        "foreground": foreground.map(|(app_id,title)|json!({"app_id":app_id,"title":title}))
                     }
                 }))
                 }

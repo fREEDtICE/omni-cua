@@ -3,7 +3,14 @@ use axum::extract::Path as AxumPath;
 use axum::http::StatusCode;
 use std::sync::{Arc, Mutex};
 
-fn display_route(mut device: MockRemoteDevice) -> (Router, Arc<Mutex<Vec<Value>>>) {
+fn display_route(device: MockRemoteDevice) -> (Router, Arc<Mutex<Vec<Value>>>) {
+    display_route_with_pause(device, None)
+}
+
+fn display_route_with_pause(
+    mut device: MockRemoteDevice,
+    pause: Option<Arc<tokio::sync::Notify>>,
+) -> (Router, Arc<Mutex<Vec<Value>>>) {
     device.png_frame = Some(|seq| grayscale(&vec![seq as u8; 640 * 400]));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&calls);
@@ -12,8 +19,16 @@ fn display_route(mut device: MockRemoteDevice) -> (Router, Arc<Mutex<Vec<Value>>
         post(
             move |AxumPath(_id): AxumPath<String>, Json(body): Json<Value>| {
                 let seen = Arc::clone(&seen);
+                let pause = pause.clone();
                 async move {
-                    seen.lock().unwrap().push(body);
+                    let first = {
+                        let mut calls = seen.lock().unwrap();
+                        calls.push(body);
+                        calls.len() == 1
+                    };
+                    if first && let Some(pause) = pause {
+                        pause.notified().await;
+                    }
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -317,6 +332,65 @@ async fn e2e_09_managed_http_idle_display_switch_reaches_remote_once() {
         vec![json!({ "display_id": "display_2" })]
     );
     let _ = reqwest::Client::new().delete(&session).send().await;
+    node_srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_09_disconnecting_during_display_switch_keeps_session_exclusive() {
+    let f = Fixture::start().await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (router, calls) = display_route_with_pause(MockRemoteDevice::new(), Some(release.clone()));
+    let (node_url, node_srv) = spawn_http_router(router).await;
+    let session = second_managed_session(&f, &node_url).await;
+    let url = format!("{session}/display");
+    let request = || {
+        reqwest::Client::new()
+            .post(&url)
+            .json(&json!({"display_id":"display_2"}))
+    };
+    let first = tokio::spawn(request().send());
+    timeout(Duration::from_secs(4), async {
+        while calls.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    // Other HTTP connections cannot take over while the device is mid-switch.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            request().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    release.notify_one();
+    let display = timeout(Duration::from_secs(4), async {
+        loop {
+            let reply = request().send().await.unwrap();
+            if reply.status() != StatusCode::CONFLICT {
+                break reply
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(display["display"]["origin"], json!([-1280, 0]));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    reqwest::Client::new()
+        .delete(&session)
+        .send()
+        .await
+        .unwrap();
     node_srv.abort();
 }
 

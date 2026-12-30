@@ -2,7 +2,7 @@ use super::*;
 
 impl SessionBrain {
     pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
-        let _slot = if self.managed.is_some() {
+        let slot = if self.managed.is_some() {
             Some(
                 self.try_acquire_task_slot()
                     .ok_or_else(|| DeviceNodeError::ScanFailed("display busy".into()))?,
@@ -10,22 +10,35 @@ impl SessionBrain {
         } else {
             None
         };
-        self.select_display_locked(display_id).await
+        self.switch_display(display_id, slot).await
     }
 
-    /// Shared display-switch path for callers that already hold the task slot.
-    pub(crate) async fn select_display_locked(
+    /// A disconnected client must not release the slot between switching
+    /// the capture source and installing the matching pointer transform.
+    pub(crate) async fn switch_display(
         &self,
         display_id: &str,
+        slot: Option<OwnedMutexGuard<()>>,
     ) -> Result<DisplayInfo, DeviceNodeError> {
         if *self.closed_tx.borrow() {
             return Err(Self::session_closed_err());
         }
         let mut closed_rx = self.closed_tx.subscribe();
+        let closed = closed_rx.clone();
+        let device = Arc::clone(&self.device);
+        let id = display_id.to_owned();
+        // Dropping a JoinHandle detaches the switch, including the slot.
+        let switching = tokio::spawn(async move {
+            let _slot = slot;
+            if *closed.borrow() {
+                return Err(Self::session_closed_err());
+            }
+            device.select_display(&id).await
+        });
         tokio::select! {
             biased;
             _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
-            res = self.device.select_display(display_id) => res,
+            res = switching => res.map_err(|_| DeviceNodeError::ScanFailed("display switch interrupted".into()))?,
         }
     }
 }
