@@ -126,14 +126,7 @@ pub(super) struct Turn {
     worker: JoinSet<Result<(), omni_cua_model::ModelTransportError>>,
 }
 impl Turn {
-    pub fn start(
-        model: Arc<OpenAiCompatibleTransport>,
-        request: ModelTurnRequest,
-        sink: Option<super::trace::Sink>,
-    ) -> Self {
-        Self::launch(model, request, sink, None)
-    }
-    fn launch(
+    pub(super) fn launch(
         model: Arc<OpenAiCompatibleTransport>,
         request: ModelTurnRequest,
         sink: Option<super::trace::Sink>,
@@ -247,8 +240,10 @@ impl Driver<'_> {
         Ok(Step::Next)
     }
 
-    pub(super) async fn refresh(&mut self) -> Result<(), Failure> {
-        self.refresh_evidence().await.map(|_| ())
+    // Refresh can already consume and clear revoked evidence. A later
+    // stable check cannot reauthorize an assignment made from that data.
+    pub(super) async fn assignment_changed(&mut self) -> Result<bool, Failure> {
+        Ok(self.refresh_evidence().await? != Change::Stable || self.recheck_window().await?)
     }
     // An unchanged periodic keyframe preserves a judgment. A change of
     // authority invalidates it independently of the display and pixel data.
@@ -536,7 +531,7 @@ impl Driver<'_> {
         Ok((clean, result, derived))
     }
     pub(super) async fn decision(&mut self) -> Result<Step, Failure> {
-        self.refresh().await?;
+        self.refresh_evidence().await?;
         if self.evidence.window.is_some()
             || self
                 .evidence
@@ -632,7 +627,7 @@ impl Driver<'_> {
             }
             Tool::Dispatch(d) => {
                 self.trace.trigger = Some("assignment_result");
-                self.dispatch(d, &call.progress).await?
+                self.dispatch(d, &call.progress, derived).await?
             }
             Tool::Report(r) => {
                 let ok = r.status == ResultStatus::Completed;
