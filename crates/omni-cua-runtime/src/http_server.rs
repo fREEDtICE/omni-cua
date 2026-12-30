@@ -607,14 +607,17 @@ async fn select_display_handler(
             format!("session '{id}' not found"),
         );
     };
-    let Some(_task_slot) = session.try_acquire_task_slot() else {
+    let Some(task_slot) = session.try_acquire_task_slot() else {
         return error_response(
             StatusCode::CONFLICT,
             AtomErrorCode::InternalError,
             format!("session '{id}' has an active task; stop it before switching displays"),
         );
     };
-    match session.select_display(&req.display_id).await {
+    match session
+        .switch_display(&req.display_id, Some(task_slot))
+        .await
+    {
         Ok(display) => (
             StatusCode::OK,
             Json(serde_json::json!({ "display": display })),
