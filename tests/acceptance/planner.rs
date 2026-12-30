@@ -470,7 +470,7 @@ async fn e2e_14_single_stage_block_is_not_a_terminal_and_may_be_verified() {
     let (_, agent) = f.delegate(&reply).await;
     finish(
         &agent,
-        "{\"op\":\"report\",\"status\":\"blocked\",\"reason\":\"联系人重名\"}\n",
+        "{\"op\":\"report\",\"status\":\"blocked\",\"summary\":\"无法确认联系人\",\"reason\":\"联系人重名\"}\n",
     )
     .await;
     let (ctx, reply) = f.plan().await;

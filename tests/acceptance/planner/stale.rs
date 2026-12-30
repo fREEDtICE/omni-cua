@@ -412,6 +412,92 @@ async fn e2e_08_abnormal_upstream_end_discards_standalone_report() {
 }
 
 #[tokio::test]
+async fn e2e_08_standalone_queries_wait_for_normal_end() {
+    for (op, content, expected) in [
+        ("history", "{\"op\":\"history\"}", json!({"batches":0})),
+        (
+            "recall",
+            "{\"op\":\"recall\",\"id\":\"bad\"}",
+            json!({"error":"unavailable"}),
+        ),
+    ] {
+        let mut f = Fixture::start().await;
+        let response = f.task(op).await;
+        let (_, tx) = f.plan().await;
+        let (_, agent) = f.delegate(&tx).await;
+        piece(&agent, content, Value::Null).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            f.requests.try_recv().is_err(),
+            "standalone {op} must wait for upstream end"
+        );
+        finish(&agent, "").await;
+        let (body, agent) = f.next().await;
+        let ctx = agent_context(&body);
+        assert_eq!(ctx["latest_feedback"]["call"], op);
+        assert_eq!(ctx["latest_feedback"]["result"], expected);
+        finish(
+            &agent,
+            "{\"op\":\"report\",\"status\":\"completed\",\"summary\":\"stage done\"}\n",
+        )
+        .await;
+        let (plan, reply) = f.plan().await;
+        assert_eq!(plan["tool_result"]["status"], "completed");
+        answer(&reply, done(&plan, "核实后完成")).await;
+        terminal(response, "completed").await;
+        f.no_write();
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_invalid_independent_fields_stop_before_upstream_end() {
+    for (label, content) in [
+        (
+            "missing summary",
+            "{\"op\":\"report\",\"status\":\"blocked\",\"reason\":\"缺少依据\"}",
+        ),
+        (
+            "blank summary",
+            "{\"op\":\"report\",\"status\":\"partial\",\"summary\":\" \\t \",\"reason\":\"补充\"}",
+        ),
+        ("history extra", "{\"op\":\"history\",\"extra\":true}"),
+        (
+            "recall extra",
+            "{\"op\":\"recall\",\"id\":0,\"extra\":true}",
+        ),
+        ("recall missing id", "{\"op\":\"recall\"}"),
+        (
+            "recall unknown only key",
+            "{\"op\":\"recall\",\"extra\":true}",
+        ),
+    ] {
+        let mut f = Fixture::start().await;
+        let response = f.task(label).await;
+        let (_, tx) = f.plan().await;
+        let (_, agent) = f.delegate(&tx).await;
+        piece(&agent, content, Value::Null).await;
+        let (plan, reply) = timeout(Duration::from_secs(2), f.plan()).await.unwrap();
+        assert_eq!(plan["tool_result"]["status"], "blocked", "{label}");
+        assert!(plan["tool_result"].get("summary").is_none(), "{label}");
+        let refs = if plan["observation"]["evidence_ref"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+        {
+            json!([plan["observation"]["evidence_ref"]])
+        } else {
+            json!([])
+        };
+        answer(
+            &reply,
+            json!({"tool":"report_task_result","progress":"受阻","arguments":{"status":"blocked","summary":"已截停","reason":"协议错误","evidence_refs":refs}}),
+        )
+        .await;
+        terminal(response, "stagnated").await;
+        f.no_write();
+    }
+}
+
+#[tokio::test]
 async fn e2e_08_malformed_incremental_rounds_stop_without_tail() {
     let oversized = format!(
         "{{\"op\":\"vision.type\",\"text\":\"{}\"}}",
