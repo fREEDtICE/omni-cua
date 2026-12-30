@@ -19,6 +19,7 @@ mod sdk_tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    mod amendment;
     mod catalog;
     mod trace_matrix;
     struct TestNode {
@@ -28,6 +29,7 @@ mod sdk_tests {
         writes: AtomicUsize,
         recalls: AtomicUsize,
         input: Mutex<Option<InputHandler>>,
+        sharing: amendment::Sharing,
         read_only: bool,
         physical: bool,
         denied: std::sync::atomic::AtomicBool,
@@ -44,16 +46,6 @@ mod sdk_tests {
     }
 
     impl TestNode {
-        fn advance_frame(&self) {
-            self.frames
-                .send_modify(|p| p.as_mut().unwrap().frame_seq += 1);
-        }
-        fn for_role(role: &str) -> Self {
-            let mut node = Self::new(false);
-            node.physical = role != "ax";
-            node.takeover_on_drag = role == "hybrid";
-            node
-        }
         fn new(read_only: bool) -> Self {
             let frame = FramePacket {
                 frame_seq: 8,
@@ -71,6 +63,7 @@ mod sdk_tests {
                 writes: AtomicUsize::new(0),
                 recalls: AtomicUsize::new(0),
                 input: Mutex::default(),
+                sharing: Default::default(),
                 read_only,
                 physical: false,
                 denied: Default::default(),
@@ -97,6 +90,13 @@ mod sdk_tests {
             self.protected.then(|| BusinessObject {
                 id: "message".into(),
                 message_only: true,
+            })
+        }
+        fn business_fact(&self, id: &str, _seq: u64) -> Option<EvidenceFact> {
+            self.protected.then(|| EvidenceFact {
+                operation_id: id.into(),
+                object: "message".into(),
+                conclusion: Outcome::Confirmed,
             })
         }
         fn physical_input_available(&self) -> bool {
@@ -140,7 +140,7 @@ mod sdk_tests {
             Ok(())
         }
         fn semantics(&self) -> Option<&dyn SemanticDevice> {
-            Some(self)
+            self.sharing.available().then_some(self)
         }
         fn subscribe_input(&self, h: InputHandler) -> bool {
             *lock(&self.input) = Some(h);
@@ -167,7 +167,8 @@ mod sdk_tests {
         async fn scan(&self, _: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
             let switched = self.switched.load(Ordering::SeqCst);
             let window = if switched { "other" } else { "window1" };
-            let width = if switched { 4 } else { 2 };
+            let wide = switched || self.sharing.resized.load(Ordering::SeqCst);
+            let width = if wide { 4 } else { 2 };
             Ok(serde_json::from_value(json!({"profile":{"os":"macos","display":{"origin":[0,0],"logical_size":[width,2],"physical_size":[width,2],"scale_factor":1.0,"rotation":0},
             "foreground":{"app_id":"editor","title":window}}})).unwrap())
         }
@@ -185,7 +186,7 @@ mod sdk_tests {
             Some("editor".into())
         }
         fn can_share_with_model(&self, m: &str) -> bool {
-            ["planner", "text"].contains(&m)
+            m == "text" || (m == "planner" && self.sharing.planner_allowed())
         }
         fn can_write(&self) -> bool {
             !self.denied.load(Ordering::SeqCst)
@@ -196,7 +197,7 @@ mod sdk_tests {
             }
             let font = Node {
                 node_ref: "n1".into(),
-                role: "textbox".into(),
+                role: self.sharing.role.unwrap_or("textbox").into(),
                 name: "字号".into(),
                 value: Some(lock(&self.value).clone()),
                 path: vec!["文档".into(), "样式".into()],
@@ -544,7 +545,7 @@ mod sdk_tests {
         tx.send(json!({"progress":"修改","tool":"dispatch_agent",
             "arguments":{"agent":"ax","objective":"字号18","success_criteria":["18"],"constraints":[]}}).to_string()).unwrap();
         let (_, tx) = f.next("text").await;
-        tx.send("{\"op\":\"report\",\"status\":\"blocked\",\"reason\":\"不可写\"}\n".into())
+        tx.send("{\"op\":\"report\",\"status\":\"blocked\",\"summary\":\"字号不可写\",\"reason\":\"不可写\"}\n".into())
             .unwrap();
         timeout(TIMEOUT, async {
             while f.node.recalls.load(Ordering::SeqCst) == 0 {

@@ -25,7 +25,7 @@ mod cases {
             "complete" => {
                 if role != "planner" {
                     tx.send(
-                        "{\"op\":\"report\",\"status\":\"blocked\",\"reason\":\"缺少信息\"}\n"
+                        "{\"op\":\"report\",\"status\":\"blocked\",\"summary\":\"无法核对\",\"reason\":\"缺少信息\"}\n"
                             .into(),
                     )
                     .unwrap();

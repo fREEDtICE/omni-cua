@@ -360,7 +360,15 @@ impl<'a> TaskContext<'a> {
                 "total_elapsed_ms": self.elapsed_ms(),
             }),
         );
-        let _ = self.sse_tx.send(event).await;
+        // Cleanup and the single committed terminal precede delivery. Never
+        // hold the task slot waiting on a full client channel: only this one
+        // terminal can remain pending and it stays ordered after prior events.
+        if let Err(mpsc::error::TrySendError::Full(event)) = self.sse_tx.try_send(event) {
+            let tx = self.sse_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(event).await;
+            });
+        }
     }
 
     pub(crate) async fn fail_and_emit(&mut self, code: AtomErrorCode, reason: impl AsRef<str>) {

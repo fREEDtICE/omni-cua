@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
+mod terminal_delivery;
+
 #[derive(Debug, Default)]
 struct TestDriver {
     log: Mutex<Vec<AtomOp>>,

@@ -17,6 +17,7 @@ mod display_switch;
 mod frame_wait;
 pub mod http_server;
 pub mod mcp_server;
+mod model_protocol;
 pub mod perf_trace;
 mod planner;
 mod playbook;

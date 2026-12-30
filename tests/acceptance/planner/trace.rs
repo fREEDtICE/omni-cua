@@ -38,6 +38,130 @@ fn rows(path: &Path) -> Vec<Value> {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
 }
+async fn same_shard(tx: &Reply, content: &str, prompt: u64, completion: u64) {
+    let data = json!({
+        "choices":[{"index":0,"delta":{"content":content}}],
+        "usage":{"prompt_tokens":prompt,"prompt_cache_hit_tokens":0,"completion_tokens":completion}
+    });
+    tx.send(Ok(Event::default().data(data.to_string())))
+        .await
+        .unwrap();
+}
+fn usage_updates(body: &str) -> Vec<Value> {
+    assert_terminal(body, "task_completed")
+        .into_iter()
+        .filter(|e| e["event"] == "usage_update")
+        .collect()
+}
+#[tokio::test]
+async fn e2e_08_managed_look_and_end_same_shard_usage_is_not_lost() {
+    for boundary in ["look", "end"] {
+        let mut f = Fixture::start().await;
+        let response = f.task("核对计量").await;
+        let (_, tx) = f.plan().await;
+        let (_, agent) = f.delegate(&tx).await;
+        f.device.publish_next_frame();
+        let content = if boundary == "look" {
+            "{\"op\":\"look\"}\n{\"op\":\"vision.type\",\"text\":\"tail\"}\n"
+        } else {
+            "{\"op\":\"system.scan_apps\",\"query\":\"calc\"}\n{\"op\":\"end\"}\n{\"op\":\"vision.type\",\"text\":\"tail\"}\n"
+        };
+        same_shard(&agent, content, 123, 22).await;
+        let (_, next) = f.next().await;
+        finish(
+            &next,
+            "{\"op\":\"report\",\"status\":\"completed\",\"summary\":\"stage\"}\n",
+        )
+        .await;
+        let (ctx, reply) = f.plan().await;
+        assert_eq!(ctx["task"]["usage"]["tokens"], 145);
+        answer(&reply, done(&ctx, "完成")).await;
+        let body = terminal(response, "completed").await;
+        let usage = usage_updates(&body);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["prompt_tokens"], 123);
+        assert_eq!(usage[0]["completion_tokens"], 22);
+        f.no_write();
+    }
+}
+#[tokio::test]
+async fn e2e_08_managed_report_same_shard_usage_is_counted_once() {
+    let mut f = Fixture::start().await;
+    let response = f.task("核对计量").await;
+    let (_, tx) = f.plan().await;
+    let (_, agent) = f.delegate(&tx).await;
+    same_shard(
+        &agent,
+        "{\"op\":\"report\",\"status\":\"completed\",\"summary\":\"stage\"}\n",
+        123,
+        22,
+    )
+    .await;
+    finish(&agent, "").await;
+    let (ctx, reply) = f.plan().await;
+    assert_eq!(ctx["task"]["usage"]["tokens"], 145);
+    answer(&reply, done(&ctx, "完成")).await;
+    let body = terminal(response, "completed").await;
+    let usage = usage_updates(&body);
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["prompt_tokens"], 123);
+    assert_eq!(usage[0]["completion_tokens"], 22);
+    f.no_write();
+}
+
+#[tokio::test]
+async fn e2e_14_stage_report_trace_valid_only_after_normal_single_object_end() {
+    for trailing in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut f = Fixture::configured(MockRemoteDevice::new(), 128000, Some(root.path())).await;
+        let response = f.task("stage-trace").await;
+        let (_, tx) = f.plan().await;
+        let (_, agent) = f.delegate(&tx).await;
+        piece(
+            &agent,
+            "{\"op\":\"report\",\"status\":\"completed\",\"summary\":\"stage\"}",
+            Value::Null,
+        )
+        .await;
+        if trailing {
+            piece(&agent, "{\"op\":\"vision", Value::Null).await;
+        } else {
+            finish(&agent, "").await;
+        }
+        let (ctx, reply) = f.plan().await;
+        assert_eq!(
+            ctx["tool_result"]["status"],
+            if trailing { "blocked" } else { "completed" },
+            "trailing={trailing}"
+        );
+        if trailing {
+            let refs = if ctx["observation"]["evidence_ref"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
+            {
+                json!([ctx["observation"]["evidence_ref"]])
+            } else {
+                json!([])
+            };
+            answer(
+                &reply,
+                json!({"tool":"report_task_result","progress":"受阻","arguments":{"status":"blocked","summary":"尾随错误","reason":"协议错误","evidence_refs":refs}}),
+            )
+            .await;
+            terminal(response, "stagnated").await;
+        } else {
+            answer(&reply, done(&ctx, "完成")).await;
+            terminal(response, "completed").await;
+        }
+        let task = recorded(root.path()).await;
+        let stream = rows(&task.join("events.jsonl"));
+        let marked = stream.iter().any(|row| {
+            row["event"]["event"] == "stage_report" && row["event"]["valid"] == json!(true)
+        });
+        assert_eq!(marked, !trailing, "trailing={trailing}");
+        f.no_write();
+    }
+}
 #[tokio::test]
 async fn e2e_08_managed_wire_and_partial_execution_match_the_two_receivers() {
     let root = tempfile::tempdir().unwrap();
