@@ -65,7 +65,7 @@ async fn e2e_08_live_instructions_and_stage_feedback_match_the_current_protocol(
         "optional",
         "summary",
         "evidence_refs",
-        "newline",
+        "no newline is required",
     ] {
         assert!(prompt.contains(rule), "{rule}");
     }
@@ -171,14 +171,14 @@ async fn e2e_08_replay_received_inspect_and_blocked_examples_with_current_eviden
 }
 
 #[tokio::test]
-async fn e2e_08_unterminated_independent_report_stays_rejected_in_this_version() {
+async fn e2e_08_truncated_independent_report_is_rejected_at_eof() {
     let mut f = Fixture::start().await;
     let r = f.task("查看当前窗口").await;
     let (_, tx) = f.plan().await;
     let (_, agent) = f.delegate(&tx).await;
     finish(
         &agent,
-        r#"{"op":"report","status":"completed","summary":"checked"}"#,
+        r#"{"op":"report","status":"completed","summary":"checked""#,
     )
     .await;
     let (context, tx) = f.plan().await;
@@ -213,11 +213,7 @@ async fn e2e_08_protocol_migration_preserves_stage_and_terminal_boundaries() {
             "blocked",
             true,
         ),
-        (
-            "{\"op\":\"vision.type\",\"text\":\"held\"}",
-            "blocked",
-            true,
-        ),
+        ("{\"op\":\"vision.type\",\"text\":\"held\"", "blocked", true),
         ("{\"op\":\"type\",\"text\":\"held\"}\n", "blocked", true),
     ] {
         let mut f = Fixture::start().await;

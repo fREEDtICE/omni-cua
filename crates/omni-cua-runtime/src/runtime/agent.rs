@@ -18,6 +18,7 @@ use tokio::time::timeout;
 mod control;
 #[cfg(test)]
 pub(super) mod protocol_tests;
+mod stream;
 mod tools;
 use control::{Control, record};
 
@@ -365,24 +366,29 @@ impl Assignment {
                 driver.start_trace(Some(role), self.calls == 1),
                 restricted,
             );
-            let mut buf = String::new();
+            let mut frames = stream::Frames::default();
             let mut batch = vec![];
             let mut independent = None;
             let mut boundary = None;
             'stream: while let Some(piece) = turn.piece(driver).await? {
-                buf.push_str(&piece);
-                while let Some(i) = buf.find('\n') {
-                    let line = buf.drain(..=i).collect::<String>();
-                    if line.trim().is_empty() {
-                        continue;
+                let mut rest = piece.as_str();
+                while !rest.is_empty() {
+                    if independent.is_some() {
+                        if !stream::json_space_only(rest) {
+                            return Err("invalid batch boundary".into());
+                        }
+                        break;
                     }
-                    if independent.is_some() || line.len() > 16384 || batch.len() >= 256 {
+                    let Some(raw) = frames.step(&mut rest)? else {
+                        break;
+                    };
+                    if batch.len() >= 256 {
                         return Err("invalid batch boundary".into());
                     }
-                    if driver.session.models.clean(&line) != line {
+                    if driver.session.models.clean(&raw) != raw {
                         return Err("sensitive model output refused".into());
                     }
-                    let value = record(&line).inspect_err(|e| {
+                    let value = record(&raw).inspect_err(|e| {
                         driver.trace.mark(
                             json!({"event":"parse_error","reason":e.message(),"diagnostic":e}),
                         )
@@ -395,7 +401,6 @@ impl Assignment {
                             if value.as_object().is_some_and(|o| o.len() == 1) =>
                         {
                             boundary = Some(value);
-                            buf.clear();
                             break 'stream;
                         }
                         Some(kind @ (Control::Report | Control::History | Control::Recall))
@@ -416,12 +421,9 @@ impl Assignment {
                         }
                     }
                 }
-                if buf.len() > 16384 {
-                    return Err("oversized command".into());
-                }
             }
             if let Some((kind, mut value)) = independent {
-                if !buf.trim().is_empty() {
+                if !frames.pending().is_empty() {
                     return Err("invalid report tail".into());
                 }
                 let op = value
@@ -441,7 +443,8 @@ impl Assignment {
             }
             let end = match boundary {
                 Some(v) => v,
-                None => record(buf.trim())?,
+                None if !frames.pending().is_empty() => record(frames.pending())?,
+                None => return Err("unterminated action".into()),
             };
             let look_only = batch.is_empty();
             if end != json!({"op":"look"}) && (look_only || end != json!({"op":"end"})) {
