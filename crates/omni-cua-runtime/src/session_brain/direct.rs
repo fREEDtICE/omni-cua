@@ -5,16 +5,75 @@ type Cancellation = (watch::Receiver<bool>, watch::Receiver<bool>);
 type Check = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Clone)]
-struct Input {
-    cancel: Option<Cancellation>,
-    check: Option<Check>,
+enum Input {
+    Session(Option<Cancellation>, Option<Check>),
+    Hosted(watch::Receiver<u64>, u64),
 }
 
 impl Input {
+    fn mcp(&self) -> bool {
+        matches!(self, Self::Session(_, Some(_)))
+    }
+
     fn cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|(a, b)| {
-            *a.borrow() || *b.borrow() || self.check.as_ref().is_some_and(|check| !check())
-        })
+        match self {
+            Self::Session(Some((a, b)), check) => {
+                *a.borrow() || *b.borrow() || check.as_ref().is_some_and(|check| !check())
+            }
+            Self::Session(None, _) => false,
+            Self::Hosted(retired, serial) => *retired.borrow() >= *serial,
+        }
+    }
+}
+
+/// One direct-input sequence per hosted device session. Retirement stays
+/// visible through adapters, including inside a single synchronous poll.
+#[derive(Debug, Default)]
+pub struct HostedInput {
+    retired: watch::Sender<u64>,
+    confirmed: tokio::sync::RwLock<u64>,
+    stop: tokio::sync::Mutex<()>,
+}
+
+impl HostedInput {
+    /// A rejected or retired submission must not reach the driver.
+    pub async fn run(
+        &self,
+        device: &dyn DeviceNode,
+        id: u64,
+        atoms: Vec<AtomOp>,
+    ) -> Option<Result<Vec<AtomReceipt>, DeviceNodeError>> {
+        let confirmed = self.confirmed.try_read().ok()?;
+        let mut retired = self.retired.subscribe();
+        if id <= *confirmed || *confirmed != *retired.borrow() {
+            return None;
+        }
+        let input = Input::Hosted(retired.clone(), id);
+        tokio::select! {
+            biased;
+            _ = retired.wait_for(|last| *last >= id) => None,
+            result = INPUT.scope(input, device.execute_atoms(atoms)) => Some(result),
+        }
+    }
+
+    /// Close admission before interrupting. Never repeat physical cleanup
+    /// for a confirmed prefix: it may now belong to a different batch.
+    pub async fn stop(&self, device: &dyn DeviceNode, id: u64) -> Result<(), DeviceNodeError> {
+        let _stop = self.stop.lock().await;
+        if id <= *self.confirmed.read().await {
+            return Ok(());
+        }
+        let through = id.max(*self.retired.borrow());
+        self.retired.send_replace(through);
+        let mut confirmed = if let Ok(idle) = self.confirmed.try_write() {
+            idle
+        } else {
+            device.emergency_stop().await?;
+            self.confirmed.write().await
+        };
+        device.emergency_stop().await?;
+        *confirmed = through;
+        Ok(())
     }
 }
 
@@ -27,9 +86,7 @@ tokio::task_local! {
 }
 
 pub(crate) fn mcp_input() -> bool {
-    INPUT
-        .try_with(|input| input.check.is_some())
-        .unwrap_or(false)
+    INPUT.try_with(Input::mcp).unwrap_or(false)
 }
 
 pub(crate) fn cancelled() -> bool {
@@ -40,7 +97,7 @@ pub(crate) fn cancelled() -> bool {
 // current device scope when it actually acquires the right to send.
 pub(crate) fn remote_admission() -> impl FnOnce() -> bool + use<> {
     let scope = INPUT.try_with(Clone::clone).ok();
-    move || scope.is_some_and(|input| input.check.is_some() && !input.cancelled())
+    move || scope.is_some_and(|input| input.mcp() && !input.cancelled())
 }
 
 #[derive(Default)]
@@ -77,10 +134,7 @@ impl Drop for Attempt<'_> {
 
 impl Dispatch {
     fn input(&self, cancel: Option<Cancellation>) -> Input {
-        Input {
-            cancel,
-            check: self.input_allowed.clone(),
-        }
+        Input::Session(cancel, self.input_allowed.clone())
     }
 
     pub(crate) async fn execute(

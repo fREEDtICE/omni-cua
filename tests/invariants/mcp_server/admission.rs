@@ -707,6 +707,7 @@ async fn retry_reaches_the_peer_that_may_still_hold_shift() {
 struct PausedDispatch {
     inner: Arc<dyn DeviceNode>,
     entered: Notify,
+    stopped: Notify,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
@@ -731,7 +732,9 @@ impl DeviceNode for PausedDispatch {
         self.inner.execute_atoms(batch).await
     }
     async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
-        self.inner.emergency_stop().await
+        self.inner.emergency_stop().await?;
+        self.stopped.notify_one();
+        Ok(())
     }
     async fn shutdown(&self) {
         self.inner.shutdown().await;
@@ -740,6 +743,15 @@ impl DeviceNode for PausedDispatch {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_cannot_acknowledge_across_a_suspended_device_poll() {
+    check_suspended_device(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_stop_revokes_a_suspended_device_poll_before_the_driver() {
+    check_suspended_device(true).await;
+}
+
+async fn check_suspended_device(remote: bool) {
     let driver = Arc::new(TrackingDriver::default());
     let (node, _slot) = LocalDeviceNode::new(Arc::new(StaticScanner::default()), driver.clone());
     let node = Arc::new(node);
@@ -747,12 +759,25 @@ async fn stop_cannot_acknowledge_across_a_suspended_device_poll() {
     let device = Arc::new(PausedDispatch {
         inner: node.clone(),
         entered: Notify::new(),
+        stopped: Notify::new(),
         release: Mutex::new(paused),
     });
-    let (mut tx, mut rx, server) = connect(FixedDeviceFactory {
+    let factory = FixedDeviceFactory {
         device: device.clone(),
-    });
-    let sid = create(&mut tx, &mut rx, local()).await;
+    };
+    let ((mut tx, mut rx, server), args, router) = if remote {
+        let (url, srv) = spawn_router(build_node_router(Arc::new(factory)))
+            .await
+            .unwrap();
+        (
+            connect(GuardedLocalFactory::default()),
+            json!({"remote_node_url":url}),
+            Some(srv),
+        )
+    } else {
+        (connect(factory), local(), None)
+    };
+    let sid = create(&mut tx, &mut rx, args).await;
     send_rpc(
         &mut tx,
         &call(
@@ -766,12 +791,23 @@ async fn stop_cannot_acknowledge_across_a_suspended_device_poll() {
         .await
         .unwrap();
     send_rpc(&mut tx, &call(3, "stop_session", json!({"session_id":sid}))).await;
-    let first = timeout(Duration::from_millis(150), recv_rpc(&mut rx))
+    timeout(Duration::from_secs(1), device.stopped.notified())
         .await
-        .ok();
+        .unwrap();
+    let mut replies = Vec::new();
+    let early = timeout(Duration::from_millis(150), async {
+        loop {
+            let response = recv_rpc(&mut rx).await;
+            let ack = response["id"] == 3;
+            replies.push(response);
+            if !remote || ack {
+                break;
+            }
+        }
+    })
+    .await
+    .is_ok();
     release.send(()).unwrap();
-    let early = first.is_some();
-    let mut replies = Vec::from_iter(first);
     while replies.len() < 2 {
         replies.push(recv_rpc(&mut rx).await);
     }
@@ -786,6 +822,9 @@ async fn stop_cannot_acknowledge_across_a_suspended_device_poll() {
     assert!(driver.log.lock().unwrap().is_empty());
     drop(tx);
     server.await.unwrap().unwrap();
+    if let Some(srv) = router {
+        srv.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -806,6 +845,7 @@ async fn cancelled_model_dispatch_never_reaches_the_driver() {
     let device = Arc::new(PausedDispatch {
         inner: Arc::new(node),
         entered: Notify::new(),
+        stopped: Notify::new(),
         release: Mutex::new(paused),
     });
     let (mut tx, mut rx, server) = connect(FixedDeviceFactory {

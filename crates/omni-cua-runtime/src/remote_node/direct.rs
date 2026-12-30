@@ -8,27 +8,17 @@ use tokio::sync::RwLock;
 #[derive(Default)]
 pub(super) struct Pending {
     writes: RwLock<()>,
-    serial: std::sync::atomic::AtomicU64,
+    serial: Mutex<u64>,
     unknown: AtomicBool,
     pub(super) retired_session: AtomicBool,
 }
 
 impl Pending {
-    // Sequence numbers must not wrap into a previously retired range.
+    // Reserve 1 for a stop before the first batch, including late retries.
     fn next_serial(&self) -> Option<u64> {
-        let mut current = self.serial.load(Ordering::SeqCst);
-        loop {
-            let next = current.checked_add(1)?;
-            match self.serial.compare_exchange_weak(
-                current,
-                next,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return Some(next),
-                Err(actual) => current = actual,
-            }
-        }
+        let mut serial = self.serial.lock().ok()?;
+        *serial = (*serial).max(1).checked_add(1)?;
+        Some(*serial)
     }
 }
 
@@ -133,9 +123,8 @@ impl RemoteDeviceNode {
     }
 
     async fn retire_inputs(&self, fence: &Pending) -> Result<bool, DeviceNodeError> {
-        let serial = fence.serial.load(Ordering::SeqCst);
-        self.request_stop(None, (serial != 0).then_some(serial))
-            .await
+        let serial = *fence.serial.lock().map_err(|_| uncertain())?;
+        self.request_stop(None, Some(serial.max(1))).await
     }
 
     // A legacy node cannot prove a retirement. Only an explicit user
@@ -148,10 +137,8 @@ impl RemoteDeviceNode {
             .timeout(STOP_TIMEOUT)
             .send()
             .await
+            .and_then(reqwest::Response::error_for_status)
             .map_err(|_| uncertain())?;
-        if !response.status().is_success() {
-            return Err(uncertain());
-        }
         let ack = response
             .json::<serde_json::Value>()
             .await

@@ -3,7 +3,6 @@
 //! Hosts any `DeviceFactory` (defaulting to `NativeDesktopDeviceFactory`) behind the canonical
 //! `/node/v1` HTTP + SSE boundary consumed by `omni_cua_runtime::RemoteDeviceNode`.
 
-mod direct;
 mod managed;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -46,7 +45,7 @@ pub fn health_payload() -> serde_json::Value {
 }
 
 struct HostedSession {
-    direct: direct::Direct,
+    direct: omni_cua_runtime::session_brain::HostedInput,
     fence: managed::Fence,
     device: Arc<dyn DeviceNode>,
     closed_tx: watch::Sender<bool>,
@@ -433,7 +432,7 @@ async fn execute_atoms_handler(
         };
         return node_error_response(StatusCode::BAD_REQUEST, kind, code, msg.to_string());
     }
-    let Ok(serial) = direct::sequence(&headers, "omni-direct-input") else {
+    let Ok(serial) = managed::sequence(&headers, "omni-direct-input") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(mut permit) = hosted.fence.register(&headers) else {
@@ -477,7 +476,7 @@ async fn emergency_stop_handler(
     let Some(hosted) = lookup_session(&state, &id).await else {
         return not_found_response(&id);
     };
-    let Ok(retire) = direct::sequence(&headers, "omni-direct-retire") else {
+    let Ok(retire) = managed::sequence(&headers, "omni-direct-retire") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let result = match hosted.fence.revoke(&headers) {

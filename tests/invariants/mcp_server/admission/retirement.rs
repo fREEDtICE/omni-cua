@@ -45,6 +45,23 @@ async fn node_refuses_a_batch_delivered_after_its_stop() {
     assert_eq!(stop.headers()["omni-direct-retired"], "3");
     assert!(send("4").send().await.unwrap().status().is_success());
     assert_eq!(driver.log.lock().unwrap().len(), 1);
+    // A timed-out request can arrive after its retry and the next press.
+    for id in ["3", "1"] {
+        let old = client
+            .post(format!("{endpoint}/stop"))
+            .header("omni-direct-retire", id)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(old.headers()["omni-direct-retired"], id);
+        assert_eq!(
+            driver.log.lock().unwrap().len(),
+            1,
+            "stale stop released the next batch"
+        );
+    }
     client
         .post(format!("{endpoint}/stop"))
         .header("omni-direct-retire", "4")

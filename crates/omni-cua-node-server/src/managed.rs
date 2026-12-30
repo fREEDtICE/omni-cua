@@ -52,14 +52,39 @@ pub(super) enum Stop {
     Generation(String),
     Retired,
 }
-fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
-    let mut items = headers.get_all(name).iter();
-    let Some(raw) = items.next() else {
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut fields = headers.get_all(name).iter();
+    let value = fields
+        .next()
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| ())?;
+    if fields.next().is_some() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+pub(super) fn sequence(headers: &HeaderMap, key: &str) -> Result<Option<u64>, ()> {
+    let Some(raw) = single(headers, key)? else {
         return Ok(None);
     };
-    let value = raw.to_str().map_err(|_| ())?;
-    if items.next().is_some() || value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit())
+    let id = raw.parse::<u64>().map_err(|_| ())?;
+    if id == 0
+        || headers.contains_key("omni-generation")
+        || headers.contains_key("omni-operation")
+        || (headers.contains_key("omni-direct-retire") && headers.contains_key("omni-direct-input"))
     {
+        return Err(());
+    }
+    Ok(Some(id))
+}
+
+fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let Some(value) = single(headers, name)? else {
+        return Ok(None);
+    };
+    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(());
     }
     Ok(Some(value))
@@ -150,6 +175,10 @@ impl Fence {
         if let Some(g) = g {
             d.queue.retain(|(s, _, id)| s != &self.id || id != g);
             d.retired.insert((self.id.clone(), g.into()));
+        }
+        // A direct retirement cannot revoke a newer managed generation.
+        if h.contains_key("omni-direct-retire") && d.owner.is_some() {
+            return Err(());
         }
         if self.owns(&d)
             && let Some((active, tx)) = &d.active

@@ -234,6 +234,7 @@ async fn failed_task_cleanup_or_lost_write_reply_fences_an_alias() {
 
 #[derive(Default)]
 struct FailedRelease {
+    recovered: AtomicBool,
     writes: AtomicUsize,
     pause: AtomicBool,
     entered: Notify,
@@ -263,8 +264,26 @@ impl DeviceNode for FailedRelease {
         Ok(vec![])
     }
     async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
+        if self.recovered.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         Err(ActionExecError::EmergencyStopped.into())
     }
+}
+
+#[tokio::test]
+async fn a_failed_retirement_keeps_the_node_closed_until_retry() {
+    let device = FailedRelease::default();
+    let input = omni_cua_runtime::session_brain::HostedInput::default();
+    assert!(input.stop(&device, 1).await.is_err());
+    let atoms = vec![AtomOp::Sleep { ms: 1 }];
+    assert!(input.run(&device, 2, atoms.clone()).await.is_none());
+    assert_eq!(device.writes.load(Ordering::SeqCst), 0);
+    device.recovered.store(true, Ordering::SeqCst);
+    input.stop(&device, 1).await.unwrap();
+    assert!(input.run(&device, 1, atoms.clone()).await.is_none());
+    assert!(input.run(&device, 2, atoms).await.unwrap().is_err());
+    assert_eq!(device.writes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

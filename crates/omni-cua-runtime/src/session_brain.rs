@@ -1,4 +1,5 @@
 pub(crate) mod direct;
+pub use direct::HostedInput;
 mod display;
 mod managed;
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
