@@ -613,21 +613,45 @@ impl OpenAiCompatibleTransport {
         let parsed: ChatCompletionChunk = serde_json::from_str(&body).map_err(|err| {
             ModelTransportError::StreamAborted(format!("malformed model JSON response: {err}"))
         })?;
-
         let mut parser = self.parser(request);
-        parser
-            .consume(parsed.id, parsed.choices, false, parsed.error.is_some(), tx)
-            .await?;
-        for ev in parser.finish()? {
-            if tx.send(ev).await.is_err() {
-                return Ok(());
-            }
-        }
-        if let Some(usage) = parsed.usage {
-            let _ = tx.send(usage.into_event(elapsed_ms)).await;
-        }
+        deliver(&mut parser, parsed, elapsed_ms, false, tx).await?;
         Ok(())
     }
+}
+
+async fn deliver(
+    parser: &mut Decision,
+    chunk: ChatCompletionChunk,
+    ttft_ms: u64,
+    stream: bool,
+    tx: &mpsc::Sender<ModelEvent>,
+) -> Result<bool, ModelTransportError> {
+    let usage = chunk.usage.map(|u| u.into_event(ttft_ms));
+    if matches!(parser, Decision::Assistant(_)) && usage.is_some() {
+        // `tool_stream::Assistant::accept` yields at most one event per chunk;
+        // hold it so validated usage reaches the receiver before the body.
+        let (p, mut rx) = mpsc::channel(1);
+        parser
+            .consume(chunk.id, chunk.choices, stream, chunk.error.is_some(), &p)
+            .await?;
+        let tail = if stream { Vec::new() } else { parser.finish()? };
+        for ev in usage.into_iter().chain(rx.try_recv().ok()).chain(tail) {
+            if tx.send(ev).await.is_err() {
+                return Ok(false);
+            }
+        }
+        return Ok(!tx.is_closed());
+    }
+    parser
+        .consume(chunk.id, chunk.choices, stream, chunk.error.is_some(), tx)
+        .await?;
+    let tail = if stream { Vec::new() } else { parser.finish()? };
+    for ev in tail.into_iter().chain(usage) {
+        if tx.send(ev).await.is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(!tx.is_closed())
 }
 
 async fn process_sse_line(
@@ -652,24 +676,16 @@ async fn process_sse_line(
     let chunk: ChatCompletionChunk = serde_json::from_str(payload).map_err(|err| {
         ModelTransportError::StreamAborted(format!("malformed SSE data JSON from model: {err}"))
     })?;
-
     if ttft_ms.is_none() {
         *ttft_ms = Some(u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX));
     }
     let recorded_ttft = ttft_ms.unwrap_or(0);
 
-    parser
-        .consume(chunk.id, chunk.choices, true, chunk.error.is_some(), tx)
-        .await?;
-    if tx.is_closed() {
-        return Ok(SseLineOutcome::ReceiverClosed);
-    }
-    if let Some(usage) = chunk.usage
-        && tx.send(usage.into_event(recorded_ttft)).await.is_err()
-    {
-        return Ok(SseLineOutcome::ReceiverClosed);
-    }
-    Ok(SseLineOutcome::Continue)
+    Ok(if deliver(parser, chunk, recorded_ttft, true, tx).await? {
+        SseLineOutcome::Continue
+    } else {
+        SseLineOutcome::ReceiverClosed
+    })
 }
 
 #[async_trait]
@@ -768,10 +784,8 @@ mod usage_tests {
     #[test]
     fn missing_counts_are_unknown_to_trace_but_public_defaults_stay_zero() {
         let usage: WireUsage = serde_json::from_str(r#"{"prompt_tokens":7}"#).unwrap();
-        assert_eq!(
-            (usage.prompt_tokens, usage.completion_tokens),
-            (Some(7), None)
-        );
+        assert_eq!(usage.prompt_tokens, Some(7));
+        assert_eq!(usage.completion_tokens, None);
         assert!(matches!(
             usage.into_event(1),
             ModelEvent::Usage {
