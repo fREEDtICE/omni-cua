@@ -19,6 +19,7 @@ mod trace;
 type Reply = mpsc::Sender<Result<Event, Infallible>>;
 mod guidance;
 mod limits;
+mod protocol;
 mod stale;
 struct Fixture {
     url: String,
@@ -96,10 +97,8 @@ capabilities=["text","image","json","vision"]
             "remote_node_url":node,"model":{"model":"unused","provider":"openai_compatible","coord_space":"normalized_1","stream":true,
             "base_url":"http://127.0.0.1:1","image_max_long_edge":640}
         })).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
-        let url = format!(
-            "{api}/v1/sessions/{}",
-            created["session_id"].as_str().unwrap()
-        );
+        let id = created["session_id"].as_str().unwrap();
+        let url = format!("{api}/v1/sessions/{id}");
         Self {
             url,
             device,

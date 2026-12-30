@@ -418,7 +418,10 @@ async fn e2e_08_standalone_queries_wait_for_normal_end() {
         (
             "recall",
             "{\"op\":\"recall\",\"id\":\"bad\"}",
-            json!({"error":"unavailable"}),
+            json!({"error":"unavailable","diagnostic":{
+                "stage":"validation","code":"invalid_value","field":"id",
+                "expected":"available zero-based record index"
+            }}),
         ),
     ] {
         let mut f = Fixture::start().await;
@@ -540,6 +543,12 @@ async fn e2e_08_malformed_incremental_rounds_stop_without_tail() {
                 "{\"op\":\"report\",\"status\":\"completed\",\"summary\":\"one\"}{\"op\":\"vision",
             ),
             0,
+            true,
+        ),
+        (
+            "closed action runs once but EOF cannot replace the batch boundary",
+            String::from(r#"{"op":"vision.type","text":"held"}"#),
+            1,
             true,
         ),
         (

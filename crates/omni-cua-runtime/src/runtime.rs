@@ -11,6 +11,7 @@ mod observe;
 mod storage;
 mod trace;
 pub use access::{Input, Preference, Scope};
+use decide::{ax_reading, call_source, filter_history};
 pub use device::{BusinessObject, EvidenceFact, Node, Region, SemanticDevice, SetValue, Tree};
 #[cfg(target_os = "macos")]
 pub(crate) use storage::desktop_identity;
@@ -49,6 +50,12 @@ fn id() -> String {
         "{:016x}{serial:016x}",
         RandomState::new().hash_one((std::process::id(), storage::now(), serial))
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Source {
+    Shared,
+    Restricted,
 }
 
 pub(crate) struct Session {
@@ -211,6 +218,9 @@ struct Driver<'a> {
     permit: Option<u64>,
     feedback: Value,
     pairs: Vec<Value>,
+    feedback_source: Source,
+    intervention: bool,
+    interrupted_ops: Vec<String>,
     errors: usize,
     repeats: usize,
     previous: Option<String>,
@@ -270,6 +280,9 @@ impl Session {
             permit,
             feedback: Value::Null,
             pairs: vec![],
+            feedback_source: Source::Shared,
+            intervention: false,
+            interrupted_ops: vec![],
             errors: 0,
             repeats: 0,
             previous: None,
@@ -510,14 +523,14 @@ impl Driver<'_> {
             job.abort()
         }
     }
-    fn reset_goal(&mut self) {
+    fn reset_stagnation(&mut self) {
         self.cancel_summary();
-        self.pairs.clear();
-        self.feedback = Value::Null;
         self.errors = 0;
         self.previous = None;
         self.repeats = 0;
         self.progress = Default::default();
+    }
+    fn reset_evidence(&mut self) {
         let mut ev = Evidence {
             counter: self.evidence.counter,
             window: self.evidence.window.take(),
@@ -534,7 +547,101 @@ impl Driver<'_> {
         }
         self.evidence = ev;
     }
+    fn reset_goal(&mut self) {
+        self.feedback = Value::Null;
+        self.feedback_source = Source::Shared;
+        self.intervention = false;
+        self.interrupted_ops.clear();
+        self.reset_stagnation();
+        self.pairs.clear();
+        self.reset_evidence();
+    }
+    fn amend_goal(&mut self) {
+        self.reset_stagnation();
+        self.reset_evidence();
+    }
+    fn has_restricted_history(&self) -> bool {
+        !self.control.lock().state.restricted_items.is_empty()
+            || self.feedback_source == Source::Restricted
+            || self.pairs.iter().any(|pair| {
+                pair["derived"] == true
+                    || pair.get("call").is_some_and(|call| {
+                        call_source(call, &pair["return"]) == Source::Restricted
+                    })
+            })
+    }
+    fn has_restricted_state(&self) -> bool {
+        self.has_restricted_history()
+            || self.evidence.delivered.iter().any(|r| r.starts_with("ax_"))
+            || self.evidence.summary.is_some()
+            || self.evidence.latest.iter().any(ax_reading)
+    }
+    fn ax_sharing_allowed(&self) -> bool {
+        use omni_cua_model::ModelTransport;
+        self.node.semantics().is_some_and(|semantics| {
+            semantics.can_share_with_model(&self.session.models.planner.config().model)
+        })
+    }
+    fn filter_for_planner(&mut self) -> bool {
+        // Losing the semantic provider also withdraws access to prior results.
+        if self.ax_sharing_allowed() || !self.has_restricted_state() {
+            return false;
+        }
+        // The Planner may quote a prior reading while adding a condition.
+        // Retain its ID, never its text or verdict after permission is lost.
+        {
+            let mut run = self.control.lock();
+            for id in std::mem::take(&mut run.state.restricted_items) {
+                if let Some(item) = run.state.task.checklist.items.get_mut(&id) {
+                    item.description =
+                        "Reassess restricted condition under current permissions".into();
+                    item.status = crate::planner::Status::Unknown;
+                    item.evidence_refs.clear();
+                }
+            }
+        }
+        filter_history(
+            false,
+            &mut self.pairs,
+            &mut self.feedback,
+            &mut self.feedback_source,
+        );
+        self.cancel_summary();
+        self.evidence
+            .delivered
+            .retain(|reference| !reference.starts_with("ax_"));
+        self.evidence.latest.retain(|value| !ax_reading(value));
+        self.evidence.summary = None;
+        self.evidence.ax_version = None;
+        true
+    }
+    // The interruption itself is public even if no earlier result can be shared.
+    fn planner_feedback(&self) -> Value {
+        if !self.intervention {
+            return self.feedback.clone();
+        }
+        const REASON: &str = "user intervention; recheck current evidence";
+        match self.feedback.clone() {
+            Value::Object(mut object) => {
+                object.insert("reason".into(), json!(REASON));
+                object.insert("interrupted".into(), json!(true));
+                Value::Object(object)
+            }
+            Value::Null => json!({"reason": REASON, "interrupted": true}),
+            other => json!({"reason": REASON, "interrupted": true, "previous": other}),
+        }
+    }
+    // watch coalesces wakeups. Preserve the order of accepted controls
+    // independently of how many times the task was scheduled.
+    fn trace_steers(&self) {
+        let steers = std::mem::take(&mut self.control.lock().steers);
+        for trigger in steers {
+            self.trace
+                .mark(json!({"event":"steer_applied","trigger":trigger}));
+        }
+    }
     async fn interrupted(&mut self) -> Result<(), Failure> {
+        let pending = self.pending_op.as_ref().map(|(id, _)| id.clone());
         self.revoke().await?;
         let (epoch, reset) = {
             let r = self.control.lock();
@@ -545,12 +652,20 @@ impl Driver<'_> {
         if !retain {
             self.release().await?;
         }
-        self.reset_goal();
+        if retain {
+            self.amend_goal();
+            if let Some(id) = pending {
+                self.interrupted_ops.push(id);
+            }
+        } else {
+            self.reset_goal();
+        }
+        self.intervention = true;
+        self.trace_steers();
         self.epoch = epoch;
         if !retain {
             self.permit = None
         }
-        self.feedback = json!({"reason":"user intervention; recheck current evidence"});
         Ok(())
     }
 
@@ -573,6 +688,7 @@ impl Driver<'_> {
             .send_replace(Some(cleanup.is_ok()));
         self.lease = None;
         self.control.lock().phase = Phase::Finalizing;
+        self.trace_steers();
         let saved = self.control.save().await;
         let warning = cleanup.and(saved).err();
         let unresolved = self.unresolved().unwrap_or(true);
