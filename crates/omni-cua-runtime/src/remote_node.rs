@@ -302,9 +302,7 @@ impl RemoteDeviceNode {
         }
         let payload = NodeAtomsRequest { atoms: batch };
         let req = req.timeout(ATOMS_TIMEOUT).json(&payload);
-        if crate::session_brain::direct::cancelled() {
-            return Err(omni_cua_action::ActionExecError::EmergencyStopped.into());
-        }
+        crate::session_brain::direct::before_device(&payload.atoms)?;
         let resp = if managed.is_none() && crate::session_brain::direct::mcp_input() {
             self.send_direct(req, &payload.atoms).await?
         } else {

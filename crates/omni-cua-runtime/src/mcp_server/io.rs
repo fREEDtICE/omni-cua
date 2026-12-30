@@ -49,7 +49,7 @@ where
     drop(tx);
     output.await.map_err(io::Error::other)??;
     if unconfirmed {
-        return Err(io::Error::other("remote input release is unconfirmed"));
+        return Err(io::Error::other("input release is unconfirmed"));
     }
     result
 }
@@ -177,6 +177,9 @@ impl Session {
         !sessions.values().any(|s| {
             self.conflicts(s)
                 && (s.brain.input_unconfirmed()
+                    || (self.key == s.key
+                        && !Arc::ptr_eq(&self.brain, &s.brain)
+                        && s.brain.owns_input())
                     || !matches!(*s.fence.borrow(), Stop::Clean | Stop::Exposed))
         })
     }

@@ -315,3 +315,86 @@ async fn shared_handoff(held: bool) {
     b.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn local_alias_cannot_write_while_another_session_holds_input() {
+    let driver = Arc::new(TrackingDriver::default());
+    let (node, _slot) = LocalDeviceNode::new(Arc::new(StaticScanner::default()), driver.clone());
+    let (mut tx, mut rx, server) = connect(FixedDeviceFactory {
+        device: Arc::new(node),
+    });
+    let a = create(&mut tx, &mut rx, local()).await;
+    let b = create(&mut tx, &mut rx, local()).await;
+    let key = |id, sid: &str, key: &str| {
+        call(
+            id,
+            "execute_atoms",
+            json!({"session_id":sid,"atoms":[{"op":"key_down","key":key}]}),
+        )
+    };
+    send_rpc(&mut tx, &key(2, &a, "shift")).await;
+    assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], false);
+    send_rpc(&mut tx, &key(3, &b, "ctrl")).await;
+    let blocked = recv_rpc(&mut rx).await;
+    assert_eq!(driver.log.lock().unwrap().len(), 1, "{blocked}");
+    assert_eq!(blocked["error"]["code"], -32000);
+    send_rpc(&mut tx, &call(4, "stop_session", json!({"session_id":a}))).await;
+    assert_eq!(
+        recv_rpc(&mut rx).await["result"]["structuredContent"]["stopped"],
+        true
+    );
+    send_rpc(&mut tx, &key(5, &b, "ctrl")).await;
+    assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], false);
+    drop(tx);
+    server.await.unwrap().unwrap();
+    assert!(matches!(
+        driver.log.lock().unwrap().as_slice(),
+        [
+            AtomOp::KeyDown {
+                key: KeyCode::Shift
+            },
+            AtomOp::KeyUp {
+                key: KeyCode::Shift
+            },
+            AtomOp::KeyDown { key: KeyCode::Ctrl },
+            AtomOp::KeyUp { key: KeyCode::Ctrl }
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn eof_reports_failure_when_the_local_driver_cannot_release_a_button() {
+    struct Stuck;
+    #[async_trait]
+    impl ActionDriver for Stuck {
+        async fn execute_atom(&self, atom: &AtomOp) -> Result<Option<String>, ActionExecError> {
+            if matches!(atom, AtomOp::PointerUp { .. }) {
+                return Err(ActionExecError::Driver {
+                    code: omni_cua_protocol::AtomErrorCode::InternalError,
+                    message: "stuck button".into(),
+                });
+            }
+            Ok(None)
+        }
+    }
+    let (node, _slot) = LocalDeviceNode::new(Arc::new(StaticScanner::default()), Arc::new(Stuck));
+    let node = Arc::new(node);
+    let (mut tx, mut rx, server) = connect(FixedDeviceFactory {
+        device: node.clone(),
+    });
+    let a = create(&mut tx, &mut rx, local()).await;
+    send_rpc(
+        &mut tx,
+        &call(
+            2,
+            "execute_atoms",
+            json!({"session_id":a,"atoms":[{"op":"pointer_down","button":"left"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], false);
+    drop(tx);
+    let result = server.await.unwrap();
+    assert!(!node.is_action_state_clean().await);
+    assert!(result.unwrap_err().to_string().contains("unconfirmed"));
+}

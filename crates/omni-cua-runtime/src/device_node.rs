@@ -286,6 +286,7 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
 
     async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let _read = self.display_rw.read().await;
+        crate::session_brain::direct::before_device(&batch)?;
         let subscribed = self.subscription.has_subscribed();
         let result = self
             .runner
@@ -379,7 +380,10 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
     }
 
     async fn shutdown(&self) {
-        self.runner.emergency_stop().await;
+        if self.emergency_stop().await.is_err() {
+            let _ =
+                crate::session_brain::direct::CLEANUP_FAILED.try_with(|failed| failed.set(true));
+        }
         let controller = {
             let mut slot = match self.display_controller.lock() {
                 Ok(g) => g,

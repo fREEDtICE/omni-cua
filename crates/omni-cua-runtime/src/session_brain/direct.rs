@@ -6,23 +6,72 @@ type Check = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Clone)]
 enum Input {
-    Session(Option<Cancellation>, Option<Check>),
+    Session(Option<Cancellation>, Option<Check>, Arc<Held>),
     Hosted(watch::Receiver<u64>, u64),
 }
 
 impl Input {
     fn mcp(&self) -> bool {
-        matches!(self, Self::Session(_, Some(_)))
+        matches!(self, Self::Session(_, Some(_), _))
     }
 
     fn cancelled(&self) -> bool {
         match self {
-            Self::Session(Some((a, b)), check) => {
+            Self::Session(Some((a, b)), check, _) => {
                 *a.borrow() || *b.borrow() || check.as_ref().is_some_and(|check| !check())
             }
-            Self::Session(None, _) => false,
+            Self::Session(None, _, _) => false,
             Self::Hosted(retired, serial) => *retired.borrow() >= *serial,
         }
+    }
+}
+
+// One state transition for local and hosted direct batches. The task
+// slot or node admission record serializes execution for an owner.
+#[derive(Debug, Default)]
+struct Held(Mutex<omni_cua_action::ActiveState>);
+
+impl Held {
+    fn active(&self) -> bool {
+        !self.0.lock().is_ok_and(|state| state.is_clean())
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
+    fn intent(&self, atoms: &[AtomOp]) {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for atom in atoms {
+            held.record_down_intent(atom);
+        }
+    }
+
+    async fn execute(
+        &self,
+        device: &dyn DeviceNode,
+        atoms: Vec<AtomOp>,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        // Keep down intents across cancellation and partial results.
+        let count = atoms.len();
+        let mut completed = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for atom in &atoms {
+            completed.record_executed(atom);
+        }
+        if INPUT
+            .try_with(|i| matches!(i, Input::Hosted(..)))
+            .unwrap_or(false)
+        {
+            self.intent(&atoms);
+        }
+        let result = device.execute_atoms(atoms).await;
+        if let Ok(receipts) = &result
+            && receipts.len() == count
+            && receipts.iter().all(|r| r.ok)
+        {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = completed;
+        }
+        result
     }
 }
 
@@ -33,14 +82,14 @@ pub struct HostedInput {
     retired: watch::Sender<u64>,
     confirmed: tokio::sync::RwLock<u64>,
     submitted: Mutex<u64>,
-    held: Mutex<omni_cua_action::ActiveState>,
+    held: Held,
     stop: tokio::sync::Mutex<()>,
 }
 
 impl HostedInput {
     /// A completed batch can still own a key or pointer between calls.
     pub fn holds_input(&self) -> bool {
-        !self.held.lock().is_ok_and(|held| held.is_clean())
+        self.held.active()
     }
 
     /// A rejected or retired submission must not reach the driver.
@@ -71,30 +120,12 @@ impl HostedInput {
             *submitted = (*submitted).max(id);
             id
         };
-        // The device admission record serializes direct batches. Keep
-        // conservative down intents across cancellation and partial results.
-        let count = atoms.len();
-        let completed = {
-            let mut held = self.held.lock().ok()?;
-            let mut final_state = held.clone();
-            for atom in &atoms {
-                held.record_down_intent(atom);
-                final_state.record_executed(atom);
-            }
-            final_state
-        };
         let input = Input::Hosted(retired.clone(), id);
         let result = tokio::select! {
             biased;
             _ = retired.wait_for(|last| *last >= id) => return None,
-            result = INPUT.scope(input, device.execute_atoms(atoms)) => result,
+            result = INPUT.scope(input, self.held.execute(device, atoms)) => result,
         };
-        if let Ok(receipts) = &result
-            && receipts.len() == count
-            && receipts.iter().all(|r| r.ok)
-        {
-            *self.held.lock().ok()? = completed;
-        }
         Some(result)
     }
 
@@ -126,7 +157,7 @@ impl HostedInput {
         if through != u64::MAX || *self.submitted.lock().unwrap_or_else(|e| e.into_inner()) > done {
             device.emergency_stop().await?;
         }
-        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        self.held.clear();
         *confirmed = through;
         Ok(())
     }
@@ -147,6 +178,20 @@ pub(crate) fn mcp_input() -> bool {
     INPUT.try_with(Input::mcp).unwrap_or(false)
 }
 
+// An adapter may suspend before it reaches a driver. Record the intent
+// at the actual local or remote device boundary, then recheck admission.
+pub(crate) fn before_device(atoms: &[AtomOp]) -> Result<(), DeviceNodeError> {
+    let _ = INPUT.try_with(|input| {
+        if let Input::Session(_, Some(_), held) = input {
+            held.intent(atoms);
+        }
+    });
+    if cancelled() {
+        return Err(ActionExecError::EmergencyStopped.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn cancelled() -> bool {
     INPUT.try_with(Input::cancelled).unwrap_or(false)
 }
@@ -160,6 +205,7 @@ pub(crate) fn remote_admission() -> impl FnOnce() -> bool + use<> {
 
 #[derive(Default)]
 pub(crate) struct Dispatch {
+    held: Arc<Held>,
     poll: tokio::sync::Mutex<()>,
     release: Mutex<Release>,
     input_allowed: Option<Check>,
@@ -192,7 +238,7 @@ impl Drop for Attempt<'_> {
 
 impl Dispatch {
     fn input(&self, cancel: Option<Cancellation>) -> Input {
-        Input::Session(cancel, self.input_allowed.clone())
+        Input::Session(cancel, self.input_allowed.clone(), self.held.clone())
     }
 
     pub(crate) async fn execute(
@@ -205,7 +251,7 @@ impl Dispatch {
         // Revalidate on every wake and inside the local atom loop. A
         // pending device future may not have submitted its first input yet.
         let mut started = false;
-        let mut work = device.execute_atoms(batch);
+        let mut work = Box::pin(self.held.execute(device, batch));
         let result = INPUT
             .scope(
                 self.input(Some(cancel)),
@@ -262,6 +308,9 @@ impl Dispatch {
     ) -> Result<(), DeviceNodeError> {
         let result = INPUT.scope(self.input(None), self.interrupt(device)).await;
         attempt.confirmed = result.is_ok();
+        if attempt.confirmed {
+            self.held.clear();
+        }
         result
     }
 
@@ -283,6 +332,11 @@ impl Dispatch {
 impl SessionBrain {
     pub(crate) fn check_input_with(&mut self, check: impl Fn() -> bool + Send + Sync + 'static) {
         self.dispatch.input_allowed = Some(Arc::new(check));
+    }
+
+    pub(crate) fn owns_input(&self) -> bool {
+        self.dispatch.held.active()
+            || (self.managed.is_some() && self.task_lock.try_lock().is_err())
     }
 
     pub(crate) fn input_unconfirmed(&self) -> bool {
