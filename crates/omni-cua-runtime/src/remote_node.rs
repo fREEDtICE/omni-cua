@@ -4,6 +4,7 @@
 //! the exact same `DeviceNode` trait as in-process `LocalDeviceNode`, transmitting atom batches
 //! in a single HTTP RTT and streaming frames + encoded PNGs over SSE (`rustls`).
 
+mod direct;
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::http_server::DeviceFactoryError;
 use async_trait::async_trait;
@@ -156,6 +157,8 @@ pub struct RemoteDeviceNode {
     base_url: String,
     identity: String,
     managed: bool,
+    seals_on_delete: bool,
+    direct: Arc<direct::Pending>,
     node_session_id: String,
     client: reqwest::Client,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -183,11 +186,7 @@ impl Drop for RemoteDeviceNode {
                 .ok()
                 .or_else(|| self.runtime_handle.clone())
         {
-            let client = self.client.clone();
-            let delete_url = self.session_url("");
-            handle.spawn(async move {
-                let _ = client.delete(delete_url).timeout(STOP_TIMEOUT).send().await;
-            });
+            handle.spawn(self.close_direct());
         }
     }
 }
@@ -246,6 +245,10 @@ impl RemoteDeviceNode {
                 .headers()
                 .get("omni-managed-input")
                 .is_some_and(|h| h == "2");
+        let seals_on_delete = resp
+            .headers()
+            .get("omni-direct-seal")
+            .is_some_and(|v| v == "1");
         let created: NodeCreateSessionResponse =
             resp.json()
                 .await
@@ -258,6 +261,8 @@ impl RemoteDeviceNode {
             base_url: normalized,
             identity,
             managed,
+            seals_on_delete,
+            direct: Default::default(),
             node_session_id: created.node_session_id,
             client,
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -295,13 +300,20 @@ impl RemoteDeviceNode {
                 .header("omni-generation", generation)
                 .header("omni-operation", operation);
         }
+        let payload = NodeAtomsRequest { atoms: batch };
+        let req = req.timeout(ATOMS_TIMEOUT).json(&payload);
+        crate::session_brain::direct::before_device(&payload.atoms)?;
+        if managed.is_none() && crate::session_brain::direct::mcp_input() {
+            return self.send_direct(req, payload.atoms).await;
+        }
+        Self::read_atoms(req).await
+    }
+
+    async fn read_atoms(req: reqwest::RequestBuilder) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let resp = req
-            .timeout(ATOMS_TIMEOUT)
-            .json(&NodeAtomsRequest { atoms: batch })
             .send()
             .await
             .map_err(|err| disconnected_err("execute_atoms", &err))?;
-
         let status = resp.status();
         if !status.is_success() {
             return Err(parse_node_error(status, resp).await);
@@ -317,31 +329,7 @@ impl RemoteDeviceNode {
     }
 
     async fn send_stop(&self, generation: Option<&str>) -> Result<(), DeviceNodeError> {
-        let mut req = self.client.post(self.session_url("/stop"));
-        if let Some(generation) = generation {
-            req = req.header("omni-generation", generation);
-        }
-        let resp = req
-            .timeout(STOP_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| disconnected_err("emergency_stop", &err))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
-        }
-        let ack = resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|err| disconnected_err("emergency_stop acknowledgment", &err))?;
-        if ack["stopped"] != true {
-            return Err(DeviceNodeError::Disconnected {
-                code: AtomErrorCode::DeviceDisconnected,
-                message: "remote emergency_stop was not acknowledged".into(),
-            });
-        }
-        Ok(())
+        self.request_stop(generation, None).await.map(|_| ())
     }
 
     fn abort_frame_pumps(&self) {
@@ -511,7 +499,11 @@ impl DeviceNode for RemoteDeviceNode {
         self.send_atoms(None, batch).await
     }
     async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
-        self.send_stop(None).await
+        if crate::session_brain::direct::mcp_input() {
+            self.stop_direct(&self.direct).await
+        } else {
+            self.send_stop(None).await
+        }
     }
     async fn revoke_managed(&self, generation: &str) -> Result<(), DeviceNodeError> {
         self.send_stop(Some(generation)).await
@@ -593,12 +585,10 @@ impl DeviceNode for RemoteDeviceNode {
             };
             *reader_guard = None;
         }
-        let _ = self
-            .client
-            .delete(self.session_url(""))
-            .timeout(STOP_TIMEOUT)
-            .send()
-            .await;
+        if !matches!(tokio::spawn(self.close_direct()).await, Ok(Ok(()))) {
+            let _ =
+                crate::session_brain::direct::CLEANUP_FAILED.try_with(|failed| failed.set(true));
+        }
     }
 }
 

@@ -18,10 +18,12 @@ use omni_cua_protocol::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{RwLock, Semaphore, mpsc, watch};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+mod io;
+use tokio::sync::{mpsc, watch};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_CONCURRENT_REQUESTS: usize = 64;
@@ -50,10 +52,14 @@ where
 }
 
 #[derive(Debug, Deserialize)]
-struct ToolCallParams {
-    name: String,
-    #[serde(default)]
-    arguments: Value,
+#[serde(tag = "name", content = "arguments", rename_all = "snake_case")]
+enum Tool {
+    CreateSession(Box<McpCreateSessionArgs>),
+    ScanDevice(McpScanArgs),
+    ExecuteAtoms(McpExecuteAtomsArgs),
+    RunTask(Box<McpRunTaskArgs>),
+    StopSession(McpSessionIdArgs),
+    DeleteSession(McpSessionIdArgs),
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,11 +108,37 @@ fn default_true() -> bool {
     true
 }
 
+type Ack =
+    futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Value>>>;
+
+enum Stop {
+    Clean,
+    // Successful batches can leave keys and buttons down after the slot is free.
+    Exposed,
+    Pending { explicit: bool, ack: Ack },
+    Failed { exposed: bool },
+}
+
+#[derive(Clone)]
+struct Session {
+    brain: Arc<SessionBrain>,
+    key: String,
+    fence: watch::Sender<Stop>,
+}
+
+type Sessions = HashMap<String, Session>;
+
+impl McpState {
+    // Only registry operations run under this lock, never device work or I/O.
+    fn sessions(&self) -> MutexGuard<'_, Option<Sessions>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 struct McpState {
     device_factory: Arc<dyn DeviceFactory>,
-    sessions: Arc<RwLock<HashMap<String, Arc<SessionBrain>>>>,
-    shutting_down: Arc<AtomicBool>,
-    next_id: Arc<AtomicU64>,
+    sessions: Mutex<Option<Sessions>>,
+    next_id: AtomicU64,
 }
 
 /// Runs the MCP JSON-RPC 2.0 server over process `stdin` / `stdout`.
@@ -121,7 +153,7 @@ pub async fn serve_mcp_stdio(device_factory: Arc<dyn DeviceFactory>) -> Result<(
 pub async fn serve_mcp_io<R, W>(
     device_factory: Arc<dyn DeviceFactory>,
     reader: R,
-    mut writer: W,
+    writer: W,
 ) -> Result<(), std::io::Error>
 where
     R: AsyncRead + Unpin,
@@ -130,234 +162,53 @@ where
     crate::archive::startup();
     let state = Arc::new(McpState {
         device_factory,
-        sessions: Arc::new(RwLock::new(HashMap::new())),
-        shutting_down: Arc::new(AtomicBool::new(false)),
-        next_id: Arc::new(AtomicU64::new(1)),
+        sessions: Mutex::new(Some(HashMap::new())),
+        next_id: AtomicU64::new(1),
     });
 
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
-    let writer_handle = tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
-            if writer.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            if writer.write_all(b"\n").await.is_err() {
-                break;
-            }
-            if writer.flush().await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-    let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    let mut buf_reader = BufReader::new(reader);
-    let mut line_bytes: Vec<u8> = Vec::new();
-
-    let read_err = loop {
-        line_bytes.clear();
-        match read_bounded_line(&mut buf_reader, &mut line_bytes).await {
-            Ok(0) => break None,
-            Ok(_) => {}
-            Err(err) => break Some(err),
-        }
-        if line_bytes.len() > MAX_LINE_BYTES {
-            send_json_line(
-                &out_tx,
-                jsonrpc_error(
-                    Value::Null,
-                    JSONRPC_INVALID_REQUEST,
-                    "JSON-RPC request exceeds maximum allowed line size",
-                ),
-            )
-            .await;
-            continue;
-        }
-        let line = match std::str::from_utf8(&line_bytes) {
-            Ok(s) => s,
-            Err(_) => {
-                send_json_line(
-                    &out_tx,
-                    jsonrpc_error(Value::Null, JSONRPC_PARSE_ERROR, "invalid UTF-8 input"),
-                )
-                .await;
-                continue;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let req = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            Ok(r) => r,
-            Err(err) => {
-                send_json_line(
-                    &out_tx,
-                    jsonrpc_error(
-                        Value::Null,
-                        JSONRPC_PARSE_ERROR,
-                        &format!("malformed JSON-RPC request: {err}"),
-                    ),
-                )
-                .await;
-                continue;
-            }
-        };
-
-        in_flight.retain(|h| !h.is_finished());
-        let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
-            break None;
-        };
-        let state_bg = Arc::clone(&state);
-        let tx_bg = out_tx.clone();
-        in_flight.push(tokio::spawn(async move {
-            let _permit = permit;
-            if let Some(resp) = handle_request(state_bg, req).await {
-                send_json_line(&tx_bg, resp).await;
-            }
-        }));
-    };
-
-    // Stdin EOF or read I/O error: atomically mark shutdown and tear down every remaining session
-    // (stopping tasks, releasing OS held keys/pointers, and shutting down local/remote capture).
-    let remaining: Vec<Arc<SessionBrain>> = {
-        let mut map = state.sessions.write().await;
-        state.shutting_down.store(true, Ordering::SeqCst);
-        map.drain().map(|(_, s)| s).collect()
-    };
-    for session in remaining {
-        session.shutdown().await;
-    }
-    for handle in in_flight {
-        let _ = handle.await;
-    }
-    drop(out_tx);
-    let _ = writer_handle.await;
-    match read_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    io::serve(state, reader, writer).await
 }
 
-async fn read_bounded_line<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    out: &mut Vec<u8>,
-) -> Result<usize, std::io::Error> {
-    let mut total = 0usize;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(total);
-        }
-        let (consume, found_nl) = match available.iter().position(|b| *b == b'\n') {
-            Some(idx) => (idx + 1, true),
-            None => (available.len(), false),
-        };
-        if out.len() <= MAX_LINE_BYTES {
-            let remaining = (MAX_LINE_BYTES + 1).saturating_sub(out.len());
-            out.extend_from_slice(&available[..consume.min(remaining)]);
-        }
-        reader.consume(consume);
-        total = total.saturating_add(consume);
-        if found_nl {
-            return Ok(total);
-        }
-    }
-}
-
-async fn send_json_line(tx: &mpsc::Sender<String>, value: Value) {
-    if let Ok(serialized) = serde_json::to_string(&value) {
-        let _ = tx.send(serialized).await;
-    }
-}
-
-async fn handle_request(state: Arc<McpState>, req: JsonRpcRequest) -> Option<Value> {
-    // JSON-RPC notifications have no `id` and must never emit a response.
-    let id = req.id?;
+fn decode(req: JsonRpcRequest, id: &Value) -> Result<Tool, Value> {
     if req.jsonrpc != "2.0" {
-        return Some(jsonrpc_error(
-            id,
+        return Err(jsonrpc_error(
+            id.clone(),
             JSONRPC_INVALID_REQUEST,
             "jsonrpc version must be '2.0'",
         ));
     }
-
     match req.method.as_str() {
-        "initialize" => Some(jsonrpc_ok(
-            id,
+        "initialize" => Err(jsonrpc_ok(
+            id.clone(),
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "omni-cua",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "omniCuaProtocolVersion": PROTOCOL_VERSION,
-                }
+                "serverInfo": {"name":"omni-cua","version":env!("CARGO_PKG_VERSION"),"omniCuaProtocolVersion":PROTOCOL_VERSION},
             }),
         )),
-        "ping" => Some(jsonrpc_ok(id, json!({}))),
-        "tools/list" => Some(jsonrpc_ok(id, json!({ "tools": mcp_tool_definitions() }))),
-        "tools/call" => {
-            let params: ToolCallParams = match serde_json::from_value(req.params) {
-                Ok(p) => p,
-                Err(err) => {
-                    return Some(jsonrpc_error(
-                        id,
-                        JSONRPC_INVALID_PARAMS,
-                        &format!("invalid tools/call params: {err}"),
-                    ));
-                }
-            };
-            Some(dispatch_tool_call(state, id, params).await)
+        "ping" => Err(jsonrpc_ok(id.clone(), json!({}))),
+        "tools/list" => Err(jsonrpc_ok(
+            id.clone(),
+            json!({"tools":mcp_tool_definitions()}),
+        )),
+        "tools/call" if req.params["arguments"].is_object() => {
+            serde_json::from_value(req.params).map_err(|e| invalid_tool_args(id.clone(), &e))
         }
-        other => Some(jsonrpc_error(
-            id,
+        "tools/call" => Err(jsonrpc_error(
+            id.clone(),
+            JSONRPC_INVALID_PARAMS,
+            "expected tool arguments object",
+        )),
+        other => Err(jsonrpc_error(
+            id.clone(),
             JSONRPC_METHOD_NOT_FOUND,
             &format!("unknown MCP method '{other}'"),
         )),
     }
 }
 
-async fn dispatch_tool_call(state: Arc<McpState>, id: Value, params: ToolCallParams) -> Value {
-    match params.name.as_str() {
-        "create_session" => {
-            match serde_json::from_value::<McpCreateSessionArgs>(params.arguments) {
-                Ok(args) => jsonrpc_ok(id, tool_create_session(&state, args).await),
-                Err(err) => invalid_tool_args(id, "create_session", &err),
-            }
-        }
-        "scan_device" => match serde_json::from_value::<McpScanArgs>(params.arguments) {
-            Ok(args) => jsonrpc_ok(id, tool_scan_device(&state, args).await),
-            Err(err) => invalid_tool_args(id, "scan_device", &err),
-        },
-        "execute_atoms" => match serde_json::from_value::<McpExecuteAtomsArgs>(params.arguments) {
-            Ok(args) => jsonrpc_ok(id, tool_execute_atoms(&state, args).await),
-            Err(err) => invalid_tool_args(id, "execute_atoms", &err),
-        },
-        "run_task" => match serde_json::from_value::<McpRunTaskArgs>(params.arguments) {
-            Ok(args) => jsonrpc_ok(id, tool_run_task(&state, args).await),
-            Err(err) => invalid_tool_args(id, "run_task", &err),
-        },
-        "stop_session" => match serde_json::from_value::<McpSessionIdArgs>(params.arguments) {
-            Ok(args) => jsonrpc_ok(id, tool_stop_session(&state, args).await),
-            Err(err) => invalid_tool_args(id, "stop_session", &err),
-        },
-        "delete_session" => match serde_json::from_value::<McpSessionIdArgs>(params.arguments) {
-            Ok(args) => jsonrpc_ok(id, tool_delete_session(&state, args).await),
-            Err(err) => invalid_tool_args(id, "delete_session", &err),
-        },
-        unknown => jsonrpc_error(
-            id,
-            JSONRPC_INVALID_PARAMS,
-            &format!("unknown MCP tool '{unknown}'"),
-        ),
-    }
-}
-
-async fn tool_create_session(state: &McpState, args: McpCreateSessionArgs) -> Value {
-    if state.shutting_down.load(Ordering::SeqCst) {
+async fn tool_create_session(state: &Arc<McpState>, args: McpCreateSessionArgs) -> Value {
+    if state.sessions().is_none() {
         return tool_err(
             AtomErrorCode::DeviceDisconnected,
             "MCP server is shutting down",
@@ -421,25 +272,31 @@ async fn tool_create_session(state: &McpState, args: McpCreateSessionArgs) -> Va
             }
         };
     }
-    let brain = Arc::new(brain);
-
-    let rejected_by_shutdown = {
-        let mut map = state.sessions.write().await;
-        if state.shutting_down.load(Ordering::SeqCst) {
-            true
-        } else {
-            map.insert(session_id.clone(), Arc::clone(&brain));
-            false
-        }
+    let owner = Arc::downgrade(state);
+    let sid = session_id.clone();
+    brain.check_input_with(move || {
+        owner.upgrade().is_some_and(|state| {
+            let sessions = state.sessions();
+            sessions
+                .as_ref()
+                .is_some_and(|map| map.get(&sid).is_some_and(|active| active.writable(map)))
+        })
+    });
+    let session = Session {
+        key: device.device_key(),
+        brain: Arc::new(brain),
+        fence: watch::channel(Stop::Clean).0,
     };
-    if rejected_by_shutdown {
-        brain.shutdown().await;
+    if !state.sessions().as_mut().is_some_and(|map| {
+        map.insert(session_id.clone(), session.clone());
+        true
+    }) {
+        session.brain.shutdown().await;
         return tool_err(
             AtomErrorCode::DeviceDisconnected,
             "MCP server is shutting down",
         );
     }
-
     tool_ok(json!({
         "session_id": session_id,
         "deploy_mode": deploy_mode,
@@ -447,7 +304,7 @@ async fn tool_create_session(state: &McpState, args: McpCreateSessionArgs) -> Va
 }
 
 async fn tool_scan_device(state: &McpState, args: McpScanArgs) -> Value {
-    let Some(session) = lookup_session(state, &args.session_id).await else {
+    let Some(session) = lookup_session(state, &args.session_id) else {
         return session_not_found(&args.session_id);
     };
     let req = ScanRequest {
@@ -474,14 +331,18 @@ async fn tool_scan_device(state: &McpState, args: McpScanArgs) -> Value {
     }
 }
 
-async fn tool_execute_atoms(state: &McpState, args: McpExecuteAtomsArgs) -> Value {
-    let Some(session) = lookup_session(state, &args.session_id).await else {
-        return session_not_found(&args.session_id);
-    };
+async fn tool_execute_atoms(
+    session: Arc<SessionBrain>,
+    args: McpExecuteAtomsArgs,
+    signal: watch::Receiver<Stop>,
+) -> Value {
     if let Err((code, msg)) = validate_atoms_batch(&args.atoms) {
         return tool_err(code, msg);
     }
-    match session.execute_atoms(args.atoms).await {
+    match session
+        .execute_admitted(args.atoms, || matches!(signal.has_changed(), Ok(false)))
+        .await
+    {
         Ok(receipts) => tool_ok(json!({ "receipts": receipts })),
         Err(err) => device_tool_err(&err),
     }
@@ -495,22 +356,35 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn tool_run_task(state: &McpState, args: McpRunTaskArgs) -> Value {
-    let Some(session) = lookup_session(state, &args.session_id).await else {
-        return session_not_found(&args.session_id);
-    };
+async fn tool_run_task(session: Arc<SessionBrain>, args: McpRunTaskArgs) -> Value {
     let (sse_tx, mut sse_rx) = mpsc::channel::<SseEvent>(64);
     let goal_for_steer = args.request.task.goal.clone();
     let timeout = args.request.timeout;
     let Some((cancel_tx, task_handle)) = session.try_spawn_task(args.request, sse_tx) else {
         if let Some(mode) = args.steer_mode {
-            return match session.steer_request(
-                SteerRequest {
-                    instruction: goal_for_steer,
-                    mode,
-                },
-                timeout,
-            ) {
+            let req = SteerRequest {
+                instruction: goal_for_steer,
+                mode,
+            };
+            let result = if let Some(managed) = session.managed_session() {
+                // Register the control change in input order, but never wait
+                // for checkpoint fsync on the connection reader.
+                match managed.prepare_steer(req, session.session_id(), timeout) {
+                    Ok(persist) => match tokio::task::spawn_blocking(persist).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            return tool_err(
+                                AtomErrorCode::InternalError,
+                                "control checkpoint failed",
+                            );
+                        }
+                    },
+                    Err(err) => Err(err),
+                }
+            } else {
+                session.steer(req)
+            };
+            return match result {
                 Ok(resp) => tool_ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
                 Err(err) => tool_err(AtomErrorCode::InternalError, &err.to_string()),
             };
@@ -535,38 +409,9 @@ async fn tool_run_task(state: &McpState, args: McpRunTaskArgs) -> Value {
     }))
 }
 
-async fn tool_stop_session(state: &McpState, args: McpSessionIdArgs) -> Value {
-    let Some(session) = lookup_session(state, &args.session_id).await else {
-        return session_not_found(&args.session_id);
-    };
-    match session.stop().await {
-        Ok(()) => tool_ok(json!({
-            "stopped": true,
-            "session_id": session.session_id(),
-            "deploy_mode": session.deploy_mode(),
-        })),
-        Err(err) => device_tool_err(&err),
-    }
-}
-
-async fn tool_delete_session(state: &McpState, args: McpSessionIdArgs) -> Value {
-    let removed = {
-        let mut map = state.sessions.write().await;
-        map.remove(&args.session_id)
-    };
-    let Some(session) = removed else {
-        return session_not_found(&args.session_id);
-    };
-    session.shutdown().await;
-    tool_ok(json!({
-        "deleted": true,
-        "session_id": args.session_id,
-    }))
-}
-
-async fn lookup_session(state: &McpState, id: &str) -> Option<Arc<SessionBrain>> {
-    let map = state.sessions.read().await;
-    map.get(id).cloned()
+fn lookup_session(state: &McpState, id: &str) -> Option<Arc<SessionBrain>> {
+    let map = state.sessions();
+    map.as_ref()?.get(id).map(|s| Arc::clone(&s.brain))
 }
 
 fn session_not_found(id: &str) -> Value {
@@ -615,11 +460,11 @@ fn tool_err(code: AtomErrorCode, message: &str) -> Value {
     })
 }
 
-fn invalid_tool_args(id: Value, tool: &str, err: &serde_json::Error) -> Value {
+fn invalid_tool_args(id: Value, err: &serde_json::Error) -> Value {
     jsonrpc_error(
         id,
         JSONRPC_INVALID_PARAMS,
-        &redact_secrets(&format!("invalid arguments for tool '{tool}': {err}"), &[]),
+        &redact_secrets(&format!("invalid tool arguments: {err}"), &[]),
     )
 }
 

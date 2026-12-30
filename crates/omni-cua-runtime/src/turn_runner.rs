@@ -630,6 +630,7 @@ async fn execute_planned_batch(
     ctx.completion.begin_batch(&atoms);
     let exec_start = Instant::now();
     let (urgent_rx, steer_hub) = steer.split_mut();
+    let cancellation = (ctx.cancel_rx.clone(), ctx.sdk_cancel_rx.clone());
     let exec_result = tokio::select! {
         biased;
         _ = wait_cancelled(ctx.cancel_rx, ctx.sdk_cancel_rx) => {
@@ -656,7 +657,7 @@ async fn execute_planned_batch(
             ctx.completion.interrupted(&atoms);
             return BatchExecOutcome::UrgentSteer;
         }
-        res = ctx.device.execute_atoms(atoms.clone()) => res,
+        res = ctx.dispatch.execute(ctx.device, atoms.clone(), cancellation, || true) => res,
     };
 
     if let Some(reason) = omni_fail_point_return!(

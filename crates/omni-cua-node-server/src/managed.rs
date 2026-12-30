@@ -1,6 +1,7 @@
 //! A single admission record per device. A waiting generation retains its
 //! position across retries. Only an explicit release transfers a goal lease.
 use axum::http::HeaderMap;
+use omni_cua_runtime::session_brain::HostedInput;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -17,6 +18,8 @@ struct Device {
     queue: VecDeque<Ticket>,
     active: Option<(String, watch::Sender<bool>)>,
     busy: usize,
+    direct: Option<Arc<HostedInput>>,
+    releasing: HashMap<String, (usize, bool)>,
     closed: HashSet<String>,
     retired: HashSet<(String, String)>,
     released: HashSet<(String, String)>,
@@ -24,6 +27,7 @@ struct Device {
 }
 #[derive(Default)]
 pub(super) struct Fence {
+    pub direct: Arc<HostedInput>,
     id: String,
     device: Shared,
 }
@@ -38,34 +42,99 @@ impl Drop for Permit {
         }
     }
 }
+// A stop of one hosted session fences all aliases of the same device.
+// A dropped attempt or any overlapping failure requires a fresh retry.
+pub(super) struct Release {
+    device: Shared,
+    id: String,
+    pub confirmed: bool,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Ok(mut d) = self.device.lock()
+            && let Some((pending, failed)) = d.releasing.get_mut(&self.id)
+        {
+            *pending -= 1;
+            *failed |= !self.confirmed;
+            if *pending == 0 && !*failed {
+                d.releasing.remove(&self.id);
+            }
+        }
+    }
+}
+
 impl Devices {
     pub fn attach(&self, device: &str, session: &str) -> Fence {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Fence {
+            direct: Default::default(),
             id: session.into(),
             device: all.entry(device.to_owned()).or_default().clone(),
         }
     }
 }
 pub(super) enum Stop {
-    Legacy(Permit),
+    Legacy(Release),
     Generation(String),
     Retired,
 }
-fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
-    let mut items = headers.get_all(name).iter();
-    let Some(raw) = items.next() else {
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut fields = headers.get_all(name).iter();
+    let value = fields
+        .next()
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| ())?;
+    if fields.next().is_some() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+pub(super) fn sequence(headers: &HeaderMap, key: &str) -> Result<Option<u64>, ()> {
+    let Some(raw) = single(headers, key)? else {
         return Ok(None);
     };
-    let value = raw.to_str().map_err(|_| ())?;
-    if items.next().is_some() || value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit())
+    let id = raw.parse::<u64>().map_err(|_| ())?;
+    if id == 0
+        || headers.contains_key("omni-generation")
+        || headers.contains_key("omni-operation")
+        || (headers.contains_key("omni-direct-retire") && headers.contains_key("omni-direct-input"))
     {
+        return Err(());
+    }
+    Ok(Some(id))
+}
+
+fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let Some(value) = single(headers, name)? else {
+        return Ok(None);
+    };
+    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(());
     }
     Ok(Some(value))
 }
 
 impl Fence {
+    fn releasing(&self, d: &mut Device) -> Release {
+        let (pending, failed) = d.releasing.entry(self.id.clone()).or_default();
+        if *pending == 0 {
+            *failed = false;
+        }
+        *pending += 1;
+        Release {
+            device: self.device.clone(),
+            id: self.id.clone(),
+            confirmed: false,
+        }
+    }
+    fn peer_active(&self, d: &Device) -> bool {
+        d.direct.as_ref().is_some_and(|peer| {
+            !Arc::ptr_eq(peer, &self.direct) && (d.busy != 0 || peer.holds_input())
+        })
+    }
     fn owns(&self, d: &Device) -> bool {
         d.owner.as_ref().is_some_and(|(s, _)| s == &self.id)
     }
@@ -79,6 +148,9 @@ impl Fence {
             || d.released.contains(&key)
         {
             return Err(());
+        }
+        if !d.releasing.is_empty() || d.direct.as_ref().is_some_and(|active| active.holds_input()) {
+            return Ok(false);
         }
         if self.owns(&d) {
             if d.owner.as_ref() != Some(&key) {
@@ -120,11 +192,19 @@ impl Fence {
     }
     pub fn register(&self, h: &HeaderMap) -> Result<Permit, ()> {
         let mut d = self.device.lock().map_err(|_| ())?;
-        if d.closed.contains(&self.id) {
+        if d.closed.contains(&self.id) || !d.releasing.is_empty() {
             return Err(());
         }
         let command = match (field(h, "omni-generation")?, field(h, "omni-operation")?) {
-            (None, None) if d.owner.is_none() && d.queue.is_empty() => None,
+            (None, None)
+                if d.owner.is_none()
+                    && d.queue.is_empty()
+                    && d.busy == 0
+                    && !self.peer_active(&d) =>
+            {
+                d.direct = Some(self.direct.clone());
+                None
+            }
             (Some(g), Some(op)) if d.busy == 0 && self.owns(&d) => {
                 let (active, tx) = d.active.as_ref().ok_or(())?;
                 if active != g || *tx.borrow() {
@@ -151,6 +231,10 @@ impl Fence {
             d.queue.retain(|(s, _, id)| s != &self.id || id != g);
             d.retired.insert((self.id.clone(), g.into()));
         }
+        // A direct retirement cannot revoke a newer managed generation.
+        if h.contains_key("omni-direct-retire") && d.owner.is_some() {
+            return Err(());
+        }
         if self.owns(&d)
             && let Some((active, tx)) = &d.active
         {
@@ -163,14 +247,13 @@ impl Fence {
         if g.is_some() {
             return Ok(Stop::Retired);
         }
-        if d.owner.is_some() {
+        if d.owner.is_some() || self.peer_active(&d) {
             return Err(());
         }
-        d.busy += 1;
-        Ok(Stop::Legacy(Permit {
-            device: self.device.clone(),
-            command: None,
-        }))
+        if d.closed.contains(&self.id) {
+            return Err(());
+        }
+        Ok(Stop::Legacy(self.releasing(&mut d)))
     }
     pub fn stopped(&self, g: &str) -> Result<(), ()> {
         let mut d = self.device.lock().map_err(|_| ())?;
@@ -184,23 +267,29 @@ impl Fence {
         }
         Ok(())
     }
-    pub fn close(&self) -> Option<String> {
-        let mut d = self.device.lock().ok()?;
+    pub fn close(&self) -> (Option<String>, Option<Release>) {
+        let mut d = self.device.lock().unwrap_or_else(|e| e.into_inner());
         d.closed.insert(self.id.clone());
         d.queue.retain(|(s, _, _)| s != &self.id);
-        if !self.owns(&d) {
-            return None;
+        if d.owner.is_none() && !self.peer_active(&d) {
+            return (None, Some(self.releasing(&mut d)));
         }
-        let (g, tx) = d.active.as_ref()?;
-        tx.send_replace(true);
-        Some(g.clone())
+        if self.owns(&d)
+            && let Some((g, tx)) = &d.active
+        {
+            tx.send_replace(true);
+            return (Some(g.clone()), None);
+        }
+        (None, None)
     }
     pub fn detached(&self) {
-        if let Ok(mut d) = self.device.lock()
-            && self.owns(&d)
-        {
-            d.owner = None;
-            d.active = None;
+        if let Ok(mut d) = self.device.lock() {
+            // Permanent retirement covers any earlier overlapping failure.
+            d.releasing.remove(&self.id);
+            if self.owns(&d) {
+                d.owner = None;
+                d.active = None;
+            }
         }
     }
 }

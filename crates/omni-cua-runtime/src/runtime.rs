@@ -139,22 +139,36 @@ impl Session {
     }
     pub fn steer(
         &self,
-        mut req: SteerRequest,
+        req: SteerRequest,
         session_id: &str,
         timeout: Option<u64>,
     ) -> Result<SteerResponse, SteerError> {
+        self.prepare_steer(req, session_id, timeout)?()
+    }
+    pub fn prepare_steer(
+        &self,
+        mut req: SteerRequest,
+        session_id: &str,
+        timeout: Option<u64>,
+    ) -> Result<
+        impl FnOnce() -> Result<SteerResponse, SteerError> + Send + 'static + use<>,
+        SteerError,
+    > {
         let mode = req.mode;
         req.instruction = self.models.clean(&req.instruction);
-        let pending_queue_len = self
+        let persist = self
             .current()
             .ok_or(SteerError::NoActiveTask)?
-            .steer(req, timeout)?;
-        Ok(SteerResponse {
-            accepted: true,
-            session_id: session_id.into(),
-            mode,
-            phase: SessionPhase::Running,
-            pending_queue_len,
+            .prepare_steer(req, timeout)?;
+        let session_id = session_id.to_owned();
+        Ok(move || {
+            Ok(SteerResponse {
+                accepted: true,
+                session_id,
+                mode,
+                phase: SessionPhase::Running,
+                pending_queue_len: persist()?,
+            })
         })
     }
     pub fn begin(

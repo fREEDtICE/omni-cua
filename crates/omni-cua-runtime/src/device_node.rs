@@ -286,14 +286,21 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
 
     async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let _read = self.display_rw.read().await;
+        crate::session_brain::direct::before_device(&batch)?;
         let subscribed = self.subscription.has_subscribed();
-        let result = if subscribed {
-            self.runner
-                .execute_until(&batch, || wait_disconnected(&self.frame_rx))
-                .await
-        } else {
-            self.runner.execute_batch(&batch).await
-        };
+        let result = self
+            .runner
+            .execute_until(&batch, || async {
+                if crate::session_brain::direct::cancelled() {
+                    return;
+                }
+                if subscribed {
+                    wait_disconnected(&self.frame_rx).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            })
+            .await;
         // A synchronous final atom can itself coincide with loss of capture.
         if subscribed && self.frame_rx.has_changed().is_err() {
             self.runner.emergency_stop().await;
@@ -373,7 +380,10 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
     }
 
     async fn shutdown(&self) {
-        self.runner.emergency_stop().await;
+        if self.emergency_stop().await.is_err() {
+            let _ =
+                crate::session_brain::direct::CLEANUP_FAILED.try_with(|failed| failed.set(true));
+        }
         let controller = {
             let mut slot = match self.display_controller.lock() {
                 Ok(g) => g,

@@ -188,11 +188,15 @@ fn mcp_cmd(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         if let Err(err) = serve_mcp_stdio(Arc::new(NativeDesktopDeviceFactory)).await {
             eprintln!("MCP server error: {err}");
             return ExitCode::FAILURE;
         }
         ExitCode::SUCCESS
-    })
+    });
+    // Device cleanup has completed. A blocking stdio operation owned by Tokio
+    // can outlive its cancelled future if the peer keeps the other pipe open.
+    rt.shutdown_timeout(std::time::Duration::from_millis(200));
+    result
 }

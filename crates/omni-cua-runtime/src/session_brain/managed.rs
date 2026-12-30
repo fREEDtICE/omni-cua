@@ -6,6 +6,9 @@ impl SessionBrain {
         self.managed = Some(Arc::new(Session::configured(self.device.clone(), path)?));
         Ok(self)
     }
+    pub(crate) fn managed_session(&self) -> Option<&Session> {
+        self.managed.as_deref()
+    }
     pub fn administration(&self) -> Option<Administration<'_>> {
         self.managed.as_deref().map(Session::admin)
     }
