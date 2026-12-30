@@ -32,6 +32,7 @@ impl Input {
 pub struct HostedInput {
     retired: watch::Sender<u64>,
     confirmed: tokio::sync::RwLock<u64>,
+    submitted: std::sync::atomic::AtomicU64,
     stop: tokio::sync::Mutex<()>,
 }
 
@@ -48,6 +49,8 @@ impl HostedInput {
         if id <= *confirmed || *confirmed != *retired.borrow() {
             return None;
         }
+        self.submitted
+            .fetch_max(id, std::sync::atomic::Ordering::SeqCst);
         let input = Input::Hosted(retired.clone(), id);
         tokio::select! {
             biased;
@@ -56,22 +59,30 @@ impl HostedInput {
         }
     }
 
-    /// Close admission before interrupting. Never repeat physical cleanup
-    /// for a confirmed prefix: it may now belong to a different batch.
+    /// Withdraw all admissions synchronously before unlinking the session.
+    pub fn seal(&self) {
+        self.retired.send_replace(u64::MAX);
+    }
+
+    /// Confirm retirement once. A closed but untouched session must not
+    /// release input held by another session on the same device.
     pub async fn stop(&self, device: &dyn DeviceNode, id: u64) -> Result<(), DeviceNodeError> {
+        self.retired.send_modify(|last| *last = (*last).max(id));
         let _stop = self.stop.lock().await;
-        if id <= *self.confirmed.read().await {
+        let through = *self.retired.borrow();
+        let done = *self.confirmed.read().await;
+        if done >= through {
             return Ok(());
         }
-        let through = id.max(*self.retired.borrow());
-        self.retired.send_replace(through);
         let mut confirmed = if let Ok(idle) = self.confirmed.try_write() {
             idle
         } else {
             device.emergency_stop().await?;
             self.confirmed.write().await
         };
-        device.emergency_stop().await?;
+        if through != u64::MAX || self.submitted.load(std::sync::atomic::Ordering::SeqCst) > done {
+            device.emergency_stop().await?;
+        }
         *confirmed = through;
         Ok(())
     }

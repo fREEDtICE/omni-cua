@@ -148,9 +148,9 @@ where
                 cleanup_flag.store(true, Ordering::SeqCst);
                 map.drain().map(|(_, s)| s).collect()
             };
-            for session in remaining {
-                let _ = session.closed_tx.send(true);
-                session.device.shutdown().await;
+            let cleanup: Vec<_> = remaining.into_iter().map(|s| s.close(false)).collect();
+            for worker in cleanup {
+                let _ = worker.await;
             }
             let _ = drain_done_tx.send(true);
         })
@@ -262,30 +262,49 @@ async fn create_session_handler(
         .into_response()
 }
 
+impl HostedSession {
+    // Seal all entry points before releasing the session map. Cleanup
+    // belongs to the node even if the caller drops the DELETE response.
+    fn close(
+        self: Arc<Self>,
+        shared: bool,
+    ) -> tokio::task::JoinHandle<Result<(), DeviceNodeError>> {
+        self.direct.seal();
+        let active = self.fence.close();
+        self.closed_tx.send_replace(true);
+        tokio::spawn(async move {
+            let direct = self.direct.stop(self.device.as_ref(), u64::MAX).await;
+            let managed = match active {
+                Some(g) => self.device.revoke_managed(&g).await,
+                None => Ok(()),
+            };
+            if !shared {
+                self.device.shutdown().await;
+            }
+            direct.and(managed)?;
+            self.fence.detached();
+            Ok(())
+        })
+    }
+}
+
 async fn delete_session_handler(
     State(state): State<NodeServerState>,
     Path(id): Path<String>,
 ) -> Response {
-    let (hosted, shared) = {
+    let cleanup = {
         let mut map = state.sessions.write().await;
         let Some(hosted) = map.remove(&id) else {
             return not_found_response(&id);
         };
         let shared = map.values().any(|s| Arc::ptr_eq(&s.device, &hosted.device));
-        (hosted, shared)
+        hosted.close(shared)
     };
-    let active = hosted.fence.close();
-    let _ = hosted.closed_tx.send(true);
-    if let Some(g) = active
-        && let Err(err) = hosted.device.revoke_managed(&g).await
-    {
-        // Fail closed: an unconfirmed stop cannot transfer ownership.
-        return device_node_error_response(&err);
+    match cleanup.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return device_node_error_response(&err),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
-    if !shared {
-        hosted.device.shutdown().await;
-    }
-    hosted.fence.detached();
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -450,17 +469,19 @@ async fn execute_atoms_handler(
             _=rx.changed()=>return StatusCode::CONFLICT.into_response(),
             result=hosted.device.execute_managed(g,op,req.atoms)=>result
         }
-    } else if let Some(id) = serial {
+    } else {
         let Some(result) = hosted
             .direct
-            .run(hosted.device.as_ref(), id, req.atoms)
+            .run(
+                hosted.device.as_ref(),
+                serial.unwrap_or(u64::MAX),
+                req.atoms,
+            )
             .await
         else {
             return StatusCode::CONFLICT.into_response();
         };
         result
-    } else {
-        hosted.device.execute_atoms(req.atoms).await
     };
     match result {
         Ok(receipts) => (StatusCode::OK, Json(NodeAtomsResponse { receipts })).into_response(),
