@@ -614,7 +614,7 @@ async fn select_display_handler(
             format!("session '{id}' has an active task; stop it before switching displays"),
         );
     };
-    match session.select_display(&req.display_id).await {
+    match session.select_display_locked(&req.display_id).await {
         Ok(display) => (
             StatusCode::OK,
             Json(serde_json::json!({ "display": display })),

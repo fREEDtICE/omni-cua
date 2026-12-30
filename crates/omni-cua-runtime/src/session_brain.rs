@@ -1,3 +1,4 @@
+mod display;
 mod managed;
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::display_switch::{
@@ -212,26 +213,6 @@ impl SessionBrain {
             biased;
             _=wait_single_cancel(&mut closed_rx)=>Err(Self::session_closed_err()),
             result=self.device.locate_app_display(Some(app_id))=>result,
-        }
-    }
-
-    pub async fn select_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError> {
-        let _slot = if self.managed.is_some() {
-            Some(
-                self.try_acquire_task_slot()
-                    .ok_or_else(|| DeviceNodeError::ScanFailed("display busy".into()))?,
-            )
-        } else {
-            None
-        };
-        if *self.closed_tx.borrow() {
-            return Err(Self::session_closed_err());
-        }
-        let mut closed_rx = self.closed_tx.subscribe();
-        tokio::select! {
-            biased;
-            _ = wait_single_cancel(&mut closed_rx) => Err(Self::session_closed_err()),
-            res = self.device.select_display(display_id) => res,
         }
     }
 
