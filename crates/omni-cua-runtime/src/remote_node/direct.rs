@@ -13,6 +13,25 @@ pub(super) struct Pending {
     pub(super) retired_session: AtomicBool,
 }
 
+impl Pending {
+    // Sequence numbers must not wrap into a previously retired range.
+    fn next_serial(&self) -> Option<u64> {
+        let mut current = self.serial.load(Ordering::SeqCst);
+        loop {
+            let next = current.checked_add(1)?;
+            match self.serial.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
 fn uncertain() -> DeviceNodeError {
     DeviceNodeError::Disconnected {
         code: AtomErrorCode::DeviceDisconnected,
@@ -42,14 +61,10 @@ impl RemoteDeviceNode {
             };
             // Allocate before rechecking admission: a concurrent stop either
             // includes this sequence or prevents it from being dispatched.
-            let Ok(previous) = fence
-                .serial
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
-            else {
+            let Some(serial) = fence.next_serial() else {
                 let _ = tx.send(Err(uncertain()));
                 return;
             };
-            let serial = previous + 1;
             if fence.unknown.load(Ordering::Acquire)
                 || fence.retired_session.load(Ordering::Acquire)
                 || !allowed()
