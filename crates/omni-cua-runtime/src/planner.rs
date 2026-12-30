@@ -12,7 +12,7 @@ Compare original instructions and amendments even if the checklist changes. Use 
 Choose one:
 inspect {queries:[{type:"screenshot"|"foreground_window"} or {type:"accessibility",scope:"active_window"|"focused_element",role?,name?} or {type:"history",task_id,offset?,length?}],operation_id?}. Never infer absence/uniqueness from truncated data. Resolve conflicting readings by setting affected items unknown and inspecting first. Do not merge unrelated windows or times. Never repeat unchanged queries without a new path.
 dispatch_agent {agent:"vision"|"ax"|"hybrid",objective,success_criteria:[string],constraints:[string],context?,evidence_refs?,limits?:{timeout_ms}}. Prefer one capable agent for the full objective. Require actual gesture evidence for gestures. Before sending, paying, submitting or other irreversible operations verify all prerequisites in the checklist and dispatch just that step with irreversible:true and those evidence_refs. A device receipt never proves a business effect. Confirm it with correlated evidence. No screenshot refs to AX. No duplicate writes. Pause dependent work on uncertainty; continue independent work only if authorized and useful.
-report_task_result {status:"completed"|"blocked",summary,reason?,evidence_refs:[string]}. Include all verified refs for completion. Verify raw observations; a receipt, prior answer or agent claim alone is insufficient. Report in the SAME decision as final updates. For blocked explain attempts, gaps and risks with partial results; do not guess or wait for user input. Return the actual answer in summary, in user language, without internal IDs. For subgoals include all prior results, recheck impacted conditions, honor explicit replacements. Never perform an already confirmed action again. On dispatch/report, effects:[{operation_id,state:"confirmed"|"not_applied",evidence_refs}] may cite new correlated business evidence only. Never assert success before verification."#;
+report_task_result {status:"completed"|"blocked",summary,reason?,evidence_refs?:[string]}. A completed report may omit the entire evidence_refs field only when every checklist item is verified with delivered, current evidence; its shown verified refs are then aggregated. Never pass null or an empty list to mean omission. Blocked requires reason and observed evidence_refs, or [] only when no evidence was delivered. Include all verified refs when explicit. Verify raw observations; a receipt, prior answer or agent claim alone is insufficient. Report in the SAME decision as final updates. For blocked explain attempts, gaps and risks with partial results; do not guess or wait for user input. Return the actual answer in summary, in user language, without internal IDs. For subgoals include all prior results, recheck impacted conditions, honor explicit replacements. Never perform an already confirmed action again. On dispatch/report, effects:[{operation_id,state:"confirmed"|"not_applied",evidence_refs}] may cite new correlated business evidence only. Never assert success before verification."#;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,15 +97,31 @@ pub(crate) enum ResultStatus {
     Blocked,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Report {
     pub status: ResultStatus,
     pub summary: String,
     pub reason: Option<String>,
     pub evidence_refs: Vec<String>,
-    #[serde(default)]
     pub effects: Vec<Effect>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportInput {
+    status: ResultStatus,
+    summary: String,
+    reason: Option<String>,
+    #[serde(default, deserialize_with = "report_evidence_refs")]
+    evidence_refs: Option<Option<Vec<String>>>,
+    #[serde(default)]
+    effects: Vec<Effect>,
+}
+
+fn report_evidence_refs<'de, D>(deserializer: D) -> Result<Option<Option<Vec<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Vec<String>>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -302,14 +318,34 @@ impl Checklist {
                 Tool::Dispatch(d)
             }
             "report_task_result" => {
-                let r: Report = serde_json::from_value(p.arguments).map_err(error)?;
-                if r.summary.trim().is_empty()
-                    || r.evidence_refs.is_empty()
-                        && (r.status == ResultStatus::Completed || !delivered.is_empty())
-                    || !refs_valid(&r.evidence_refs, delivered)
-                {
+                let input: ReportInput = serde_json::from_value(p.arguments).map_err(error)?;
+                if input.summary.trim().is_empty() {
                     return Err("invalid summary or report evidence_refs".into());
                 }
+                let evidence_refs = match input.evidence_refs {
+                    None if input.status == ResultStatus::Completed => {
+                        completed_refs(&self.items, delivered)?
+                    }
+                    None | Some(None) => {
+                        return Err("invalid summary or report evidence_refs".into());
+                    }
+                    Some(Some(refs)) => {
+                        if refs.is_empty()
+                            && (input.status == ResultStatus::Completed || !delivered.is_empty())
+                            || !refs_valid(&refs, delivered)
+                        {
+                            return Err("invalid summary or report evidence_refs".into());
+                        }
+                        refs
+                    }
+                };
+                let r = Report {
+                    status: input.status,
+                    summary: input.summary,
+                    reason: input.reason,
+                    evidence_refs,
+                    effects: input.effects,
+                };
                 match r.status {
                     ResultStatus::Blocked
                         if r.reason.as_deref().is_none_or(|s| s.trim().is_empty()) =>
@@ -339,6 +375,27 @@ impl Checklist {
     }
 }
 
+fn completed_refs(
+    items: &BTreeMap<u32, Criterion>,
+    delivered: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut refs = Vec::new();
+    for item in items.values() {
+        if item.status != Status::Verified
+            || item.evidence_refs.is_empty()
+            || !refs_valid(&item.evidence_refs, delivered)
+        {
+            return Err("not all criteria verified and covered".into());
+        }
+        for reference in &item.evidence_refs {
+            if !refs.contains(reference) {
+                refs.push(reference.clone());
+            }
+        }
+    }
+    Ok(refs)
+}
+
 fn check_item(c: &Criterion, refs: &BTreeSet<String>, field: &str) -> Result<(), String> {
     if c.id == 0 || c.description.trim().is_empty() {
         return Err(format!("{field} invalid id or description"));
@@ -366,6 +423,9 @@ mod tests {
             .unwrap()
             .extend(change.as_object().unwrap().clone());
         list.decide(&call.to_string(), &known())
+    }
+    fn report_call(arguments: Value) -> String {
+        json!({"progress":"核验","tool":"report_task_result","arguments":arguments}).to_string()
     }
     fn initial() -> Checklist {
         let mut c = Checklist::default();
@@ -413,6 +473,12 @@ mod tests {
             restored.decide(&update.to_string(), &known()).unwrap();
             assert!(restored.decide(&example.to_string(), &known()).is_err());
         }
+    }
+
+    #[test]
+    fn system_prompt_states_completed_report_evidence_omission_rules() {
+        assert!(SYSTEM.contains("may omit the entire evidence_refs field"));
+        assert!(SYSTEM.contains("Never pass null or an empty list"));
     }
 
     #[test]
@@ -467,6 +533,101 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn completed_report_may_omit_evidence_only_with_complete_verified_checklist() {
+        let mut list = initial();
+        let update = json!({"progress":"核验","criteria_updates":[
+            {"id":1,"status":"verified","evidence_refs":["ax_2"]},
+            {"id":2,"status":"verified","evidence_refs":["frame_1","ax_2"]}
+        ],"tool":"report_task_result","arguments":{"status":"completed","summary":"done"}});
+        let Tool::Report(report) = list.decide(&update.to_string(), &known()).unwrap().tool else {
+            panic!("expected report");
+        };
+        assert_eq!(report.evidence_refs, ["ax_2", "frame_1"]);
+
+        let explicit = report_call(json!({
+            "status":"completed",
+            "summary":"done",
+            "evidence_refs":["frame_1","ax_2"]
+        }));
+        let Tool::Report(report) = list.decide(&explicit, &known()).unwrap().tool else {
+            panic!("expected report");
+        };
+        assert_eq!(report.evidence_refs, ["frame_1", "ax_2"]);
+    }
+
+    #[test]
+    fn report_rejects_explicit_empty_null_missing_forged_and_unverified_evidence() {
+        let mut list = initial();
+        propose(
+            &mut list,
+            json!({"criteria_updates":[
+                {"id":1,"status":"verified","evidence_refs":["ax_2"]},
+                {"id":2,"status":"verified","evidence_refs":["frame_1"]}
+            ]}),
+        )
+        .unwrap();
+        let before = json!(list);
+        for arguments in [
+            json!({"status":"completed","summary":"done","evidence_refs":[]}),
+            json!({"status":"completed","summary":"done","evidence_refs":null}),
+            json!({"status":"completed","summary":"done","evidence_refs":["ax_2"]}),
+            json!({"status":"completed","summary":"done","evidence_refs":["ax_2","frame_1","missing"]}),
+            json!({"status":"blocked","summary":"blocked","reason":"gap","evidence_refs":[]}),
+            json!({"status":"blocked","summary":"blocked","reason":"gap"}),
+            json!({"status":"blocked","summary":"blocked","reason":"gap","evidence_refs":null}),
+        ] {
+            assert!(list.decide(&report_call(arguments), &known()).is_err());
+            assert_eq!(json!(list), before);
+        }
+        let Tool::Report(report) = list
+            .decide(
+                &report_call(json!({"status":"completed","summary":"done"})),
+                &known(),
+            )
+            .unwrap()
+            .tool
+        else {
+            panic!("expected report");
+        };
+        assert_eq!(report.evidence_refs, ["ax_2", "frame_1"]);
+
+        let mut unknown = initial();
+        assert!(
+            unknown
+                .decide(
+                    &report_call(json!({"status":"completed","summary":"done"})),
+                    &known()
+                )
+                .is_err()
+        );
+        assert!(
+            unknown
+                .decide(
+                    &report_call(json!({
+                        "status":"completed",
+                        "summary":"done",
+                        "evidence_refs":["frame_1"]
+                    })),
+                    &known()
+                )
+                .is_err()
+        );
+        assert_eq!(json!(unknown), json!(initial()));
+        list.expire(&BTreeSet::new());
+        assert!(
+            list.decide(
+                &report_call(json!({"status":"completed","summary":"done"})),
+                &known()
+            )
+            .is_err()
+        );
+        let blocked_empty = report_call(
+            json!({"status":"blocked","summary":"blocked","reason":"gap","evidence_refs":[]}),
+        );
+        assert!(initial().decide(&blocked_empty, &BTreeSet::new()).is_ok());
     }
 
     #[test]
