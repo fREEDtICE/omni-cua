@@ -3,6 +3,7 @@
 //! Hosts any `DeviceFactory` (defaulting to `NativeDesktopDeviceFactory`) behind the canonical
 //! `/node/v1` HTTP + SSE boundary consumed by `omni_cua_runtime::RemoteDeviceNode`.
 
+mod direct;
 mod managed;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -45,6 +46,7 @@ pub fn health_payload() -> serde_json::Value {
 }
 
 struct HostedSession {
+    direct: direct::Direct,
     fence: managed::Fence,
     device: Arc<dyn DeviceNode>,
     closed_tx: watch::Sender<bool>,
@@ -217,6 +219,7 @@ async fn create_session_handler(
     let node_session_id = format!("node_{id_num:06}");
     let (closed_tx, _closed_rx) = watch::channel(false);
     let hosted = Arc::new(HostedSession {
+        direct: Default::default(),
         fence: state.devices.attach(&device.device_key(), &node_session_id),
         device: Arc::clone(&device),
         closed_tx,
@@ -430,6 +433,9 @@ async fn execute_atoms_handler(
         };
         return node_error_response(StatusCode::BAD_REQUEST, kind, code, msg.to_string());
     }
+    let Ok(serial) = direct::sequence(&headers, "omni-direct-input") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Ok(mut permit) = hosted.fence.register(&headers) else {
         return StatusCode::CONFLICT.into_response();
     };
@@ -445,6 +451,15 @@ async fn execute_atoms_handler(
             _=rx.changed()=>return StatusCode::CONFLICT.into_response(),
             result=hosted.device.execute_managed(g,op,req.atoms)=>result
         }
+    } else if let Some(id) = serial {
+        let Some(result) = hosted
+            .direct
+            .run(hosted.device.as_ref(), id, req.atoms)
+            .await
+        else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        result
     } else {
         hosted.device.execute_atoms(req.atoms).await
     };
@@ -462,6 +477,9 @@ async fn emergency_stop_handler(
     let Some(hosted) = lookup_session(&state, &id).await else {
         return not_found_response(&id);
     };
+    let Ok(retire) = direct::sequence(&headers, "omni-direct-retire") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let result = match hosted.fence.revoke(&headers) {
         Ok(managed::Stop::Generation(g)) => {
             let result = hosted.device.revoke_managed(&g).await;
@@ -470,7 +488,19 @@ async fn emergency_stop_handler(
             }
             result
         }
-        Ok(managed::Stop::Legacy(_permit)) => hosted.device.emergency_stop().await,
+        Ok(managed::Stop::Legacy(_permit)) => {
+            if let Some(id) = retire {
+                return match hosted.direct.stop(hosted.device.as_ref(), id).await {
+                    Ok(()) => (
+                        [("omni-direct-retired", id.to_string())],
+                        Json(serde_json::json!({"stopped":true})),
+                    )
+                        .into_response(),
+                    Err(err) => device_node_error_response(&err),
+                };
+            }
+            hosted.device.emergency_stop().await
+        }
         Ok(managed::Stop::Retired) => Ok(()),
         Err(()) => return StatusCode::BAD_REQUEST.into_response(),
     };

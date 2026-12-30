@@ -22,6 +22,8 @@ tokio::task_local! {
     // Bind to the device call rather than the constructor. Factories and
     // transparent adapters have the same release contract as direct URLs.
     static INPUT: Input;
+    // Never close a peer alias or turn an ordinary emergency stop into DELETE.
+    pub(crate) static DELETING: bool;
 }
 
 pub(crate) fn mcp_input() -> bool {

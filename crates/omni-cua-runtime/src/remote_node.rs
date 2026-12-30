@@ -181,6 +181,7 @@ impl Drop for RemoteDeviceNode {
         // Best-effort remote session release if dropped on cancellation/early-return without
         // explicit `shutdown().await`, preventing orphaned remote capture streams.
         if !self.shutdown_done.swap(true, Ordering::SeqCst)
+            && !self.direct.retired_session.load(Ordering::Acquire)
             && let Some(handle) = tokio::runtime::Handle::try_current()
                 .ok()
                 .or_else(|| self.runtime_handle.clone())
@@ -326,31 +327,7 @@ impl RemoteDeviceNode {
     }
 
     async fn send_stop(&self, generation: Option<&str>) -> Result<(), DeviceNodeError> {
-        let mut req = self.client.post(self.session_url("/stop"));
-        if let Some(generation) = generation {
-            req = req.header("omni-generation", generation);
-        }
-        let resp = req
-            .timeout(STOP_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| disconnected_err("emergency_stop", &err))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
-        }
-        let ack = resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|err| disconnected_err("emergency_stop acknowledgment", &err))?;
-        if ack["stopped"] != true {
-            return Err(DeviceNodeError::Disconnected {
-                code: AtomErrorCode::DeviceDisconnected,
-                message: "remote emergency_stop was not acknowledged".into(),
-            });
-        }
-        Ok(())
+        self.request_stop(generation, None).await.map(|_| ())
     }
 
     fn abort_frame_pumps(&self) {
@@ -605,6 +582,9 @@ impl DeviceNode for RemoteDeviceNode {
                 Err(poisoned) => poisoned.into_inner(),
             };
             *reader_guard = None;
+        }
+        if self.direct.retired_session.load(Ordering::Acquire) {
+            return;
         }
         let _ = self
             .client

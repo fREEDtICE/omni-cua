@@ -1,0 +1,170 @@
+use super::*;
+use tokio::io::AsyncReadExt;
+
+#[tokio::test]
+async fn node_refuses_a_batch_delivered_after_its_stop() {
+    let driver = Arc::new(TrackingDriver::default());
+    let (device, _slot) = LocalDeviceNode::new(Arc::new(StaticScanner::default()), driver.clone());
+    let (url, server) = spawn_router(build_node_router(Arc::new(FixedDeviceFactory {
+        device: Arc::new(device),
+    })))
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let api = format!("{url}/node/v1/sessions");
+    let created: Value = client
+        .post(&api)
+        .json(&local())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let endpoint = format!("{api}/{}", created["node_session_id"].as_str().unwrap());
+    let stop = client
+        .post(format!("{endpoint}/stop"))
+        .header("omni-direct-retire", "3")
+        .send()
+        .await
+        .unwrap();
+    assert!(stop.status().is_success());
+    let send = |id| {
+        client
+            .post(format!("{endpoint}/atoms"))
+            .header("omni-direct-input", id)
+            .json(&json!({"atoms":[{"op":"key_down","key":"shift"}]}))
+    };
+    for id in ["1", "3"] {
+        let rejected = send(id).send().await.unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::CONFLICT);
+        assert!(driver.log.lock().unwrap().is_empty());
+    }
+    assert_eq!(stop.headers()["omni-direct-retired"], "3");
+    assert!(send("4").send().await.unwrap().status().is_success());
+    assert_eq!(driver.log.lock().unwrap().len(), 1);
+    client
+        .post(format!("{endpoint}/stop"))
+        .header("omni-direct-retire", "4")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(matches!(
+        driver.log.lock().unwrap().last(),
+        Some(AtomOp::KeyUp { .. })
+    ));
+    server.abort();
+}
+
+// Deliberately close the first /atoms connection before any HTTP headers.
+// The device must confirm the exact retirement, not merely a generic stop.
+#[tokio::test]
+async fn unconfirmed_remote_write_can_recover_after_verified_retirement() {
+    for legacy in [false, true] {
+        recover_after_loss(legacy).await;
+    }
+}
+
+async fn recover_after_loss(legacy: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let proof = Arc::new(AtomicBool::new(false));
+    let enabled = proof.clone();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let calls = writes.clone();
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let closes = deletes.clone();
+    let node = tokio::spawn(async move {
+        let mut serial = 0;
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            let mut headers = HashMap::new();
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+                }
+            }
+            let size = headers
+                .get("content-length")
+                .map_or(0, |n| n.parse::<usize>().unwrap());
+            stream.read_exact(&mut vec![0; size]).await.unwrap();
+            let route = request.split_whitespace().nth(1).unwrap();
+            let mut extra = String::new();
+            let body = if request.starts_with("DELETE ") {
+                let id = route.rsplit('/').next().unwrap();
+                if id == "1" {
+                    closes.fetch_add(1, Ordering::SeqCst);
+                }
+                json!({"deleted":true,"node_session_id":id})
+            } else if route.ends_with("/sessions") {
+                serial += 1;
+                json!({"node_session_id":serial.to_string()})
+            } else if route.ends_with("/atoms") {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    continue;
+                }
+                json!({"receipts":[]})
+            } else {
+                assert!(route.ends_with("/stop"));
+                if !legacy && let Some(id) = headers.get("omni-direct-retire") {
+                    let ack = if enabled.load(Ordering::SeqCst) {
+                        id.as_str()
+                    } else {
+                        "99"
+                    };
+                    extra = format!("omni-direct-retired: {ack}\r\n");
+                }
+                json!({"stopped":true})
+            }
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let (mut tx, mut rx, server) = connect(GuardedLocalFactory::default());
+    let args = json!({"remote_node_url":url});
+    let a = create(&mut tx, &mut rx, args.clone()).await;
+    let b = create(&mut tx, &mut rx, args).await;
+    let atoms = |sid: &str| json!({"session_id":sid,"atoms":[{"op":"sleep","ms":1}]});
+    send_rpc(&mut tx, &call(2, "execute_atoms", atoms(&a))).await;
+    assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], true);
+    send_rpc(&mut tx, &call(3, "execute_atoms", atoms(&b))).await;
+    assert_eq!(recv_rpc(&mut rx).await["error"]["code"], -32000);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(deletes.load(Ordering::SeqCst), 0);
+    proof.store(true, Ordering::SeqCst);
+    if !legacy {
+        send_rpc(&mut tx, &call(6, "stop_session", json!({"session_id":a}))).await;
+        assert_eq!(
+            recv_rpc(&mut rx).await["result"]["structuredContent"]["stopped"],
+            true
+        );
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+    }
+    send_rpc(&mut tx, &call(4, "delete_session", json!({"session_id":a}))).await;
+    assert_eq!(
+        recv_rpc(&mut rx).await["result"]["structuredContent"]["deleted"],
+        true
+    );
+    send_rpc(&mut tx, &call(5, "execute_atoms", atoms(&b))).await;
+    assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], false);
+    assert_eq!(writes.load(Ordering::SeqCst), 2);
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    drop(tx);
+    server.await.unwrap().unwrap();
+    node.abort();
+}

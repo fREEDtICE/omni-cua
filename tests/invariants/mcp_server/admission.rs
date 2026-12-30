@@ -922,3 +922,4 @@ async fn synchronous_dispatch_cannot_delay_release_or_continue_after_stop() {
 }
 
 mod late;
+mod retirement;

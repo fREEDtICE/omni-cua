@@ -17,6 +17,10 @@ async fn delayed_remote(factory: bool) {
     let gate = resume.clone();
     let held = Arc::new(AtomicBool::new(false));
     let (down, up) = (held.clone(), held.clone());
+    let flushed = Arc::new(Notify::new());
+    let released = flushed.clone();
+    let reply = Arc::new(Notify::new());
+    let headers = reply.clone();
     let stopping = Arc::new(Notify::new());
     let stopped = stopping.clone();
     let app = Router::new()
@@ -35,12 +39,14 @@ async fn delayed_remote(factory: bool) {
         .route(
             "/node/v1/sessions/s/atoms",
             post(move |Json(body): Json<Value>| {
+                let headers = headers.clone();
                 let (started, gate, down) = (started.clone(), gate.clone(), down.clone());
                 async move {
                     assert_eq!(body["atoms"][0]["op"], "key_down");
                     started.notify_one();
                     gate.acquire().await.unwrap().forget();
                     down.store(true, Ordering::SeqCst);
+                    headers.notified().await;
                     Json(json!({"receipts":[]}))
                 }
             }),
@@ -49,8 +55,11 @@ async fn delayed_remote(factory: bool) {
             "/node/v1/sessions/s/stop",
             post(move || {
                 let (up, stopped) = (up.clone(), stopped.clone());
+                let released = released.clone();
                 async move {
-                    up.store(false, Ordering::SeqCst);
+                    if up.swap(false, Ordering::SeqCst) {
+                        released.notify_one();
+                    }
                     stopped.notify_one();
                     Json(json!({"stopped":true}))
                 }
@@ -101,6 +110,12 @@ async fn delayed_remote(factory: bool) {
     })
     .await;
     resume.add_permits(1);
+    // An older node may press after the first stop and stall before
+    // returning any response. Cleanup must not depend on those headers.
+    timeout(Duration::from_millis(250), flushed.notified())
+        .await
+        .unwrap();
+    reply.notify_one();
     while replies.len() < 2 {
         replies.push(recv_rpc(&mut rx).await);
     }

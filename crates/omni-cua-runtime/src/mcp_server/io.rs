@@ -259,7 +259,10 @@ fn revoke(
             // watch mutation: a worker could acknowledge the old version.
             let ack = async move {
                 let worker = tokio::spawn(async move {
-                    device.stop().await.map_err(|err| device_tool_err(&err))
+                    crate::session_brain::direct::DELETING
+                        .scope(delete && direct, device.stop())
+                        .await
+                        .map_err(|err| device_tool_err(&err))
                 });
                 worker.await.unwrap_or_else(|_| {
                     Err(tool_err(
