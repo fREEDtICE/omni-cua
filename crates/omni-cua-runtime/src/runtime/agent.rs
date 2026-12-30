@@ -97,13 +97,13 @@ impl Driver<'_> {
                 Err(diagnostic)=>{
                     let reason=diagnostic.message();
                     self.trace.mark(json!({"event":"assignment_error","reason":reason,"diagnostic":diagnostic}));
+                    if diagnostic.stage == "runtime" && diagnostic.expected == "action limit reached" {
+                        return Err(diagnostic.expected);
+                    }
                     json!({"status":"blocked","reason":reason,"diagnostic":diagnostic,"stop_reason":"interrupted"})
                 }
             }
         };
-        if report["reason"] == "action limit reached" {
-            return Err("action limit reached");
-        }
         let generation = self.generation.clone();
         self.revoke().await?;
         if new && assignment.calls == 0 {
