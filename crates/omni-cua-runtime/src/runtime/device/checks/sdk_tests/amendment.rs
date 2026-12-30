@@ -426,4 +426,41 @@ mod cases {
         assert!(ctx["records"].to_string().contains("字号已查"));
         f.cancel(stream, tx).await;
     }
+
+    #[tokio::test]
+    async fn revoked_amended_assignment_never_reaches_the_vision_model() {
+        for check in [3, 5, 7, 8] {
+            let mut f = Fixture::with_node(TestNode::for_role("vision")).await;
+            *lock(&f.node.value) = "AX_PRIVATE_16".into();
+            let stream = f.start();
+            let (_, tx) = f.next("planner").await;
+            tx.send(json!({"progress":"查看字号","criteria":[{"id":1,"description":"字号"}],
+                "tool":"inspect","arguments":{"queries":[{"type":"accessibility","scope":"active_window","role":"textbox","name":"字号"}]}}).to_string()).unwrap();
+            let (first, _hold) = f.next("planner").await;
+            assert_eq!(
+                first["tool_result"][0]["tree"]["nodes"][0]["value"],
+                "AX_PRIVATE_16"
+            );
+            let req =
+                serde_json::from_value(json!({"mode":"steer_amend","instruction":"核对字号"}))
+                    .unwrap();
+            assert!(f.brain.steer(req).unwrap().accepted);
+            let (ctx, tx) = f.next("planner").await;
+            assert!(ctx["records"].to_string().contains("AX_PRIVATE_16"));
+            f.node.advance_frame();
+            f.node.sharing.revoke_at.store(check, Ordering::Release);
+            tx.send(json!({"progress":"核对","tool":"dispatch_agent",
+                "arguments":{"agent":"vision","objective":"核对 AX_PRIVATE_16","success_criteria":["核对"],"constraints":[]}}).to_string()).unwrap();
+            let (next, tx) = f.next("planner").await;
+            assert!(f.node.sharing.withdrawn.load(Ordering::Acquire));
+            assert!(
+                !next.to_string().contains("AX_PRIVATE_16"),
+                "leaked at check {check}"
+            );
+            assert!(next.get("assignment").is_none());
+            assert_eq!(next["task"]["revision"], 2);
+            assert_eq!(f.node.writes.load(Ordering::SeqCst), 0);
+            f.cancel(stream, tx).await;
+        }
+    }
 }
