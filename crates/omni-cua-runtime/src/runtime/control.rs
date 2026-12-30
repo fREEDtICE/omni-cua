@@ -175,7 +175,12 @@ impl Control {
             run.stop();
         }
     }
-    pub fn steer(&self, req: SteerRequest, timeout: Option<u64>) -> Result<usize, SteerError> {
+    pub fn prepare_steer(
+        &self,
+        req: SteerRequest,
+        timeout: Option<u64>,
+    ) -> Result<impl FnOnce() -> Result<usize, SteerError> + Send + 'static + use<>, SteerError>
+    {
         let text = req.instruction.trim().to_string();
         if text.is_empty() {
             return Err(SteerError::EmptyInstruction);
@@ -207,17 +212,20 @@ impl Control {
             }
             (r.state.queue.len(), r.checkpoint())
         };
-        // The store serializes writers and rejects stale versions. In particular
-        // a slow steer cannot resurrect a finished or reset run.
-        if checkpoint.save().is_err() {
-            let mut r = self.lock();
-            if r.open() {
-                r.failure = Some("cannot persist control");
-                r.stop()
+        let control = self.clone();
+        Ok(move || {
+            // The store serializes writers and rejects stale versions. In particular
+            // a slow steer cannot resurrect a finished or reset run.
+            if checkpoint.save().is_err() {
+                let mut r = control.lock();
+                if r.open() {
+                    r.failure = Some("cannot persist control");
+                    r.stop()
+                }
+                return Err(SteerError::NoActiveTask);
             }
-            return Err(SteerError::NoActiveTask);
-        }
-        Ok(count)
+            Ok(count)
+        })
     }
     pub async fn save(&self) -> Result<(), &'static str> {
         let cp = self.lock().checkpoint();
@@ -390,15 +398,17 @@ mod tests {
         Control::new(store, "device".into(), &req, vec![], None, false)
     }
     fn steer(c: &Control, mode: SteerMode, s: &str) {
-        c.steer(
+        c.prepare_steer(
             SteerRequest {
                 mode,
                 instruction: s.to_owned(),
             },
             None,
         )
+        .unwrap()()
         .unwrap();
     }
+    mod persistence;
     fn operation(name: &str) -> Operation {
         Operation {
             operation_id: id(),

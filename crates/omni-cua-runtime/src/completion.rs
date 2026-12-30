@@ -353,13 +353,14 @@ pub(crate) async fn readback(
         Some(ClipboardTarget::Required { expected, .. }) => expected,
     };
     let (urgent, hub) = steer.split_mut();
+    let cancellation = (ctx.cancel_rx.clone(), ctx.sdk_cancel_rx.clone());
     let read = tokio::select! {
         biased;
         _ = wait_cancelled(ctx.cancel_rx,ctx.sdk_cancel_rx) => return Err("verification cancelled"),
         _ = wait_disconnected(frame_rx) => return Err("device video frame stream closed"),
         _ = tokio::time::sleep_until(ctx.deadline) => return Err("verification timed out"),
         _ = wait_urgent_steer(urgent,hub) => return Err("goal changed during verification"),
-        result = ctx.device.execute_atoms(vec![AtomOp::ClipboardGet]) => result,
+        result = ctx.dispatch.execute(ctx.device, vec![AtomOp::ClipboardGet], cancellation, || true) => result,
     };
     let receipts = read.map_err(|_| "clipboard readback unavailable")?;
     if valid_receipts(&[AtomOp::ClipboardGet], &receipts)

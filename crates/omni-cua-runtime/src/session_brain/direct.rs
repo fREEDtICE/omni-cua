@@ -1,0 +1,346 @@
+use super::*;
+
+type Cancellation = (watch::Receiver<bool>, watch::Receiver<bool>);
+
+type Check = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Clone)]
+struct Input {
+    cancel: Option<Cancellation>,
+    check: Option<Check>,
+}
+
+impl Input {
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|(a, b)| {
+            *a.borrow() || *b.borrow() || self.check.as_ref().is_some_and(|check| !check())
+        })
+    }
+}
+
+tokio::task_local! {
+    // Bind to the device call rather than the constructor. Factories and
+    // transparent adapters have the same release contract as direct URLs.
+    static INPUT: Input;
+}
+
+pub(crate) fn mcp_input() -> bool {
+    INPUT
+        .try_with(|input| input.check.is_some())
+        .unwrap_or(false)
+}
+
+pub(crate) fn cancelled() -> bool {
+    INPUT.try_with(Input::cancelled).unwrap_or(false)
+}
+
+// A background HTTP sender checks both the originating session and the
+// current device scope when it actually acquires the right to send.
+pub(crate) fn remote_admission() -> impl FnOnce() -> bool + use<> {
+    let scope = INPUT.try_with(Clone::clone).ok();
+    move || scope.is_some_and(|input| input.check.is_some() && !input.cancelled())
+}
+
+#[derive(Default)]
+pub(crate) struct Dispatch {
+    poll: tokio::sync::Mutex<()>,
+    release: Mutex<Release>,
+    input_allowed: Option<Check>,
+}
+
+#[derive(Default)]
+struct Release {
+    pending: usize,
+    failed: bool,
+}
+
+// A cancelled cleanup is unconfirmed too. An overlapping success cannot
+// erase a failure that occurred during that attempt.
+struct Attempt<'a> {
+    dispatch: &'a Dispatch,
+    confirmed: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        let mut release = self
+            .dispatch
+            .release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        release.pending -= 1;
+        release.failed |= !self.confirmed;
+    }
+}
+
+impl Dispatch {
+    fn input(&self, cancel: Option<Cancellation>) -> Input {
+        Input {
+            cancel,
+            check: self.input_allowed.clone(),
+        }
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        device: &dyn DeviceNode,
+        batch: Vec<AtomOp>,
+        cancel: Cancellation,
+        current: impl Fn() -> bool,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        // Revalidate on every wake and inside the local atom loop. A
+        // pending device future may not have submitted its first input yet.
+        let mut started = false;
+        let mut work = device.execute_atoms(batch);
+        let result = INPUT
+            .scope(
+                self.input(Some(cancel)),
+                std::future::poll_fn(|cx| {
+                    let Ok(_poll) = self.poll.try_lock() else {
+                        return std::task::Poll::Ready(Err(
+                            ActionExecError::EmergencyStopped.into()
+                        ));
+                    };
+                    if !current() || cancelled() {
+                        return std::task::Poll::Ready(Err(
+                            ActionExecError::EmergencyStopped.into()
+                        ));
+                    }
+                    started = true;
+                    work.as_mut().poll(cx)
+                }),
+            )
+            .await;
+        // A cancelled batch may already be holding input. Register its
+        // release before dropping the device future. A peer becoming clean
+        // can never discharge this batch's obligation.
+        let release = (started && result.is_err() && self.input_allowed.is_some())
+            .then(|| self.begin_release());
+        drop(work);
+        if let Some(attempt) = release {
+            let _ = self.confirm(device, attempt).await;
+        }
+        result
+    }
+
+    fn begin_release(&self) -> Attempt<'_> {
+        {
+            let mut release = self.release.lock().unwrap_or_else(|e| e.into_inner());
+            if release.pending == 0 {
+                release.failed = false;
+            }
+            release.pending += 1;
+        }
+        Attempt {
+            dispatch: self,
+            confirmed: false,
+        }
+    }
+
+    pub(crate) async fn stop(&self, device: &dyn DeviceNode) -> Result<(), DeviceNodeError> {
+        self.confirm(device, self.begin_release()).await
+    }
+
+    async fn confirm(
+        &self,
+        device: &dyn DeviceNode,
+        mut attempt: Attempt<'_>,
+    ) -> Result<(), DeviceNodeError> {
+        let result = INPUT.scope(self.input(None), self.interrupt(device)).await;
+        attempt.confirmed = result.is_ok();
+        result
+    }
+
+    async fn interrupt(&self, device: &dyn DeviceNode) -> Result<(), DeviceNodeError> {
+        // Never wait for an in-progress poll before interrupting it. A
+        // synchronous batch may hold keys and run many atoms in one poll.
+        if let Ok(_idle) = self.poll.try_lock() {
+            return device.emergency_stop().await;
+        }
+        let interrupted = device.emergency_stop().await;
+        // An adapter may already have entered its own synchronous dispatch.
+        // Drain that poll and flush any late down intent before acknowledging.
+        let _drained = self.poll.lock().await;
+        device.emergency_stop().await?;
+        interrupted
+    }
+}
+
+impl SessionBrain {
+    pub(crate) fn check_input_with(&mut self, check: impl Fn() -> bool + Send + Sync + 'static) {
+        self.dispatch.input_allowed = Some(Arc::new(check));
+    }
+
+    pub(crate) fn input_unconfirmed(&self) -> bool {
+        let release = self
+            .dispatch
+            .release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        release.failed || release.pending != 0
+    }
+
+    pub(crate) async fn execute_admitted(
+        &self,
+        batch: Vec<AtomOp>,
+        current: impl Fn() -> bool,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        if *self.closed_tx.borrow() {
+            return Err(Self::session_closed_err());
+        }
+        if self.managed.is_some() {
+            return Err(DeviceNodeError::ScanFailed(
+                "direct input disabled for managed sessions".into(),
+            ));
+        }
+        // Direct HTTP, CLI and MCP writes share the same slot as managed tasks.
+        // The managed loop already owns the slot and calls DeviceNode directly.
+        let _slot = self.try_acquire_task_slot().ok_or_else(|| {
+            DeviceNodeError::ActionFailed(ActionExecError::Driver {
+                code: AtomErrorCode::Cancelled,
+                message: "session already has active input".to_string(),
+            })
+        })?;
+        let (_tx, mut cancel_rx) = self.create_cancel_channel();
+        let _cancel_guard = ActiveCancelGuard {
+            slot: &self.active_cancels,
+        };
+        let mut closed_rx = self.closed_tx.subscribe();
+        let dispatch = self.dispatch.execute(
+            self.device.as_ref(),
+            batch,
+            (cancel_rx.clone(), closed_rx.clone()),
+            current,
+        );
+        tokio::select! {
+            biased;
+            _ = crate::frame_wait::wait_cancelled(&mut cancel_rx, &mut closed_rx) => Err(ActionExecError::EmergencyStopped.into()),
+            res = dispatch => res,
+        }
+    }
+
+    pub(super) async fn stop_direct_input(&self) -> Result<(), DeviceNodeError> {
+        self.dispatch.stop(self.device.as_ref()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use futures_util::FutureExt;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn dropped_remote_dispatch_never_starts_a_queued_request() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let writes = hits.clone();
+        let app = Router::new()
+            .route(
+                "/node/v1/sessions",
+                post(|| async { Json(json!({"node_session_id":"s"})) }),
+            )
+            .route(
+                "/node/v1/sessions/s/atoms",
+                post(move || {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    async { Json(json!({"receipts":[]})) }
+                }),
+            )
+            .route(
+                "/node/v1/sessions/s/stop",
+                post(|| async { Json(json!({"stopped":true})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let node = crate::RemoteDeviceNode::connect(
+            &url,
+            &omni_cua_protocol::DeviceEndpoint::LocalDesktop,
+        )
+        .await
+        .unwrap();
+        let driver = Dispatch {
+            input_allowed: Some(Arc::new(|| true)),
+            ..Default::default()
+        };
+        let (signal, cancel) = watch::channel(false);
+        let ops = vec![AtomOp::KeyDown {
+            key: omni_cua_protocol::KeyCode::Shift,
+        }];
+        // Urgent steering drops the batch, but leaves the session live.
+        assert!(
+            driver
+                .execute(&node, ops, (cancel, signal.subscribe()), || true)
+                .now_or_never()
+                .is_none()
+        );
+        driver.stop(&node).await.unwrap();
+        assert!(!*signal.borrow());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Interrupted {
+        held: AtomicBool,
+        peer_stopping: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceNode for Interrupted {
+        async fn scan(&self, _: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
+            panic!("scan not requested")
+        }
+        async fn subscribe_frames(
+            &self,
+            _: omni_cua_protocol::StreamConfig,
+        ) -> Result<FrameReceiver, DeviceNodeError> {
+            panic!("capture not requested")
+        }
+        async fn execute_atoms(&self, _: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+            struct PeerCleanup<'a>(&'a AtomicBool);
+            impl Drop for PeerCleanup<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            self.held.store(true, Ordering::SeqCst);
+            self.peer_stopping.store(true, Ordering::SeqCst);
+            let _peer = PeerCleanup(&self.peer_stopping);
+            tokio::task::yield_now().await;
+            panic!("batch resumed during a conflicting release")
+        }
+        async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
+            self.held.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_releases_even_if_peer_is_already_clean_on_drop() {
+        let device = Arc::new(Interrupted::default());
+        let peer = device.clone();
+        let dispatch = Dispatch {
+            input_allowed: Some(Arc::new(move || !peer.peer_stopping.load(Ordering::SeqCst))),
+            ..Default::default()
+        };
+        let (tx, rx) = watch::channel(false);
+        let ops = vec![AtomOp::KeyDown {
+            key: omni_cua_protocol::KeyCode::Shift,
+        }];
+        let result = dispatch
+            .execute(device.as_ref(), ops, (rx, tx.subscribe()), || true)
+            .await;
+        assert_eq!(result, Err(ActionExecError::EmergencyStopped.into()));
+        assert!(!device.peer_stopping.load(Ordering::SeqCst));
+        assert!(!device.held.load(Ordering::SeqCst));
+    }
+}

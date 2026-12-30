@@ -1,3 +1,4 @@
+pub(crate) mod direct;
 mod display;
 mod managed;
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
@@ -38,6 +39,7 @@ pub struct SessionBrain {
     transport: Arc<dyn ModelTransport>,
     task_lock: Arc<tokio::sync::Mutex<()>>,
     active_cancels: Mutex<Vec<watch::Sender<bool>>>,
+    dispatch: direct::Dispatch,
     closed_tx: watch::Sender<bool>,
     memory: Arc<Mutex<SessionMemory>>,
     steer_hub: Arc<Mutex<SteerHub>>,
@@ -87,6 +89,7 @@ impl SessionBrain {
             transport,
             task_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_cancels: Mutex::new(Vec::new()),
+            dispatch: direct::Dispatch::default(),
             closed_tx: watch::channel(false).0,
             memory,
             steer_hub: Arc::new(Mutex::new(SteerHub::new())),
@@ -220,35 +223,7 @@ impl SessionBrain {
         &self,
         batch: Vec<AtomOp>,
     ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
-        if *self.closed_tx.borrow() {
-            return Err(Self::session_closed_err());
-        }
-        if self.managed.is_some() {
-            return Err(DeviceNodeError::ScanFailed(
-                "direct input disabled for managed sessions".into(),
-            ));
-        }
-        // Direct HTTP, CLI and MCP writes share the same slot as managed tasks.
-        // The managed loop already owns the slot and calls DeviceNode directly.
-        let _slot = self.try_acquire_task_slot().ok_or_else(|| {
-            DeviceNodeError::ActionFailed(ActionExecError::Driver {
-                code: AtomErrorCode::Cancelled,
-                message: "session already has active input".to_string(),
-            })
-        })?;
-        let (_tx, mut cancel_rx) = self.create_cancel_channel();
-        let _cancel_guard = ActiveCancelGuard {
-            slot: &self.active_cancels,
-        };
-        let mut closed_rx = self.closed_tx.subscribe();
-        tokio::select! {
-            biased;
-            _ = crate::frame_wait::wait_cancelled(&mut cancel_rx, &mut closed_rx) => {
-                // Both stop and shutdown independently dispatch emergency_stop.
-                Err(DeviceNodeError::ActionFailed(ActionExecError::EmergencyStopped))
-            }
-            res = self.device.execute_atoms(batch) => res,
-        }
+        self.execute_admitted(batch, || true).await
     }
 
     /// Signals cancellation to any running task (both HTTP `/tasks` and direct Rust SDK `run_task`)
@@ -263,7 +238,7 @@ impl SessionBrain {
                 let _ = tx.send(true);
             }
         }
-        self.device.emergency_stop().await
+        self.stop_direct_input().await
     }
 
     /// Permanently closes the session, cancels active tasks, releases held OS keys/pointers,
@@ -289,7 +264,7 @@ impl SessionBrain {
         if let Some(session) = &self.managed {
             let _ = session.stop().await;
         } else {
-            let _ = self.device.emergency_stop().await;
+            let _ = self.stop_direct_input().await;
         }
         if self.managed.is_some() && self.device.semantics().is_some() {
             self.device.close_managed_session().await;
@@ -411,6 +386,7 @@ impl SessionBrain {
             u64::try_from(self.transport.request_timeout().as_millis()).unwrap_or(u64::MAX);
         let mut ctx = TaskContext::new(
             TaskContextInit {
+                dispatch: &self.dispatch,
                 session_id: &self.session_id,
                 tracer: &self.tracer,
                 req: &req,
@@ -439,7 +415,7 @@ impl SessionBrain {
         // Belt-and-suspenders: guarantee ActiveState is clean even on early SSE client disconnect
         // (finish_terminal already ran emergency_stop when `ctx.terminated` is true).
         if !ctx.terminated {
-            let _ = self.device.emergency_stop().await;
+            let _ = self.stop_direct_input().await;
         }
         if let Some((outcome, detail)) = ctx.terminal_record.take() {
             mem_guard

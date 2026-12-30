@@ -1,0 +1,324 @@
+use super::*;
+
+#[tokio::test]
+async fn remote_stop_must_cover_late_atom_completion() {
+    delayed_remote(false).await;
+}
+
+#[tokio::test]
+async fn factory_remote_stop_must_cover_late_atom_completion() {
+    delayed_remote(true).await;
+}
+
+async fn delayed_remote(factory: bool) {
+    let entered = Arc::new(Notify::new());
+    let started = entered.clone();
+    let resume = Arc::new(Semaphore::new(0));
+    let gate = resume.clone();
+    let held = Arc::new(AtomicBool::new(false));
+    let (down, up) = (held.clone(), held.clone());
+    let stopping = Arc::new(Notify::new());
+    let stopped = stopping.clone();
+    let app = Router::new()
+        .route(
+            "/node/v1/sessions",
+            post(|| async {
+                (
+                    [
+                        ("omni-device-key", "ab".repeat(32)),
+                        ("omni-managed-input", "2".into()),
+                    ],
+                    Json(json!({"node_session_id":"s"})),
+                )
+            }),
+        )
+        .route(
+            "/node/v1/sessions/s/atoms",
+            post(move |Json(body): Json<Value>| {
+                let (started, gate, down) = (started.clone(), gate.clone(), down.clone());
+                async move {
+                    assert_eq!(body["atoms"][0]["op"], "key_down");
+                    started.notify_one();
+                    gate.acquire().await.unwrap().forget();
+                    down.store(true, Ordering::SeqCst);
+                    Json(json!({"receipts":[]}))
+                }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/s/stop",
+            post(move || {
+                let (up, stopped) = (up.clone(), stopped.clone());
+                async move {
+                    up.store(false, Ordering::SeqCst);
+                    stopped.notify_one();
+                    Json(json!({"stopped":true}))
+                }
+            }),
+        );
+    let (url, srv) = spawn_router(app).await.unwrap();
+    let ((mut tx, mut rx, server), args) = if factory {
+        let node = omni_cua_runtime::RemoteDeviceNode::connect(
+            &url,
+            &omni_cua_protocol::DeviceEndpoint::LocalDesktop,
+        )
+        .await
+        .unwrap();
+        (
+            connect(FixedDeviceFactory {
+                device: Arc::new(node),
+            }),
+            local(),
+        )
+    } else {
+        (
+            connect(GuardedLocalFactory::default()),
+            json!({"remote_node_url":url}),
+        )
+    };
+    let sid = create(&mut tx, &mut rx, args).await;
+    send_rpc(
+        &mut tx,
+        &call(
+            2,
+            "execute_atoms",
+            json!({"session_id":sid,"atoms":[{"op":"key_down","key":"shift"}]}),
+        ),
+    )
+    .await;
+    timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    send_rpc(&mut tx, &call(3, "stop_session", json!({"session_id":sid}))).await;
+    timeout(Duration::from_millis(250), stopping.notified())
+        .await
+        .unwrap();
+    let mut replies = Vec::new();
+    let early = timeout(Duration::from_millis(100), async {
+        while replies.len() < 2 {
+            replies.push(recv_rpc(&mut rx).await);
+        }
+    })
+    .await;
+    resume.add_permits(1);
+    while replies.len() < 2 {
+        replies.push(recv_rpc(&mut rx).await);
+    }
+    assert!(
+        early.is_err(),
+        "stop acknowledged before delayed write settled"
+    );
+    assert_eq!(
+        replies.iter().find(|r| r["id"] == 3).unwrap()["result"]["structuredContent"]["stopped"],
+        true
+    );
+    assert!(!held.load(Ordering::SeqCst));
+    drop(tx);
+    server.await.unwrap().unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn failed_task_cleanup_or_lost_write_reply_fences_an_alias() {
+    for lost in [false, true] {
+        let serial = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let seen = writes.clone();
+        let clean = Arc::new(AtomicBool::new(false));
+        let release = clean.clone();
+        let stops = Arc::new(AtomicUsize::new(0));
+        let calls = stops.clone();
+        let app = Router::new()
+            .route(
+                "/node/v1/sessions",
+                post(move || {
+                    let n = serial.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        (
+                            [("omni-device-key", "ab".repeat(32))],
+                            Json(json!({"node_session_id":n.to_string()})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/node/v1/sessions/{id}/atoms",
+                post(move || {
+                    let n = seen.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if lost && n == 0 {
+                            String::from("incomplete").into_response()
+                        } else {
+                            Json(json!({"receipts":[]})).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/node/v1/sessions/{id}/scan",
+                post(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route(
+                "/node/v1/sessions/{id}/stop",
+                post(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let ok = release.load(Ordering::SeqCst);
+                    async move { Json(json!({"stopped":ok})) }
+                }),
+            );
+        let (url, srv) = spawn_router(app).await.unwrap();
+        let (mut tx, mut rx, server) = connect(GuardedLocalFactory::default());
+        let args = json!({"remote_node_url":url});
+        let a = create(&mut tx, &mut rx, args.clone()).await;
+        let b = create(&mut tx, &mut rx, args).await;
+        send_rpc(
+            &mut tx,
+            &call(
+                2,
+                "execute_atoms",
+                json!({"session_id":a,"atoms":[{"op":"key_down","key":"shift"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], lost);
+        if !lost {
+            send_rpc(
+                &mut tx,
+                &call(
+                    3,
+                    "run_task",
+                    json!({"session_id":a,"goal":"move","timeout_ms":4000}),
+                ),
+            )
+            .await;
+            let r = recv_rpc(&mut rx).await;
+            assert_eq!(
+                r["result"]["structuredContent"]["terminal_event"]["event"],
+                "task_failed"
+            );
+        }
+        let command = json!({"session_id":b,"atoms":[{"op":"sleep","ms":1}]});
+        send_rpc(&mut tx, &call(4, "execute_atoms", command.clone())).await;
+        assert_eq!(recv_rpc(&mut rx).await["error"]["code"], -32000);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert!(stops.load(Ordering::SeqCst) >= 1);
+        clean.store(true, Ordering::SeqCst);
+        send_rpc(&mut tx, &call(5, "stop_session", json!({"session_id":a}))).await;
+        assert_eq!(
+            recv_rpc(&mut rx).await["result"]["structuredContent"]["stopped"],
+            true
+        );
+        send_rpc(&mut tx, &call(6, "execute_atoms", command)).await;
+        assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], false);
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        drop(tx);
+        server.await.unwrap().unwrap();
+        srv.abort();
+    }
+}
+
+#[derive(Default)]
+struct FailedRelease {
+    writes: AtomicUsize,
+    pause: AtomicBool,
+    entered: Notify,
+    resume: Notify,
+}
+
+#[async_trait]
+impl DeviceNode for FailedRelease {
+    async fn scan(&self, _: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
+        panic!("unexpected scan")
+    }
+    async fn subscribe_frames(&self, _: StreamConfig) -> Result<FrameReceiver, DeviceNodeError> {
+        panic!("unexpected frames")
+    }
+    async fn execute_atoms(&self, _: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        if self.pause.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ActionExecError::Driver {
+                code: omni_cua_protocol::AtomErrorCode::InternalError,
+                message: "write failed".into(),
+            }
+            .into());
+        }
+        Ok(vec![])
+    }
+    async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
+        Err(ActionExecError::EmergencyStopped.into())
+    }
+}
+
+#[tokio::test]
+async fn queued_atoms_recheck_a_failed_automatic_release() {
+    for alias in [false, true] {
+        let node = Arc::new(FailedRelease::default());
+        let (mut tx, mut rx, server) = connect(FixedDeviceFactory {
+            device: node.clone(),
+        });
+        let first = create(&mut tx, &mut rx, local()).await;
+        let second = if alias {
+            create(&mut tx, &mut rx, local()).await
+        } else {
+            first.clone()
+        };
+        let write = |id, sid| {
+            call(
+                id,
+                "execute_atoms",
+                json!({"session_id":sid,"atoms":[{"op":"key_down","key":"shift"}]}),
+            )
+        };
+        tx.write_all(format!("{}\n{}\n", write(2, first), write(3, second)).as_bytes())
+            .await
+            .unwrap();
+        let replies = [recv_rpc(&mut rx).await, recv_rpc(&mut rx).await];
+        assert_eq!(node.writes.load(Ordering::SeqCst), 1);
+        assert!(
+            replies
+                .iter()
+                .all(|v| v["result"]["isError"] == true || v["error"]["code"] == -32000)
+        );
+        drop(tx);
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn suspended_alias_rechecks_release_before_dispatch() {
+    let node = Arc::new(FailedRelease::default());
+    node.pause.store(true, Ordering::SeqCst);
+    let (mut tx, mut rx, server) = connect(FixedDeviceFactory {
+        device: node.clone(),
+    });
+    let a = create(&mut tx, &mut rx, local()).await;
+    let b = create(&mut tx, &mut rx, local()).await;
+    let write = |id, sid| {
+        call(
+            id,
+            "execute_atoms",
+            json!({"session_id":sid,"atoms":[{"op":"key_down","key":"shift"}]}),
+        )
+    };
+    send_rpc(&mut tx, &write(3, b)).await;
+    timeout(Duration::from_secs(2), node.entered.notified())
+        .await
+        .unwrap();
+    send_rpc(&mut tx, &write(4, a)).await;
+    let failed = recv_rpc(&mut rx).await;
+    assert_eq!(failed["id"], 4);
+    assert_eq!(failed["result"]["isError"], true);
+    node.resume.notify_one();
+    let held = recv_rpc(&mut rx).await;
+    assert_eq!(node.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(held["id"], 3);
+    assert_eq!(
+        held["result"]["structuredContent"]["error_code"],
+        "CANCELLED"
+    );
+    drop(tx);
+    server.await.unwrap().unwrap();
+}

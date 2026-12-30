@@ -104,6 +104,7 @@ pub(crate) struct TaskContext<'a> {
     pub(crate) tracer: &'a PerfTracer,
     pub(crate) req: &'a TaskRequest,
     pub(crate) device: &'a dyn DeviceNode,
+    pub(crate) dispatch: &'a crate::session_brain::direct::Dispatch,
     pub(crate) steer_hub: &'a Mutex<SteerHub>,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
     pub(crate) cancel_rx: &'a mut watch::Receiver<bool>,
@@ -132,6 +133,7 @@ pub(crate) struct TaskContextInit<'a> {
     pub(crate) tracer: &'a PerfTracer,
     pub(crate) req: &'a TaskRequest,
     pub(crate) device: &'a dyn DeviceNode,
+    pub(crate) dispatch: &'a crate::session_brain::direct::Dispatch,
     pub(crate) steer_hub: &'a Mutex<SteerHub>,
     pub(crate) sse_tx: &'a mpsc::Sender<SseEvent>,
     pub(crate) context_config: ContextConfig,
@@ -157,6 +159,7 @@ impl<'a> TaskContext<'a> {
             tracer: init.tracer,
             req: init.req,
             device: init.device,
+            dispatch: init.dispatch,
             steer_hub: init.steer_hub,
             sse_tx: init.sse_tx,
             cancel_rx,
@@ -309,7 +312,7 @@ impl<'a> TaskContext<'a> {
         if let Some(model) = self.model_abort.take() {
             model.abort();
         }
-        if let Err(err) = self.device.emergency_stop().await {
+        if let Err(err) = self.dispatch.stop(self.device).await {
             let (code, reason) = map_device_error(&err);
             let failure = format!("emergency_stop failed: {reason}");
             match &mut event {

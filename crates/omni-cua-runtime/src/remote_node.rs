@@ -4,6 +4,7 @@
 //! the exact same `DeviceNode` trait as in-process `LocalDeviceNode`, transmitting atom batches
 //! in a single HTTP RTT and streaming frames + encoded PNGs over SSE (`rustls`).
 
+mod direct;
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::http_server::DeviceFactoryError;
 use async_trait::async_trait;
@@ -156,6 +157,7 @@ pub struct RemoteDeviceNode {
     base_url: String,
     identity: String,
     managed: bool,
+    direct: Arc<direct::Pending>,
     node_session_id: String,
     client: reqwest::Client,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -258,6 +260,7 @@ impl RemoteDeviceNode {
             base_url: normalized,
             identity,
             managed,
+            direct: Default::default(),
             node_session_id: created.node_session_id,
             client,
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -295,13 +298,19 @@ impl RemoteDeviceNode {
                 .header("omni-generation", generation)
                 .header("omni-operation", operation);
         }
-        let resp = req
+        let req = req
             .timeout(ATOMS_TIMEOUT)
-            .json(&NodeAtomsRequest { atoms: batch })
-            .send()
-            .await
-            .map_err(|err| disconnected_err("execute_atoms", &err))?;
-
+            .json(&NodeAtomsRequest { atoms: batch });
+        if crate::session_brain::direct::cancelled() {
+            return Err(omni_cua_action::ActionExecError::EmergencyStopped.into());
+        }
+        let resp = if managed.is_none() && crate::session_brain::direct::mcp_input() {
+            self.send_direct(req).await?
+        } else {
+            req.send()
+                .await
+                .map_err(|err| disconnected_err("execute_atoms", &err))?
+        };
         let status = resp.status();
         if !status.is_success() {
             return Err(parse_node_error(status, resp).await);
@@ -511,7 +520,11 @@ impl DeviceNode for RemoteDeviceNode {
         self.send_atoms(None, batch).await
     }
     async fn emergency_stop(&self) -> Result<(), DeviceNodeError> {
-        self.send_stop(None).await
+        if crate::session_brain::direct::mcp_input() {
+            self.stop_direct(&self.direct).await
+        } else {
+            self.send_stop(None).await
+        }
     }
     async fn revoke_managed(&self, generation: &str) -> Result<(), DeviceNodeError> {
         self.send_stop(Some(generation)).await

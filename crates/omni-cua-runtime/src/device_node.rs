@@ -287,13 +287,19 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
     async fn execute_atoms(&self, batch: Vec<AtomOp>) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let _read = self.display_rw.read().await;
         let subscribed = self.subscription.has_subscribed();
-        let result = if subscribed {
-            self.runner
-                .execute_until(&batch, || wait_disconnected(&self.frame_rx))
-                .await
-        } else {
-            self.runner.execute_batch(&batch).await
-        };
+        let result = self
+            .runner
+            .execute_until(&batch, || async {
+                if crate::session_brain::direct::cancelled() {
+                    return;
+                }
+                if subscribed {
+                    wait_disconnected(&self.frame_rx).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            })
+            .await;
         // A synchronous final atom can itself coincide with loss of capture.
         if subscribed && self.frame_rx.has_changed().is_err() {
             self.runner.emergency_stop().await;

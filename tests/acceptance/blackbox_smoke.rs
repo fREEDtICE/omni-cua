@@ -9,6 +9,7 @@ mod completion_e2e;
 mod e2e_harness;
 #[cfg(all(target_os = "macos", feature = "live-device"))]
 mod live_macos;
+mod mcp_stdio;
 mod native_tools;
 mod number_shuffle;
 mod planner;
