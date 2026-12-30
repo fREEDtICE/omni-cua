@@ -103,13 +103,13 @@ impl Driver<'_> {
                 Ok(value)=>value,
                 Err(reason)=>{
                     self.trace.mark(json!({"event":"assignment_error","reason":reason}));
+                    if reason == "action limit reached" {
+                        return Err(reason);
+                    }
                     json!({"status":"blocked","reason":reason,"stop_reason":"interrupted"})
                 }
             }
         };
-        if report["reason"] == "action limit reached" {
-            return Err("action limit reached");
-        }
         let generation = self.generation.clone();
         self.revoke().await?;
         if new && assignment.calls == 0 {
