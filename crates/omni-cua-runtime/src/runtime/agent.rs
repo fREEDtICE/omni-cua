@@ -17,6 +17,8 @@ use tokio::time::timeout;
 
 mod control;
 #[cfg(test)]
+mod independent;
+#[cfg(test)]
 pub(super) mod protocol_tests;
 mod stream;
 mod tools;
@@ -406,7 +408,14 @@ impl Assignment {
                         Some(kind @ (Control::Report | Control::History | Control::Recall))
                             if batch.is_empty() =>
                         {
-                            independent = Some((kind, value))
+                            let parsed =
+                                control::parse(kind, value, role, &driver.evidence.frame_id);
+                            if kind == Control::Report && parsed.is_err() {
+                                driver
+                                    .trace
+                                    .mark(json!({"event":"stage_report","valid":false}));
+                            }
+                            independent = Some(parsed?);
                         }
                         _ => {
                             let result =
@@ -422,23 +431,19 @@ impl Assignment {
                     }
                 }
             }
-            if let Some((kind, mut value)) = independent {
-                if !frames.pending().is_empty() {
-                    return Err("invalid report tail".into());
+            if let Some(command) = independent {
+                match command {
+                    control::Independent::Report(value) => {
+                        driver
+                            .trace
+                            .mark(json!({"event":"stage_report","valid":true}));
+                        return Ok(value);
+                    }
+                    control::Independent::Query(op, query) => {
+                        let result = query.resolve(&self.pairs);
+                        self.pairs.push(json!({"call":op,"result":result}));
+                    }
                 }
-                let op = value
-                    .as_object_mut()
-                    .and_then(|o| o.remove("op"))
-                    .ok_or("invalid op")?;
-                if kind == Control::Report {
-                    let result = control::report(value, role, &driver.evidence.frame_id);
-                    driver
-                        .trace
-                        .mark(json!({"event":"stage_report","valid":result.is_ok()}));
-                    return result;
-                }
-                let history = control::read(kind, &value, &self.pairs)?;
-                self.pairs.push(json!({"call":op,"result":history}));
                 continue;
             }
             let end = match boundary {

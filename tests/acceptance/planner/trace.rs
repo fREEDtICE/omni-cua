@@ -108,6 +108,60 @@ async fn e2e_08_managed_report_same_shard_usage_is_counted_once() {
     assert_eq!(usage[0]["completion_tokens"], 22);
     f.no_write();
 }
+
+#[tokio::test]
+async fn e2e_14_stage_report_trace_valid_only_after_normal_single_object_end() {
+    for trailing in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut f = Fixture::configured(MockRemoteDevice::new(), 128000, Some(root.path())).await;
+        let response = f.task("stage-trace").await;
+        let (_, tx) = f.plan().await;
+        let (_, agent) = f.delegate(&tx).await;
+        piece(
+            &agent,
+            "{\"op\":\"report\",\"status\":\"completed\",\"summary\":\"stage\"}",
+            Value::Null,
+        )
+        .await;
+        if trailing {
+            piece(&agent, "{\"op\":\"vision", Value::Null).await;
+        } else {
+            finish(&agent, "").await;
+        }
+        let (ctx, reply) = f.plan().await;
+        assert_eq!(
+            ctx["tool_result"]["status"],
+            if trailing { "blocked" } else { "completed" },
+            "trailing={trailing}"
+        );
+        if trailing {
+            let refs = if ctx["observation"]["evidence_ref"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
+            {
+                json!([ctx["observation"]["evidence_ref"]])
+            } else {
+                json!([])
+            };
+            answer(
+                &reply,
+                json!({"tool":"report_task_result","progress":"受阻","arguments":{"status":"blocked","summary":"尾随错误","reason":"协议错误","evidence_refs":refs}}),
+            )
+            .await;
+            terminal(response, "stagnated").await;
+        } else {
+            answer(&reply, done(&ctx, "完成")).await;
+            terminal(response, "completed").await;
+        }
+        let task = recorded(root.path()).await;
+        let stream = rows(&task.join("events.jsonl"));
+        let marked = stream.iter().any(|row| {
+            row["event"]["event"] == "stage_report" && row["event"]["valid"] == json!(true)
+        });
+        assert_eq!(marked, !trailing, "trailing={trailing}");
+        f.no_write();
+    }
+}
 #[tokio::test]
 async fn e2e_08_managed_wire_and_partial_execution_match_the_two_receivers() {
     let root = tempfile::tempdir().unwrap();

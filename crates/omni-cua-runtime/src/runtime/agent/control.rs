@@ -5,9 +5,8 @@ use crate::model_protocol::{self, VERSION, typed, wire};
 
 wire! {
     struct Report {
-        required { status: String }
-        conditional { summary: Option<String>, reason: Option<String> }
-        optional { evidence_refs: Vec<String> }
+        required { status: String, summary: String }
+        optional { reason: Option<String>, evidence_refs: Vec<String> }
     }
 }
 
@@ -45,7 +44,7 @@ const CONTROLS: &[(&str, Control, &str)] = &[
     ),
 ];
 const OTHER: &[&str] = &["partial", "unsupported", "uncertain", "blocked"];
-const REPORT_RULE: &str = "completed requires nonblank summary. All other statuses require nonblank reason. The other string is optional. evidence_refs defaults to [].";
+const REPORT_RULE: &str = "All five statuses require a non-empty summary in the stage report. reason is optional. evidence_refs defaults to [].";
 
 pub(super) fn instructions(role: Agent) -> String {
     let mut lines = vec![format!(
@@ -97,19 +96,17 @@ pub(super) fn classify(value: &Value) -> Option<Control> {
 }
 
 pub(super) fn report(value: Value, role: Agent, frame_id: &str) -> Result<Value, Diagnostic> {
-    let r: Report = typed(value.clone(), "", REPORT_RULE)?;
-    if r.status == "completed" {
-        if r.summary.as_deref().is_none_or(|v| v.trim().is_empty()) {
-            return Err(Diagnostic::new("required", "summary", REPORT_RULE));
-        }
-    } else if !OTHER.contains(&r.status.as_str()) {
+    let has_refs = value.get("evidence_refs").is_some();
+    let r: Report = typed(value, "", REPORT_RULE)?;
+    if r.status != "completed" && !OTHER.contains(&r.status.as_str()) {
         return Err(Diagnostic::new(
             "invalid_enum",
             "status",
             "completed, partial, unsupported, uncertain or blocked",
         ));
-    } else if r.reason.as_deref().is_none_or(|v| v.trim().is_empty()) {
-        return Err(Diagnostic::new("required", "reason", REPORT_RULE));
+    }
+    if r.summary.trim().is_empty() {
+        return Err(Diagnostic::rule("summary", REPORT_RULE));
     }
     if let Some(i) = r
         .evidence_refs
@@ -125,16 +122,68 @@ pub(super) fn report(value: Value, role: Agent, frame_id: &str) -> Result<Value,
             },
         ));
     }
-    Ok(value)
+    let mut result = json!({"status": r.status, "summary": r.summary});
+    if let Some(reason) = r.reason {
+        result["reason"] = Value::String(reason);
+    }
+    if has_refs {
+        result["evidence_refs"] = json!(r.evidence_refs);
+    }
+    Ok(result)
 }
 
-pub(super) fn read(kind: Control, value: &Value, pairs: &[Value]) -> Result<Value, Diagnostic> {
+// Validate closed objects immediately. Read history or accept a report
+// only after a normal end-of-stream has confirmed that it stood alone.
+pub(super) enum Independent {
+    Report(Value),
+    Query(Value, Query),
+}
+
+pub(super) fn parse(
+    kind: Control,
+    mut value: Value,
+    role: Agent,
+    frame: &str,
+) -> Result<Independent, Diagnostic> {
+    let op = value
+        .as_object_mut()
+        .and_then(|m| m.remove("op"))
+        .ok_or("invalid op")?;
+    if kind == Control::Report {
+        report(value, role, frame).map(Independent::Report)
+    } else {
+        Ok(Independent::Query(op, query(kind, &value)?))
+    }
+}
+
+pub(super) enum Query {
+    History,
+    Recall(Option<u64>),
+}
+pub(super) fn query(kind: Control, value: &Value) -> Result<Query, Diagnostic> {
     match kind {
-        History if value==&json!({})=>Ok(json!({"batches":pairs.len()})),
-        Recall if value.as_object().is_some_and(|m|m.len()==1)=>Ok(value["id"].as_u64()
-            .and_then(|i|pairs.get(i as usize)).cloned()
-            .unwrap_or_else(||json!({"error":"unavailable","diagnostic":Diagnostic::rule("id","available zero-based record index")}))),
-        Recall=>Err(Diagnostic::rule("id","provide only an available record index")),
-        _=>Err(Diagnostic::rule("op","history requires only op")),
+        History if value == &json!({}) => Ok(Query::History),
+        Recall
+            if value
+                .as_object()
+                .is_some_and(|m| m.len() == 1 && m.contains_key("id")) =>
+        {
+            Ok(Query::Recall(value["id"].as_u64()))
+        }
+        Recall => Err(Diagnostic::rule(
+            "id",
+            "provide only an available record index",
+        )),
+        _ => Err(Diagnostic::rule("op", "history requires only op")),
+    }
+}
+impl Query {
+    pub(super) fn resolve(self, pairs: &[Value]) -> Value {
+        match self {
+            Self::History => json!({"batches":pairs.len()}),
+            Self::Recall(id) => id.and_then(|i|usize::try_from(i).ok())
+                .and_then(|i|pairs.get(i)).cloned()
+                .unwrap_or_else(||json!({"error":"unavailable","diagnostic":Diagnostic::rule("id","available zero-based record index")})),
+        }
     }
 }

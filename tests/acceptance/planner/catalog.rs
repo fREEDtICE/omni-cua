@@ -473,3 +473,148 @@ async fn e2e_08_vision_receives_the_allowed_keys_and_rejects_invalid_commands() 
         f.no_write();
     }
 }
+
+#[tokio::test]
+async fn e2e_14_stage_report_accepts_summary_without_reason_for_all_statuses() {
+    for status in [
+        "completed",
+        "partial",
+        "unsupported",
+        "uncertain",
+        "blocked",
+    ] {
+        let mut f = Fixture::start().await;
+        let response = f.task(&format!("阶段-{status}")).await;
+        let (_, reply) = f.plan().await;
+        let (body, agent) = f.delegate(&reply).await;
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            prompt.contains("All five statuses")
+                && prompt.contains("non-empty summary")
+                && prompt.contains("reason is optional"),
+            "stage report prompt must require summary and make reason optional"
+        );
+        let summary = format!("阶段摘要-{status}");
+        finish(
+            &agent,
+            &json!({"op":"report","status":status,"summary":summary}).to_string(),
+        )
+        .await;
+        let (ctx, reply) = f.plan().await;
+        assert_eq!(ctx["tool_result"]["status"], status);
+        assert_eq!(ctx["tool_result"]["summary"], summary);
+        assert!(ctx["tool_result"].get("reason").is_none());
+        answer(&reply, done(&ctx, "核实后完成")).await;
+        terminal(response, "completed").await;
+        f.no_write();
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_stage_report_rejects_missing_or_blank_summary_even_with_reason() {
+    for status in [
+        "completed",
+        "partial",
+        "unsupported",
+        "uncertain",
+        "blocked",
+    ] {
+        for (label, summary) in [("missing", None), ("blank", Some(" \t "))] {
+            let mut f = Fixture::start().await;
+            let response = f.task(&format!("阶段-{status}-{label}")).await;
+            let (_, reply) = f.plan().await;
+            let (_, agent) = f.delegate(&reply).await;
+            let mut report = json!({"op":"report","status":status,"reason":"原因原文-marker"});
+            if let Some(summary) = summary {
+                report["summary"] = json!(summary);
+            }
+            finish(&agent, &report.to_string()).await;
+            let (ctx, reply) = f.plan().await;
+            assert_eq!(ctx["tool_result"]["status"], "blocked", "{status} {label}");
+            assert!(ctx["tool_result"].get("summary").is_none());
+            let reason = ctx["tool_result"]["reason"].as_str().unwrap();
+            assert!(reason.contains("summary"), "{status} {label}: {reason}");
+            assert!(
+                !reason.contains("原因原文-marker"),
+                "{status} {label}: {reason}"
+            );
+            let refs = if ctx["observation"]["evidence_ref"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
+            {
+                json!([ctx["observation"]["evidence_ref"]])
+            } else {
+                json!([])
+            };
+            answer(
+                &reply,
+                json!({"tool":"report_task_result","progress":"受阻","arguments":{"status":"blocked","summary":"摘要无效","reason":"字段无效","evidence_refs":refs}}),
+            )
+            .await;
+            terminal(response, "stagnated").await;
+            f.no_write();
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_14_stage_report_field_diagnostics_stay_fixed_and_distinct() {
+    let cases = [
+        (
+            "missing status",
+            json!({"op":"report","summary":"原文-marker-secret"}),
+            "status",
+        ),
+        (
+            "unknown status",
+            json!({"op":"report","status":"finished-secret","summary":"进展"}),
+            "status",
+        ),
+        (
+            "invalid evidence",
+            json!({"op":"report","status":"completed","summary":"进展","evidence_refs":["missing-frame-secret"]}),
+            "evidence_refs",
+        ),
+        (
+            "unknown field",
+            json!({"op":"report","status":"completed","summary":"进展","extra":"unknown-secret"}),
+            "report",
+        ),
+    ];
+    let leaks = [
+        "原文-marker-secret",
+        "finished-secret",
+        "missing-frame-secret",
+        "unknown-secret",
+    ];
+    for (label, report, expected) in cases {
+        let mut f = Fixture::start().await;
+        let response = f.task(label).await;
+        let (_, reply) = f.plan().await;
+        let (_, agent) = f.delegate(&reply).await;
+        finish(&agent, &report.to_string()).await;
+        let (ctx, reply) = f.plan().await;
+        assert_eq!(ctx["tool_result"]["status"], "blocked", "{label}");
+        assert!(ctx["tool_result"].get("summary").is_none(), "{label}");
+        let reason = ctx["tool_result"]["reason"].as_str().unwrap();
+        assert!(reason.contains(expected), "{label}: {reason}");
+        for leak in leaks {
+            assert!(!reason.contains(leak), "{label}: {reason}");
+        }
+        let refs = if ctx["observation"]["evidence_ref"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+        {
+            json!([ctx["observation"]["evidence_ref"]])
+        } else {
+            json!([])
+        };
+        answer(
+            &reply,
+            json!({"tool":"report_task_result","progress":"受阻","arguments":{"status":"blocked","summary":"字段无效","reason":"诊断已固定","evidence_refs":refs}}),
+        )
+        .await;
+        terminal(response, "stagnated").await;
+        f.no_write();
+    }
+}

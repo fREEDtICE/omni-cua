@@ -25,7 +25,9 @@ mod cases {
                     }
                     Control::Look | Control::End => assert_eq!(sample, json!({})),
                     Control::History | Control::Recall => {
-                        let value = control::read(kind, &sample, &[json!({"record":0})]).unwrap();
+                        let value = control::query(kind, &sample)
+                            .unwrap()
+                            .resolve(&[json!({"record":0})]);
                         assert!(value.get("error").is_none());
                     }
                 }
@@ -88,11 +90,7 @@ mod cases {
             "uncertain",
             "blocked",
         ] {
-            let field = if status == "completed" {
-                "summary"
-            } else {
-                "reason"
-            };
+            let field = "summary";
             for missing in [Value::Null, json!(" "), json!(false)] {
                 let mut r = json!({"status":status});
                 r[field] = missing;
@@ -109,15 +107,20 @@ mod cases {
             assert!(control::report(r.clone(), Agent::Ax, "f").is_err());
             assert!(control::report(r, Agent::Hybrid, "expired").is_err());
         }
-        for r in [json!({}), json!({"status":"PRIVATE_MARKER"})] {
+        for r in [
+            json!({}),
+            json!({"status":"PRIVATE_MARKER","summary":"observed"}),
+        ] {
             let e = control::report(r, Agent::Ax, "").unwrap_err();
             assert_eq!(e.field, "status");
             assert!(!e.message().contains("PRIVATE_MARKER"));
         }
-        assert!(control::read(Control::Recall, &json!({}), &[]).is_err());
-        assert!(control::read(Control::History, &json!({"id":0}), &[]).is_err());
+        assert!(control::query(Control::Recall, &json!({})).is_err());
+        assert!(control::query(Control::History, &json!({"id":0})).is_err());
         for id in [json!(0), json!(-1), json!("PRIVATE_MARKER")] {
-            let r = control::read(Control::Recall, &json!({"id":id}), &[]).unwrap();
+            let r = control::query(Control::Recall, &json!({"id":id}))
+                .unwrap()
+                .resolve(&[]);
             assert_eq!(r["diagnostic"]["field"], "id");
             assert!(!r.to_string().contains("PRIVATE_MARKER"));
         }

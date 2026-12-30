@@ -545,7 +545,7 @@ mod sdk_tests {
         tx.send(json!({"progress":"修改","tool":"dispatch_agent",
             "arguments":{"agent":"ax","objective":"字号18","success_criteria":["18"],"constraints":[]}}).to_string()).unwrap();
         let (_, tx) = f.next("text").await;
-        tx.send("{\"op\":\"report\",\"status\":\"blocked\",\"reason\":\"不可写\"}\n".into())
+        tx.send("{\"op\":\"report\",\"status\":\"blocked\",\"summary\":\"字号不可写\",\"reason\":\"不可写\"}\n".into())
             .unwrap();
         timeout(TIMEOUT, async {
             while f.node.recalls.load(Ordering::SeqCst) == 0 {

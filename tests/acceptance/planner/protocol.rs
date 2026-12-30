@@ -58,7 +58,8 @@ async fn e2e_08_live_instructions_and_stage_feedback_match_the_current_protocol(
         ["look", "end", "history", "recall", "report"]
     );
     for rule in [
-        "conditional: summary, reason",
+        "required: status, summary",
+        "optional: reason, evidence_refs",
         "partial",
         "reason",
         "required",
@@ -72,12 +73,12 @@ async fn e2e_08_live_instructions_and_stage_feedback_match_the_current_protocol(
     assert_eq!(prompt.lines().filter(|l| l.starts_with('{')).count(), 10);
     finish(
         &tx,
-        "{\"op\":\"report\",\"status\":\"partial\",\"summary\":\"PRIVATE_MARKER\"}\n",
+        "{\"op\":\"report\",\"status\":\"partial\",\"reason\":\"PRIVATE_MARKER\"}\n",
     )
     .await;
     let (ctx, tx) = f.plan().await;
     assert_eq!(ctx["tool_result"]["status"], "blocked");
-    diagnostic(&ctx["tool_result"], "reason");
+    diagnostic(&ctx["tool_result"], "summary");
     answer(&tx, done(&ctx, "完成")).await;
     terminal(r, "completed").await;
     f.no_write();
@@ -200,13 +201,13 @@ async fn e2e_08_protocol_migration_preserves_stage_and_terminal_boundaries() {
         ),
         (
             "{\"op\":\"report\",\"status\":\"partial\",\"reason\":\"left\"}\n",
-            "partial",
-            false,
+            "blocked",
+            true,
         ),
         (
             "{\"op\":\"report\",\"status\":\"partial\",\"summary\":\"left\"}\n",
-            "blocked",
-            true,
+            "partial",
+            false,
         ),
         (
             "{\"op\":\"vision.press\",\"key\":\"Return\"}\n",
