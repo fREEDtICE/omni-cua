@@ -92,8 +92,8 @@ pub(crate) enum ResultStatus {
 
 wire! {
     pub(crate) struct Report {
-        required { status:ResultStatus, summary:String, evidence_refs:Vec<String> }
-        conditional { reason:Option<String> }
+        required { status:ResultStatus, summary:String }
+        conditional { reason:Option<String>, evidence_refs:Vec<String> }
         optional { effects:Vec<Effect> }
     }
 }
@@ -269,6 +269,30 @@ impl Checklist {
     }
 }
 
+fn completed_refs(
+    items: &BTreeMap<u32, Criterion>,
+    delivered: &BTreeSet<String>,
+) -> Result<Vec<String>, Diagnostic> {
+    let mut refs = Vec::new();
+    for item in items.values() {
+        if item.status != Status::Verified
+            || item.evidence_refs.is_empty()
+            || !refs_valid(&item.evidence_refs, delivered)
+        {
+            return Err(Diagnostic::rule(
+                "arguments.evidence_refs",
+                "not all criteria verified and covered",
+            ));
+        }
+        for reference in &item.evidence_refs {
+            if !refs.contains(reference) {
+                refs.push(reference.clone());
+            }
+        }
+    }
+    Ok(refs)
+}
+
 fn check_item(c: &Criterion, refs: &BTreeSet<String>, field: &str) -> Result<(), Diagnostic> {
     if c.id == 0 || c.description.trim().is_empty() {
         return Err(Diagnostic::rule(
@@ -307,6 +331,9 @@ mod tests {
             .extend(change.as_object().unwrap().clone());
         list.decide(&call.to_string(), &known())
             .map_err(|e| e.message())
+    }
+    fn report_call(arguments: Value) -> String {
+        json!({"progress":"核验","tool":"report_task_result","arguments":arguments}).to_string()
     }
     fn initial() -> Checklist {
         let mut c = Checklist::default();
@@ -354,6 +381,12 @@ mod tests {
             restored.decide(&update.to_string(), &known()).unwrap();
             assert!(restored.decide(&example.to_string(), &known()).is_err());
         }
+    }
+
+    #[test]
+    fn system_prompt_states_completed_report_evidence_omission_rules() {
+        assert!(instructions().contains("may omit the entire evidence_refs field"));
+        assert!(instructions().contains("Never pass null or an empty list"));
     }
 
     #[test]
@@ -408,6 +441,101 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn completed_report_may_omit_evidence_only_with_complete_verified_checklist() {
+        let mut list = initial();
+        let update = json!({"progress":"核验","criteria_updates":[
+            {"id":1,"status":"verified","evidence_refs":["ax_2"]},
+            {"id":2,"status":"verified","evidence_refs":["frame_1","ax_2"]}
+        ],"tool":"report_task_result","arguments":{"status":"completed","summary":"done"}});
+        let Tool::Report(report) = list.decide(&update.to_string(), &known()).unwrap().tool else {
+            panic!("expected report");
+        };
+        assert_eq!(report.evidence_refs, ["ax_2", "frame_1"]);
+
+        let explicit = report_call(json!({
+            "status":"completed",
+            "summary":"done",
+            "evidence_refs":["frame_1","ax_2"]
+        }));
+        let Tool::Report(report) = list.decide(&explicit, &known()).unwrap().tool else {
+            panic!("expected report");
+        };
+        assert_eq!(report.evidence_refs, ["frame_1", "ax_2"]);
+    }
+
+    #[test]
+    fn report_rejects_explicit_empty_null_missing_forged_and_unverified_evidence() {
+        let mut list = initial();
+        propose(
+            &mut list,
+            json!({"criteria_updates":[
+                {"id":1,"status":"verified","evidence_refs":["ax_2"]},
+                {"id":2,"status":"verified","evidence_refs":["frame_1"]}
+            ]}),
+        )
+        .unwrap();
+        let before = json!(list);
+        for arguments in [
+            json!({"status":"completed","summary":"done","evidence_refs":[]}),
+            json!({"status":"completed","summary":"done","evidence_refs":null}),
+            json!({"status":"completed","summary":"done","evidence_refs":["ax_2"]}),
+            json!({"status":"completed","summary":"done","evidence_refs":["ax_2","frame_1","missing"]}),
+            json!({"status":"blocked","summary":"blocked","reason":"gap","evidence_refs":[]}),
+            json!({"status":"blocked","summary":"blocked","reason":"gap"}),
+            json!({"status":"blocked","summary":"blocked","reason":"gap","evidence_refs":null}),
+        ] {
+            assert!(list.decide(&report_call(arguments), &known()).is_err());
+            assert_eq!(json!(list), before);
+        }
+        let Tool::Report(report) = list
+            .decide(
+                &report_call(json!({"status":"completed","summary":"done"})),
+                &known(),
+            )
+            .unwrap()
+            .tool
+        else {
+            panic!("expected report");
+        };
+        assert_eq!(report.evidence_refs, ["ax_2", "frame_1"]);
+
+        let mut unknown = initial();
+        assert!(
+            unknown
+                .decide(
+                    &report_call(json!({"status":"completed","summary":"done"})),
+                    &known()
+                )
+                .is_err()
+        );
+        assert!(
+            unknown
+                .decide(
+                    &report_call(json!({
+                        "status":"completed",
+                        "summary":"done",
+                        "evidence_refs":["frame_1"]
+                    })),
+                    &known()
+                )
+                .is_err()
+        );
+        assert_eq!(json!(unknown), json!(initial()));
+        list.expire(&BTreeSet::new());
+        assert!(
+            list.decide(
+                &report_call(json!({"status":"completed","summary":"done"})),
+                &known()
+            )
+            .is_err()
+        );
+        let blocked_empty = report_call(
+            json!({"status":"blocked","summary":"blocked","reason":"gap","evidence_refs":[]}),
+        );
+        assert!(initial().decide(&blocked_empty, &BTreeSet::new()).is_ok());
     }
 
     #[test]

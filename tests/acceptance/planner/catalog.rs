@@ -77,6 +77,237 @@ async fn second_managed_session(f: &Fixture, node_url: &str) -> String {
     )
 }
 
+async fn checklist_with_evidence_ref(
+    f: &mut Fixture,
+    goal: &str,
+) -> (reqwest::Response, Value, Reply, Value) {
+    let response = f.task(goal).await;
+    let (_, tx) = f.plan().await;
+    answer(
+        &tx,
+        json!({
+            "progress":"检查",
+            "criteria":[{"id":1,"description":"画面"},{"id":2,"description":"窗口"}],
+            "tool":"inspect",
+            "arguments":{"queries":[{"type":"screenshot"}]}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    let frame = ctx["observation"]["evidence_ref"].clone();
+    assert!(frame.is_string());
+    (response, ctx, tx, frame)
+}
+
+#[tokio::test]
+async fn e2e_08_sse_final_report_omission_terminal_subpath() {
+    let mut f = Fixture::start().await;
+    let (response, _, tx, frame) = checklist_with_evidence_ref(&mut f, "核对画面").await;
+    answer(
+        &tx,
+        json!({
+            "progress":"已核对",
+            "criteria_updates":[
+                {"id":1,"status":"verified","evidence_refs":[frame]},
+                {"id":2,"status":"verified","evidence_refs":[frame]}
+            ],
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"已核对画面"}
+        }),
+    )
+    .await;
+    let body = terminal(response, "completed").await;
+    assert!(body.contains("已核对画面"));
+    assert!(f.requests.try_recv().is_err());
+    f.no_write();
+}
+
+#[tokio::test]
+async fn e2e_08_sse_final_report_rejects_explicit_invalid_refs_terminal_subpath() {
+    let mut f = Fixture::start().await;
+    let (response, _, tx, frame) = checklist_with_evidence_ref(&mut f, "核对画面").await;
+    answer(
+        &tx,
+        json!({
+            "progress":"已核对",
+            "criteria_updates":[
+                {"id":1,"status":"verified","evidence_refs":[frame]},
+                {"id":2,"status":"verified","evidence_refs":[frame]}
+            ],
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"企图空集","evidence_refs":[]}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    assert!(
+        ctx["tool_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("report evidence_refs")
+    );
+    assert_eq!(ctx["task"]["checklist"]["items"]["1"]["status"], "verified");
+    assert_eq!(ctx["task"]["checklist"]["items"]["2"]["status"], "verified");
+    answer(
+        &tx,
+        json!({
+            "progress":"空值",
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"企图空值","evidence_refs":null}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    assert!(
+        ctx["tool_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("report evidence_refs")
+    );
+    answer(
+        &tx,
+        json!({"progress":"补充","tool":"inspect","arguments":{"queries":[{"type":"foreground_window"}]}}),
+    )
+    .await;
+    let (_, tx) = f.plan().await;
+    answer(
+        &tx,
+        json!({
+            "progress":"伪造",
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"企图伪造","evidence_refs":[frame,"never-sent"]}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    assert!(
+        ctx["tool_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("report evidence_refs")
+    );
+    answer(
+        &tx,
+        json!({
+            "progress":"修正",
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"已核对画面"}
+        }),
+    )
+    .await;
+    let body = terminal(response, "completed").await;
+    assert!(body.contains("已核对画面") && !body.contains("企图"));
+    assert!(f.requests.try_recv().is_err());
+    f.no_write();
+}
+
+#[tokio::test]
+async fn e2e_08_sse_final_report_rejects_unverified_and_expired_terminal_subpath() {
+    let mut f = Fixture::start().await;
+    let response = f.task("核对画面").await;
+    let (_, tx) = f.plan().await;
+    answer(
+        &tx,
+        json!({
+            "progress":"检查",
+            "criteria":[{"id":1,"description":"画面"}],
+            "tool":"inspect",
+            "arguments":{"queries":[{"type":"screenshot"}]}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    let frame = ctx["observation"]["evidence_ref"].clone();
+    answer(
+        &tx,
+        json!({
+            "progress":"未核实",
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"未核实完成"}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    assert!(
+        ctx["tool_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not all criteria")
+    );
+    assert_eq!(ctx["task"]["checklist"]["items"]["1"]["status"], "unknown");
+    answer(
+        &tx,
+        json!({
+            "progress":"核实",
+            "criteria_updates":[{"id":1,"status":"verified","evidence_refs":[frame]}],
+            "tool":"inspect",
+            "arguments":{"queries":[{"type":"foreground_window"}]}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    assert_eq!(ctx["task"]["checklist"]["items"]["1"]["status"], "verified");
+    f.device.publish_next_frame();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    answer(
+        &tx,
+        json!({
+            "progress":"过期",
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"过期完成"}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    assert!(
+        ctx["tool_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("new observation")
+    );
+    assert_eq!(ctx["task"]["checklist"]["items"]["1"]["status"], "unknown");
+    assert_eq!(f.status().await["completed_tasks"], 0);
+    answer(
+        &tx,
+        json!({
+            "progress":"旧引用",
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"旧引用完成","evidence_refs":[frame]}
+        }),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    assert!(
+        ctx["tool_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("report evidence_refs")
+    );
+    answer(
+        &tx,
+        json!({"progress":"重查","tool":"inspect","arguments":{"queries":[{"type":"screenshot"}]}}),
+    )
+    .await;
+    let (ctx, tx) = f.plan().await;
+    let fresh = ctx["observation"]["evidence_ref"].clone();
+    answer(
+        &tx,
+        json!({
+            "progress":"已重新核实",
+            "criteria_updates":[{"id":1,"status":"verified","evidence_refs":[fresh]}],
+            "tool":"report_task_result",
+            "arguments":{"status":"completed","summary":"重新核实完成"}
+        }),
+    )
+    .await;
+    let body = terminal(response, "completed").await;
+    assert!(
+        body.contains("重新核实完成") && !body.contains("过期完成") && !body.contains("旧引用完成")
+    );
+    assert!(f.requests.try_recv().is_err());
+    f.no_write();
+}
+
 #[tokio::test]
 async fn e2e_09_managed_http_idle_display_switch_reaches_remote_once() {
     let f = Fixture::start().await;

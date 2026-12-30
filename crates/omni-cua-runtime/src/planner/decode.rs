@@ -6,7 +6,7 @@ use serde_json::json;
 
 const QUERIES: &str = "queries: 1..32 objects. Each requires type. screenshot or foreground_window: no other fields. accessibility: required scope active_window|focused_element, optional role/name strings. history: required task_id string, optional offset (integer >=0, default 0), length (1..4096 characters, default 4096). operation_id: owned operation string.";
 const DISPATCH: &str = "agent: vision|ax|hybrid from available agents. objective: nonblank string. success_criteria: nonempty array of nonblank strings. constraints: array of nonblank strings, [] allowed. context: string. irreversible: boolean (default false). limits requires timeout_ms: positive integer, can only tighten the deadline. evidence_refs: valid string IDs, default [], no screenshot refs to AX.";
-const REPORT: &str = "status: completed|blocked. Nonblank summary string. blocked requires nonblank reason string. evidence_refs: array of current valid IDs, nonempty for completed or whenever evidence exists. Cover every verified criterion for completed.";
+const REPORT: &str = "status: completed|blocked. Nonblank summary string. blocked requires nonblank reason string. A completed report may omit the entire evidence_refs field only if every criterion is verified with current, delivered evidence. Otherwise report evidence_refs as an array of current IDs covering every verified criterion for completion. Never pass null or an empty list to mean omission. For blocked, include evidence_refs; [] only when no evidence was delivered.";
 const ENVELOPE: &str = "Nonblank progress string, tool name and arguments object. Follow decision_format for the checklist. No extra fields.";
 
 #[derive(Clone, Copy)]
@@ -165,6 +165,12 @@ pub(super) fn tool(
             Ok(Tool::Dispatch(d))
         }
         Kind::Report => {
+            // Only omission permits derivation. Explicit null and [] still go
+            // through the same typed decoder and reference checks as before.
+            let mut args = args;
+            if args["status"] == "completed" && args.get("evidence_refs").is_none() {
+                args["evidence_refs"] = json!(completed_refs(&checklist.items, delivered)?);
+            }
             let r: Report = typed(args, "arguments", spec.rule)?;
             if r.summary.trim().is_empty() {
                 return Err(invalid("arguments.summary"));
@@ -292,6 +298,12 @@ mod tests {
             rejected(&v, &format!("arguments.{field}"));
         }
         let mut v = complete(&TOOLS[2]);
+        let mut missing_refs = v.clone();
+        missing_refs["arguments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("evidence_refs");
+        rejected(&missing_refs, "arguments.evidence_refs");
         v["arguments"].as_object_mut().unwrap().remove("reason");
         rejected(&v, "arguments.reason");
         v["arguments"]["status"] = json!("completed");
