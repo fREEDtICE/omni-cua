@@ -32,7 +32,7 @@ const TOOLS: &[Tool] = &[
     physical(
         "vision.type",
         "text_input",
-        "Insert a string in the focused field.",
+        "Insert the exact text string in the focused field.",
     ),
     physical(
         "vision.press",
@@ -44,7 +44,11 @@ const TOOLS: &[Tool] = &[
         "key_combo",
         "Nonempty array of distinct keys, in press order.",
     ),
-    physical("vision.click", "click", "Click once."),
+    physical(
+        "vision.click",
+        "click",
+        "Click once at normalized x,y in [0,1].",
+    ),
     physical(
         "vision.wheel",
         "wheel",
@@ -58,17 +62,17 @@ const TOOLS: &[Tool] = &[
     physical(
         "vision.drag",
         "drag",
-        "duration_ms: multiple of 10, at least 10.",
+        "Drag between two [x,y] points. duration_ms: multiple of 10, at least 10.",
     ),
     physical(
         "vision.draw_path",
         "draw_path",
-        "At least two points. duration_ms: 0 or at least one ms per segment. Instead of points, may supply circle {center:[x,y],radius,segments} AND viewport [width,height] in positive integer pixels. Use 16..1024 segments, radius in (0,0.5] of shorter side, >=1 pixel, entirely on screen.",
+        "At least two points. duration_ms: 0 or at least one ms per segment. Provide points OR both circle {center:[x,y],radius,segments} and viewport [width,height] in positive integer pixels. Use 16..1024 segments, radius in (0,0.5] of shorter side, >=1 pixel, entirely on screen.",
     ),
     physical(
         "system.os_open",
         "os_open",
-        "Open a verified app_id or use kind url for an absolute HTTP(S) URL. Nonblank value, no leading dash or control characters.",
+        "target requires kind and value strings. Open a verified app_id or use kind url for an absolute HTTP(S) URL. Nonblank value, no leading dash or control characters.",
     ),
     physical(
         "system.scan_apps",
@@ -139,9 +143,101 @@ pub(super) fn check_target(os: TargetOs, atoms: &[AtomOp]) -> Result<(), Failure
     Ok(())
 }
 
+impl Tool {
+    fn required(&self) -> serde_json::Value {
+        match self.handler {
+            SetValue => json!(["node_ref", "value"]),
+            Physical(name) => crate::tool_schema::parameters(name)["required"].take(),
+        }
+    }
+}
+
+pub(super) fn ax_fields(command: &serde_json::Value) -> Result<(&str, &str), Failure> {
+    let node = command["node_ref"].as_str().ok_or("missing node")?;
+    let value = command["value"].as_str().ok_or("missing value")?;
+    if command.as_object().is_none_or(|o| o.len() != 2) {
+        return Err("ambiguous or read-only AX node");
+    }
+    Ok((node, value))
+}
+
+pub(super) fn safe_name(
+    role: Agent,
+    value: &serde_json::Value,
+    control: Option<super::Control>,
+) -> &str {
+    let op = value["op"].as_str().unwrap_or_default();
+    if control.is_some() || resolve(role, op).is_ok() {
+        op
+    } else {
+        "unknown"
+    }
+}
+
+// Only annotate a rejection from the existing command compiler or target check.
+// These hints never participate in the decision to submit an action.
+pub(super) fn diagnostic(role: Agent, v: &serde_json::Value, reason: Failure) -> super::Diagnostic {
+    use super::Diagnostic;
+    if reason == "unsupported command" {
+        return Diagnostic::new(
+            "unknown_tool",
+            "op",
+            "use an advertised operation for this role",
+        );
+    }
+    let Some(tool) = visible(role).find(|t| v["op"] == t.op) else {
+        return reason.into();
+    };
+    let required = tool.required();
+    if let Some(field) = required
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.as_str())
+        .find(|k| v.get(*k).is_none())
+    {
+        return Diagnostic::new("required", field, tool.rule);
+    }
+    let path = match (tool.handler, reason) {
+        (_, "desktop pointer_id must be 0") => return Diagnostic::rule("pointer_id", reason),
+        (Physical("key_combo"), "expected distinct keys for key combo") => "keys",
+        (Physical("draw_path"), _) if v.get("points").is_none() && v.get("circle").is_none() => {
+            return Diagnostic::new("required", "points", tool.rule);
+        }
+        (Physical("draw_path"), _) if v.get("circle").is_some() && v.get("viewport").is_none() => {
+            return Diagnostic::new("required", "viewport", tool.rule);
+        }
+        (
+            Physical("press_key"),
+            "unknown command or invalid arguments" | "key unsupported on target device",
+        ) => "key",
+        (
+            Physical("key_combo"),
+            "unknown command or invalid arguments" | "key unsupported on target device",
+        ) => "keys",
+        (Physical("text_input"), "invalid atom arguments") => "text",
+        (
+            Physical("os_open"),
+            "invalid URL" | "invalid open target" | "expected an absolute HTTP or HTTPS URL",
+        ) => "target.value",
+        (Physical("scan_apps"), "invalid atom arguments") => "query",
+        (SetValue, "missing node") => "node_ref",
+        (SetValue, "missing value") => "value",
+        (_, reason) if reason.starts_with("gesture duration_ms") => "duration_ms",
+        (
+            _,
+            "invalid atom arguments"
+            | "unknown command or invalid arguments"
+            | "unknown atom field",
+        ) => "$",
+        _ => return reason.into(),
+    };
+    Diagnostic::rule(path, tool.rule)
+}
+
 pub(super) fn instructions(role: Agent, os: TargetOs) -> Result<String, Failure> {
-    let mut lines = vec![super::COMMON.to_owned(),
-        "Allowed tools with example arguments. Use exact names and types. All shown fields required unless marked optional. No extra fields. Use actual observed targets, never copy sample values.".into()];
+    let mut lines = vec![super::control::instructions(role),
+        "Allowed tools with example arguments. Use exact names and types. Every example requires op. Required arguments are listed. Optional fields may be omitted. No extra fields. Use actual observed targets, never copy sample values.".into()];
     if role != Agent::Ax {
         lines.push(format!(
             "Key: exact lowercase name from {} or a single character object {{\"char\":\"a\"}}. Coordinates normalized to [0,1]. All duration_ms are integers <= {MAX_GESTURE_DURATION_MS}.",
@@ -166,10 +262,16 @@ pub(super) fn instructions(role: Agent, os: TargetOs) -> Result<String, Failure>
         };
         sample["op"] = json!(tool.op);
         let rule = match (tool.handler, os) {
-            (Physical("pointer_move"), TargetOs::Macos) => "Optional pointer_id must be 0.",
+            (Physical("pointer_move"), TargetOs::Macos) => {
+                "Optional pointer_id must be 0 (default 0)."
+            }
             _ => tool.rule,
         };
-        lines.push(format!("{rule}\n{sample}"));
+        lines.push(format!(
+            "{} required: {}. {rule}\n{sample}",
+            tool.op,
+            tool.required()
+        ));
     }
     Ok(lines.join("\n"))
 }
