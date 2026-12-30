@@ -148,7 +148,10 @@ where
                 cleanup_flag.store(true, Ordering::SeqCst);
                 map.drain().map(|(_, s)| s).collect()
             };
-            let cleanup: Vec<_> = remaining.into_iter().map(|s| s.close(false)).collect();
+            let cleanup: Vec<_> = remaining
+                .into_iter()
+                .map(|s| tokio::spawn(s.close(false)))
+                .collect();
             for worker in cleanup {
                 let _ = worker.await;
             }
@@ -268,23 +271,28 @@ impl HostedSession {
     fn close(
         self: Arc<Self>,
         shared: bool,
-    ) -> tokio::task::JoinHandle<Result<(), DeviceNodeError>> {
+    ) -> impl Future<Output = Result<(), DeviceNodeError>> + Send + 'static {
         self.direct.seal();
-        let active = self.fence.close();
+        let (active, mut release) = self.fence.close();
         self.closed_tx.send_replace(true);
-        tokio::spawn(async move {
-            let direct = self.direct.stop(self.device.as_ref(), u64::MAX).await;
-            let managed = match active {
-                Some(g) => self.device.revoke_managed(&g).await,
-                None => Ok(()),
+        async move {
+            let result = if release.is_some() {
+                self.direct.stop(self.device.as_ref(), u64::MAX).await
+            } else if let Some(g) = active {
+                self.device.revoke_managed(&g).await
+            } else {
+                Ok(())
             };
             if !shared {
                 self.device.shutdown().await;
             }
-            direct.and(managed)?;
+            result?;
+            if let Some(guard) = &mut release {
+                guard.confirmed = true;
+            }
             self.fence.detached();
             Ok(())
-        })
+        }
     }
 }
 
@@ -298,7 +306,21 @@ async fn delete_session_handler(
             return not_found_response(&id);
         };
         let shared = map.values().any(|s| Arc::ptr_eq(&s.device, &hosted.device));
-        hosted.close(shared)
+        let finish = hosted.clone().close(shared);
+        let key = id.clone();
+        let owner = state.clone();
+        tokio::spawn(async move {
+            let result = finish.await;
+            if result.is_err() {
+                // Keep a sealed entry for DELETE retries only. No new
+                // grant or input can arrive through this session.
+                let mut map = owner.sessions.write().await;
+                if !owner.shutting_down.load(Ordering::SeqCst) {
+                    map.insert(key, hosted);
+                }
+            }
+            result
+        })
     };
     match cleanup.await {
         Ok(Ok(())) => {}
@@ -474,7 +496,7 @@ async fn execute_atoms_handler(
             .direct
             .run(
                 hosted.device.as_ref(),
-                serial.unwrap_or(u64::MAX),
+                serial.unwrap_or_default(),
                 req.atoms,
             )
             .await
@@ -508,18 +530,22 @@ async fn emergency_stop_handler(
             }
             result
         }
-        Ok(managed::Stop::Legacy(_permit)) => {
-            if let Some(id) = retire {
-                return match hosted.direct.stop(hosted.device.as_ref(), id).await {
-                    Ok(()) => (
-                        [("omni-direct-retired", id.to_string())],
-                        Json(serde_json::json!({"stopped":true})),
-                    )
-                        .into_response(),
-                    Err(err) => device_node_error_response(&err),
-                };
+        Ok(managed::Stop::Legacy(mut guard)) => {
+            let result = hosted
+                .direct
+                .stop(hosted.device.as_ref(), retire.unwrap_or_default())
+                .await;
+            guard.confirmed = result.is_ok();
+            if guard.confirmed
+                && let Some(id) = retire
+            {
+                return (
+                    [("omni-direct-retired", id.to_string())],
+                    Json(serde_json::json!({"stopped":true})),
+                )
+                    .into_response();
             }
-            hosted.device.emergency_stop().await
+            result
         }
         Ok(managed::Stop::Retired) => Ok(()),
         Err(()) => return StatusCode::BAD_REQUEST.into_response(),
@@ -613,7 +639,7 @@ async fn build_frame_sse_event(device: &Arc<dyn DeviceNode>, packet: FramePacket
 
 async fn lookup_session(state: &NodeServerState, id: &str) -> Option<Arc<HostedSession>> {
     let map = state.sessions.read().await;
-    map.get(id).cloned()
+    map.get(id).filter(|s| !*s.closed_tx.borrow()).cloned()
 }
 
 fn not_found_response(id: &str) -> Response {

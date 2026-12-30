@@ -278,6 +278,9 @@ struct FailedRelease {
 
 #[async_trait]
 impl DeviceNode for FailedRelease {
+    fn physical_input_available(&self) -> bool {
+        true
+    }
     async fn scan(&self, _: ScanRequest) -> Result<ScanResult, DeviceNodeError> {
         panic!("unexpected scan")
     }
@@ -390,4 +393,87 @@ async fn suspended_alias_rechecks_release_before_dispatch() {
     );
     drop(tx);
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failed_release_blocks_direct_and_managed_handoffs_at_the_node() {
+    for (managed, delete) in [(false, false), (true, false), (true, true)] {
+        let device = Arc::new(FailedRelease::default());
+        device.writes.store(1, Ordering::SeqCst);
+        let (url, server) = spawn_router(build_node_router(Arc::new(FixedDeviceFactory {
+            device: device.clone(),
+        })))
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let sessions = format!("{url}/node/v1/sessions");
+        let create = || async {
+            let reply: Value = client
+                .post(&sessions)
+                .json(&local())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            format!("{sessions}/{}", reply["node_session_id"].as_str().unwrap())
+        };
+        let a = create().await;
+        let b = create().await;
+        let write = |session: &str| {
+            client
+                .post(format!("{session}/atoms"))
+                .header("omni-direct-input", "2")
+                .json(&json!({"atoms":[{"op":"key_down","key":"shift"}]}))
+        };
+        assert!(write(&a).send().await.unwrap().status().is_success());
+        let stop = || {
+            client
+                .post(format!("{a}/stop"))
+                .header("omni-direct-retire", "2")
+        };
+        assert!(!stop().send().await.unwrap().status().is_success());
+        let transfer = || {
+            if managed {
+                client
+                    .post(format!("{b}/grant"))
+                    .header("omni-goal", "1".repeat(32))
+                    .header("omni-generation", "2".repeat(32))
+            } else {
+                write(&b)
+            }
+        };
+        assert_eq!(
+            transfer().send().await.unwrap().status(),
+            reqwest::StatusCode::CONFLICT
+        );
+        assert_eq!(device.writes.load(Ordering::SeqCst), 2);
+        if delete {
+            assert!(
+                !client
+                    .delete(&a)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+            assert_eq!(
+                transfer().send().await.unwrap().status(),
+                reqwest::StatusCode::CONFLICT
+            );
+            assert_eq!(
+                write(&a).send().await.unwrap().status(),
+                reqwest::StatusCode::NOT_FOUND
+            );
+        }
+        device.recovered.store(true, Ordering::SeqCst);
+        let retry = if delete { client.delete(&a) } else { stop() };
+        assert!(retry.send().await.unwrap().status().is_success());
+        assert!(transfer().send().await.unwrap().status().is_success());
+        server.abort();
+    }
 }

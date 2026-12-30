@@ -17,6 +17,7 @@ struct Device {
     queue: VecDeque<Ticket>,
     active: Option<(String, watch::Sender<bool>)>,
     busy: usize,
+    releasing: HashMap<String, (usize, bool)>,
     closed: HashSet<String>,
     retired: HashSet<(String, String)>,
     released: HashSet<(String, String)>,
@@ -38,6 +39,28 @@ impl Drop for Permit {
         }
     }
 }
+// A stop of one hosted session fences all aliases of the same device.
+// A dropped attempt or any overlapping failure requires a fresh retry.
+pub(super) struct Release {
+    device: Shared,
+    id: String,
+    pub confirmed: bool,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Ok(mut d) = self.device.lock()
+            && let Some((pending, failed)) = d.releasing.get_mut(&self.id)
+        {
+            *pending -= 1;
+            *failed |= !self.confirmed;
+            if *pending == 0 && !*failed {
+                d.releasing.remove(&self.id);
+            }
+        }
+    }
+}
+
 impl Devices {
     pub fn attach(&self, device: &str, session: &str) -> Fence {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -48,7 +71,7 @@ impl Devices {
     }
 }
 pub(super) enum Stop {
-    Legacy(Permit),
+    Legacy(Release),
     Generation(String),
     Retired,
 }
@@ -91,6 +114,18 @@ fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> 
 }
 
 impl Fence {
+    fn releasing(&self, d: &mut Device) -> Release {
+        let (pending, failed) = d.releasing.entry(self.id.clone()).or_default();
+        if *pending == 0 {
+            *failed = false;
+        }
+        *pending += 1;
+        Release {
+            device: self.device.clone(),
+            id: self.id.clone(),
+            confirmed: false,
+        }
+    }
     fn owns(&self, d: &Device) -> bool {
         d.owner.as_ref().is_some_and(|(s, _)| s == &self.id)
     }
@@ -104,6 +139,9 @@ impl Fence {
             || d.released.contains(&key)
         {
             return Err(());
+        }
+        if !d.releasing.is_empty() {
+            return Ok(false);
         }
         if self.owns(&d) {
             if d.owner.as_ref() != Some(&key) {
@@ -145,7 +183,7 @@ impl Fence {
     }
     pub fn register(&self, h: &HeaderMap) -> Result<Permit, ()> {
         let mut d = self.device.lock().map_err(|_| ())?;
-        if d.closed.contains(&self.id) {
+        if d.closed.contains(&self.id) || !d.releasing.is_empty() {
             return Err(());
         }
         let command = match (field(h, "omni-generation")?, field(h, "omni-operation")?) {
@@ -195,11 +233,10 @@ impl Fence {
         if d.owner.is_some() {
             return Err(());
         }
-        d.busy += 1;
-        Ok(Stop::Legacy(Permit {
-            device: self.device.clone(),
-            command: None,
-        }))
+        if d.closed.contains(&self.id) {
+            return Err(());
+        }
+        Ok(Stop::Legacy(self.releasing(&mut d)))
     }
     pub fn stopped(&self, g: &str) -> Result<(), ()> {
         let mut d = self.device.lock().map_err(|_| ())?;
@@ -213,23 +250,29 @@ impl Fence {
         }
         Ok(())
     }
-    pub fn close(&self) -> Option<String> {
-        let mut d = self.device.lock().ok()?;
+    pub fn close(&self) -> (Option<String>, Option<Release>) {
+        let mut d = self.device.lock().unwrap_or_else(|e| e.into_inner());
         d.closed.insert(self.id.clone());
         d.queue.retain(|(s, _, _)| s != &self.id);
-        if !self.owns(&d) {
-            return None;
+        if d.owner.is_none() {
+            return (None, Some(self.releasing(&mut d)));
         }
-        let (g, tx) = d.active.as_ref()?;
-        tx.send_replace(true);
-        Some(g.clone())
+        if self.owns(&d)
+            && let Some((g, tx)) = &d.active
+        {
+            tx.send_replace(true);
+            return (Some(g.clone()), None);
+        }
+        (None, None)
     }
     pub fn detached(&self) {
-        if let Ok(mut d) = self.device.lock()
-            && self.owns(&d)
-        {
-            d.owner = None;
-            d.active = None;
+        if let Ok(mut d) = self.device.lock() {
+            // Permanent retirement covers any earlier overlapping failure.
+            d.releasing.remove(&self.id);
+            if self.owns(&d) {
+                d.owner = None;
+                d.active = None;
+            }
         }
     }
 }

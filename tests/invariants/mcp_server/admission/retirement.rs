@@ -185,3 +185,53 @@ async fn recover_after_loss(legacy: bool) {
     server.await.unwrap().unwrap();
     node.abort();
 }
+
+#[tokio::test]
+async fn deleting_a_stopped_legacy_session_must_not_release_the_new_owner() {
+    use omni_cua_protocol::DeviceEndpoint;
+    use omni_cua_runtime::RemoteDeviceNode;
+    let driver = Arc::new(TrackingDriver::default());
+    let (node, _slot) = LocalDeviceNode::new(
+        Arc::new(StaticScanner::macos(640, 400, 1.0)),
+        driver.clone(),
+    );
+    let (url, server) = spawn_router(build_node_router(Arc::new(FixedDeviceFactory {
+        device: Arc::new(node),
+    })))
+    .await
+    .unwrap();
+    let a = RemoteDeviceNode::connect(&url, &DeviceEndpoint::LocalDesktop)
+        .await
+        .unwrap();
+    let b = RemoteDeviceNode::connect(&url, &DeviceEndpoint::LocalDesktop)
+        .await
+        .unwrap();
+    a.execute_atoms(vec![AtomOp::Sleep { ms: 1 }])
+        .await
+        .unwrap();
+    a.emergency_stop().await.unwrap();
+    let (goal, generation) = ("2".repeat(32), "b".repeat(32));
+    assert!(b.grant_managed(&goal, &generation).await.unwrap());
+    b.execute_managed(
+        &generation,
+        &"c".repeat(32),
+        vec![AtomOp::KeyDown {
+            key: KeyCode::Shift,
+        }],
+    )
+    .await
+    .unwrap();
+    a.shutdown().await;
+    assert!(matches!(
+        driver.log.lock().unwrap().last(),
+        Some(AtomOp::KeyDown { .. })
+    ));
+    b.revoke_managed(&generation).await.unwrap();
+    assert!(matches!(
+        driver.log.lock().unwrap().last(),
+        Some(AtomOp::KeyUp { .. })
+    ));
+    b.release_managed(&goal).await.unwrap();
+    b.shutdown().await;
+    server.abort();
+}

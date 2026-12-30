@@ -56,6 +56,7 @@ impl RemoteDeviceNode {
             };
             if fence.unknown.load(Ordering::Acquire)
                 || fence.retired_session.load(Ordering::Acquire)
+                || *fence.retired.borrow() >= serial
                 || !allowed()
                 || tx.is_closed()
             {
@@ -176,6 +177,18 @@ impl RemoteDeviceNode {
         }
         fence.retired_session.store(true, Ordering::Release);
         Ok(())
+    }
+
+    pub(super) async fn close_direct(&self) {
+        let fence = &self.direct;
+        fence.retired.send_replace(u64::MAX);
+        if !fence.retired_session.load(Ordering::Acquire)
+            && self.retire_session(fence).await.is_err()
+        {
+            // An unconfirmed DELETE is not a substitute for settling an
+            // already issued legacy write. EOF must not drop its worker.
+            let _drained = fence.writes.write().await;
+        }
     }
 
     pub(super) async fn stop_direct(&self, fence: &Pending) -> Result<(), DeviceNodeError> {

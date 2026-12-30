@@ -583,15 +583,7 @@ impl DeviceNode for RemoteDeviceNode {
             };
             *reader_guard = None;
         }
-        if self.direct.retired_session.load(Ordering::Acquire) {
-            return;
-        }
-        let _ = self
-            .client
-            .delete(self.session_url(""))
-            .timeout(STOP_TIMEOUT)
-            .send()
-            .await;
+        self.close_direct().await;
     }
 }
 

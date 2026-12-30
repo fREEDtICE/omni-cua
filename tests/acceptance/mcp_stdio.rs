@@ -234,3 +234,90 @@ fn e2e_13_mcp_healthy_reader_receives_every_pipelined_response() {
     ids.sort_unstable();
     assert_eq!(ids, (0..200).collect::<Vec<_>>());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn e2e_17_eof_must_drain_a_legacy_write_when_delete_fails() {
+    use super::e2e_harness::spawn_http_router;
+    use axum::{
+        Json, Router,
+        routing::{delete, post},
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+    let arrived = Arc::new(Notify::new());
+    let seen = arrived.clone();
+    let held = Arc::new(AtomicBool::new(false));
+    let (down, up) = (held.clone(), held.clone());
+    let flushed = Arc::new(Notify::new());
+    let released = flushed.clone();
+    let router = Router::new()
+        .route(
+            "/node/v1/sessions",
+            post(|| async { Json(json!({"node_session_id":"one"})) }),
+        )
+        .route(
+            "/node/v1/sessions/one/atoms",
+            post(move || {
+                let (down, seen) = (down.clone(), seen.clone());
+                async move {
+                    let worker = tokio::spawn(async move {
+                        seen.notify_one();
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        down.store(true, Ordering::SeqCst);
+                    });
+                    worker.await.unwrap();
+                    Json(json!({"receipts":[]}))
+                }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/one/stop",
+            post(move || {
+                if up.swap(false, Ordering::SeqCst) {
+                    released.notify_one();
+                }
+                async { Json(json!({"stopped":true})) }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/one",
+            delete(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+    let (url, node) = spawn_http_router(router).await;
+    let mut child = server();
+    let mut input = child.0.stdin.take().unwrap();
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let call = |id, name: &str, args: Value| json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":{"name":name,"arguments":args}});
+    let create = call(
+        1,
+        "create_session",
+        json!({"remote_node_url":url,"model":{"model":"mock","provider":"openai_compatible","base_url":"http://127.0.0.1:1","coord_space":"normalized_1000","stream":true,"image_max_long_edge":640}}),
+    );
+    writeln!(input, "{create}").unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let created: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let cmd = call(
+        2,
+        "execute_atoms",
+        json!({"session_id":created["result"]["structuredContent"]["session_id"],"atoms":[{"op":"key_down","key":"shift"}]}),
+    );
+    writeln!(input, "{cmd}").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), arrived.notified())
+        .await
+        .unwrap();
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(6), flushed.notified())
+        .await
+        .expect("process left a delayed key down");
+    assert!(!held.load(Ordering::SeqCst));
+    assert_eq!(exit_code(&mut child), 0);
+    node.abort();
+}

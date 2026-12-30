@@ -32,7 +32,7 @@ impl Input {
 pub struct HostedInput {
     retired: watch::Sender<u64>,
     confirmed: tokio::sync::RwLock<u64>,
-    submitted: std::sync::atomic::AtomicU64,
+    submitted: Mutex<u64>,
     stop: tokio::sync::Mutex<()>,
 }
 
@@ -46,11 +46,25 @@ impl HostedInput {
     ) -> Option<Result<Vec<AtomReceipt>, DeviceNodeError>> {
         let confirmed = self.confirmed.try_read().ok()?;
         let mut retired = self.retired.subscribe();
-        if id <= *confirmed || *confirmed != *retired.borrow() {
-            return None;
-        }
-        self.submitted
-            .fetch_max(id, std::sync::atomic::Ordering::SeqCst);
+        // The HTTP decoder reserves zero for unnumbered legacy calls.
+        // Give each such call a real sequence so its ordinary stop and
+        // later session deletion agree about what has been released.
+        let id = {
+            let mut submitted = self.submitted.lock().ok()?;
+            if *confirmed != *retired.borrow() {
+                return None;
+            }
+            let id = if id == 0 {
+                (*submitted).max(*confirmed).checked_add(1)?
+            } else {
+                id
+            };
+            if id <= *confirmed {
+                return None;
+            }
+            *submitted = (*submitted).max(id);
+            id
+        };
         let input = Input::Hosted(retired.clone(), id);
         tokio::select! {
             biased;
@@ -67,7 +81,11 @@ impl HostedInput {
     /// Confirm retirement once. A closed but untouched session must not
     /// release input held by another session on the same device.
     pub async fn stop(&self, device: &dyn DeviceNode, id: u64) -> Result<(), DeviceNodeError> {
-        self.retired.send_modify(|last| *last = (*last).max(id));
+        {
+            let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let id = if id == 0 { (*submitted).max(1) } else { id };
+            self.retired.send_modify(|last| *last = (*last).max(id));
+        }
         let _stop = self.stop.lock().await;
         let through = *self.retired.borrow();
         let done = *self.confirmed.read().await;
@@ -80,7 +98,7 @@ impl HostedInput {
             device.emergency_stop().await?;
             self.confirmed.write().await
         };
-        if through != u64::MAX || self.submitted.load(std::sync::atomic::Ordering::SeqCst) > done {
+        if through != u64::MAX || *self.submitted.lock().unwrap_or_else(|e| e.into_inner()) > done {
             device.emergency_stop().await?;
         }
         *confirmed = through;
