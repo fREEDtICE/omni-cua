@@ -303,13 +303,17 @@ impl RemoteDeviceNode {
         let payload = NodeAtomsRequest { atoms: batch };
         let req = req.timeout(ATOMS_TIMEOUT).json(&payload);
         crate::session_brain::direct::before_device(&payload.atoms)?;
-        let resp = if managed.is_none() && crate::session_brain::direct::mcp_input() {
-            self.send_direct(req, &payload.atoms).await?
-        } else {
-            req.send()
-                .await
-                .map_err(|err| disconnected_err("execute_atoms", &err))?
-        };
+        if managed.is_none() && crate::session_brain::direct::mcp_input() {
+            return self.send_direct(req, payload.atoms).await;
+        }
+        Self::read_atoms(req).await
+    }
+
+    async fn read_atoms(req: reqwest::RequestBuilder) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| disconnected_err("execute_atoms", &err))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(parse_node_error(status, resp).await);

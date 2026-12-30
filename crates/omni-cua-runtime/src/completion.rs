@@ -326,10 +326,18 @@ fn literal_clipboard_target(goal: &str) -> Option<ClipboardTarget> {
 }
 
 pub(crate) fn valid_receipts(atoms: &[AtomOp], receipts: &[AtomReceipt]) -> bool {
-    atoms.len() == receipts.len()
-        && atoms.iter().zip(receipts).enumerate().all(|(i, (op, r))| {
-            r.index == i && r.op == op.op_name() && r.ok && r.error_code.is_none()
-        })
+    valid_receipt_names(atoms.iter().map(AtomOp::op_name), receipts)
+}
+
+pub(crate) fn valid_receipt_names(
+    ops: impl ExactSizeIterator<Item = &'static str>,
+    receipts: &[AtomReceipt],
+) -> bool {
+    ops.len() == receipts.len()
+        && ops
+            .zip(receipts)
+            .enumerate()
+            .all(|(i, (op, r))| r.index == i && r.op == op && r.ok && r.error_code.is_none())
 }
 
 /// Runs at most one private, read-only probe on an explicit literal write goal. The

@@ -88,15 +88,28 @@ async fn unconfirmed_remote_write_can_recover_after_verified_retirement() {
 
 #[tokio::test]
 async fn dropped_input_needs_proof_before_stop_delete_or_handoff() {
-    recover_after_loss(true, Some(false)).await;
+    recover_after_loss(true, Some("")).await;
 }
 
 #[tokio::test]
 async fn gateway_timeout_needs_proof_before_stop_delete_or_handoff() {
-    recover_after_loss(true, Some(true)).await;
+    recover_after_loss(
+        true,
+        Some("HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
+    )
+    .await;
 }
 
-async fn recover_after_loss(legacy: bool, gateway_timeout: Option<bool>) {
+#[tokio::test]
+async fn incomplete_success_needs_proof_before_handoff() {
+    recover_after_loss(
+        true,
+        Some("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{"),
+    )
+    .await;
+}
+
+async fn recover_after_loss(legacy: bool, gateway_reply: Option<&'static str>) {
     let held = Arc::new(AtomicBool::new(false));
     let pressed = held.clone();
     let resume = Arc::new(Notify::new());
@@ -131,7 +144,8 @@ async fn recover_after_loss(legacy: bool, gateway_timeout: Option<bool>) {
             let size = headers
                 .get("content-length")
                 .map_or(0, |n| n.parse::<usize>().unwrap());
-            stream.read_exact(&mut vec![0; size]).await.unwrap();
+            let mut payload = vec![0; size];
+            stream.read_exact(&mut payload).await.unwrap();
             let route = request.split_whitespace().nth(1).unwrap();
             let mut extra = String::new();
             let body = if request.starts_with("DELETE ") {
@@ -145,25 +159,25 @@ async fn recover_after_loss(legacy: bool, gateway_timeout: Option<bool>) {
                 json!({"node_session_id":serial.to_string()})
             } else if route.ends_with("/atoms") {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    if let Some(proxy) = gateway_timeout {
-                        let (pressed, paused, applied) = (pressed.clone(), paused.clone(), applied.clone());
+                    if let Some(proxy) = gateway_reply {
+                        let (pressed, paused, applied) =
+                            (pressed.clone(), paused.clone(), applied.clone());
                         tokio::spawn(async move {
                             paused.notified().await;
                             pressed.store(true, Ordering::SeqCst);
                             applied.notify_one();
                         });
-                        if proxy {
-                            stream.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-                        }
+                        stream.write_all(proxy.as_bytes()).await.unwrap();
                     }
                     continue;
                 }
-                json!({"receipts":[]})
+                batch_receipts(&serde_json::from_slice(&payload).unwrap())
             } else {
                 assert!(route.ends_with("/stop"));
                 pressed.store(false, Ordering::SeqCst);
-                if (!legacy || (gateway_timeout.is_some() && enabled.load(Ordering::SeqCst)))
-                    && let Some(id) = headers.get("omni-direct-retire") {
+                if (!legacy || (gateway_reply.is_some() && enabled.load(Ordering::SeqCst)))
+                    && let Some(id) = headers.get("omni-direct-retire")
+                {
                     let ack = if enabled.load(Ordering::SeqCst) {
                         id.as_str()
                     } else {
@@ -185,7 +199,7 @@ async fn recover_after_loss(legacy: bool, gateway_timeout: Option<bool>) {
     let args = json!({"remote_node_url":url});
     let a = create(&mut tx, &mut rx, args.clone()).await;
     let b = create(&mut tx, &mut rx, args).await;
-    let batch = if gateway_timeout.is_some() {
+    let batch = if gateway_reply.is_some() {
         json!([{"op":"sleep","ms":1},{"op":"key_down","key":"shift"}])
     } else {
         json!([{"op":"sleep","ms":1}])
@@ -197,7 +211,7 @@ async fn recover_after_loss(legacy: bool, gateway_timeout: Option<bool>) {
     assert_eq!(recv_rpc(&mut rx).await["error"]["code"], -32000);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert_eq!(deletes.load(Ordering::SeqCst), 0);
-    if gateway_timeout.is_some() {
+    if gateway_reply.is_some() {
         for (id, action) in [(7, "stop_session"), (8, "delete_session")] {
             send_rpc(&mut tx, &call(id, action, json!({"session_id":a}))).await;
             let reply = recv_rpc(&mut rx).await;
@@ -397,4 +411,82 @@ async fn eof_reports_failure_when_the_local_driver_cannot_release_a_button() {
     let result = server.await.unwrap();
     assert!(!node.is_action_state_clean().await);
     assert!(result.unwrap_err().to_string().contains("unconfirmed"));
+}
+
+#[tokio::test]
+async fn replayed_down_receipt_cannot_confirm_key_up() {
+    let active = Arc::new(AtomicBool::new(false));
+    let held = active.clone();
+    let reset = active.clone();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let count = writes.clone();
+    let proof = Arc::new(AtomicBool::new(false));
+    let enabled = proof.clone();
+    let next = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/node/v1/sessions",
+            post(move || {
+                let sid = next.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    (
+                        [("omni-device-key", "ef".repeat(32))],
+                        Json(json!({"node_session_id":sid.to_string()})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/atoms",
+            post(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.store(true, Ordering::SeqCst);
+                async {
+                    Json(json!({"receipts":[{"index":0,"op":"key_down","ok":true,"elapsed_ms":1}]}))
+                }
+            }),
+        )
+        .route(
+            "/node/v1/sessions/{id}/stop",
+            post(move |request: axum::http::HeaderMap| {
+                let mut headers = axum::http::HeaderMap::new();
+                if enabled.load(Ordering::SeqCst) {
+                    reset.store(false, Ordering::SeqCst);
+                    headers.insert("omni-direct-retired", request["omni-direct-retire"].clone());
+                }
+                async move { (headers, Json(json!({"stopped":true}))) }
+            }),
+        );
+    let (url, node) = spawn_router(router).await.unwrap();
+    let (mut tx, mut rx, server) = connect(GuardedLocalFactory::default());
+    let args = json!({"remote_node_url":url});
+    let a = create(&mut tx, &mut rx, args.clone()).await;
+    let b = create(&mut tx, &mut rx, args).await;
+    let key = |id, s: &str, op: &str| {
+        call(
+            id,
+            "execute_atoms",
+            json!({"session_id":s,"atoms":[{"op":op,"key":"shift"}]}),
+        )
+    };
+    send_rpc(&mut tx, &key(2, &a, "key_down")).await;
+    assert_eq!(recv_rpc(&mut rx).await["result"]["isError"], false);
+    send_rpc(&mut tx, &key(3, &a, "key_up")).await;
+    let up = recv_rpc(&mut rx).await;
+    send_rpc(&mut tx, &key(4, &b, "key_down")).await;
+    let blocked = recv_rpc(&mut rx).await;
+    assert_eq!(writes.load(Ordering::SeqCst), 2, "{up} {blocked}");
+    assert_eq!(up["result"]["isError"], true);
+    assert_eq!(blocked["error"]["code"], -32000);
+    assert!(active.load(Ordering::SeqCst));
+    proof.store(true, Ordering::SeqCst);
+    send_rpc(&mut tx, &call(5, "stop_session", json!({"session_id":a}))).await;
+    assert_eq!(
+        recv_rpc(&mut rx).await["result"]["structuredContent"]["stopped"],
+        true
+    );
+    assert!(!active.load(Ordering::SeqCst));
+    drop(tx);
+    server.await.unwrap().unwrap();
+    node.abort();
 }

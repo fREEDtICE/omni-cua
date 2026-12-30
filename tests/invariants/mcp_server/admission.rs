@@ -15,6 +15,17 @@ fn connect(
     let server = tokio::spawn(serve_mcp_io(Arc::new(factory), input, output));
     (tx, BufReader::new(rx), server)
 }
+fn batch_receipts(body: &Value) -> Value {
+    let receipts: Vec<_> = body["atoms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(index, atom)| json!({"index":index,"op":atom["op"],"ok":true,"elapsed_ms":1}))
+        .collect();
+    json!({"receipts":receipts})
+}
+
 fn local() -> Value {
     json!({"endpoint":{"kind":"local_desktop"}})
 }

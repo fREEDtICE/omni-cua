@@ -41,8 +41,8 @@ impl RemoteDeviceNode {
     pub(super) async fn send_direct(
         &self,
         req: reqwest::RequestBuilder,
-        atoms: &[AtomOp],
-    ) -> Result<reqwest::Response, DeviceNodeError> {
+        atoms: Vec<AtomOp>,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let loss = if atoms.iter().all(|atom| {
             matches!(
                 atom,
@@ -93,7 +93,7 @@ impl RemoteDeviceNode {
             }
             let mut retirement = fence.retired.subscribe();
             let stop = || Self::stop_ack(client.post(&url), Some(serial));
-            let request = req.header("omni-direct-input", serial).send();
+            let request = Self::read_atoms(req.header("omni-direct-input", serial));
             tokio::pin!(request);
             // The write, not the stop RPC, owns compensation. An old node
             // can still press after the caller has received a timeout or
@@ -116,17 +116,18 @@ impl RemoteDeviceNode {
                     }
                 },
             };
-            // Return the request result promptly, independently of settling
-            // a write that can still reach the device through a gateway.
-            let lost = !response
-                .as_ref()
-                .is_ok_and(|r| r.status() == reqwest::StatusCode::OK);
+            // Never hand off the device on headers alone. The write guard
+            // spans body decoding and proof of each corresponding action.
+            let response = response.and_then(|receipts| {
+                crate::completion::valid_receipts(&atoms, &receipts)
+                    .then_some(receipts)
+                    .ok_or_else(uncertain)
+            });
+            let lost = response.is_err();
             if lost {
                 fence.loss.fetch_max(loss, Ordering::AcqRel);
             }
-            let detached = tx
-                .send(response.map_err(|e| disconnected_err("execute_atoms", &e)))
-                .is_err();
+            let detached = tx.send(response).is_err();
             if lost && loss == LOST_WRITE && !seals {
                 // Own the same read guard through compensation. A generic
                 // stop can release a late key but cannot rule out another.

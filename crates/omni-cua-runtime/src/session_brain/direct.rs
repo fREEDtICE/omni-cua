@@ -53,7 +53,7 @@ impl Held {
         atoms: Vec<AtomOp>,
     ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         // Keep down intents across cancellation and partial results.
-        let count = atoms.len();
+        let expected: Vec<_> = atoms.iter().map(AtomOp::op_name).collect();
         let mut completed = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for atom in &atoms {
             completed.record_executed(atom);
@@ -66,8 +66,7 @@ impl Held {
         }
         let result = device.execute_atoms(atoms).await;
         if let Ok(receipts) = &result
-            && receipts.len() == count
-            && receipts.iter().all(|r| r.ok)
+            && crate::completion::valid_receipt_names(expected.into_iter(), receipts)
         {
             *self.0.lock().unwrap_or_else(|e| e.into_inner()) = completed;
         }

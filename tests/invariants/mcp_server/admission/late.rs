@@ -56,7 +56,7 @@ async fn delayed_remote(factory: bool, failed_stop: Option<bool>) {
                     gate.acquire().await.unwrap().forget();
                     down.store(true, Ordering::SeqCst);
                     headers.notified().await;
-                    Json(json!({"receipts":[]}))
+                    Json(batch_receipts(&body))
                 }
             }),
         )
@@ -193,13 +193,13 @@ async fn failed_task_cleanup_or_lost_write_reply_fences_an_alias() {
             )
             .route(
                 "/node/v1/sessions/{id}/atoms",
-                post(move || {
+                post(move |Json(body): Json<Value>| {
                     let n = seen.fetch_add(1, Ordering::SeqCst);
                     async move {
                         if lost && n == 0 {
                             String::from("incomplete").into_response()
                         } else {
-                            Json(json!({"receipts":[]})).into_response()
+                            Json(batch_receipts(&body)).into_response()
                         }
                     }
                 }),
@@ -210,10 +210,14 @@ async fn failed_task_cleanup_or_lost_write_reply_fences_an_alias() {
             )
             .route(
                 "/node/v1/sessions/{id}/stop",
-                post(move || {
+                post(move |req: axum::http::HeaderMap| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     let ok = release.load(Ordering::SeqCst);
-                    async move { Json(json!({"stopped":ok})) }
+                    let mut headers = axum::http::HeaderMap::new();
+                    if lost && ok {
+                        headers.insert("omni-direct-retired", req["omni-direct-retire"].clone());
+                    }
+                    async move { (headers, Json(json!({"stopped":ok}))) }
                 }),
             );
         let (url, srv) = spawn_router(app).await.unwrap();

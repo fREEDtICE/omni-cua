@@ -311,7 +311,9 @@ async fn legacy_write_on_eof(delete_ok: bool, proxy: bool, failed: Option<bool>)
                         return Err(axum::http::StatusCode::GATEWAY_TIMEOUT);
                     }
                     worker.await.unwrap();
-                    Ok(Json(json!({"receipts":[]})))
+                    Ok(Json(
+                        json!({"receipts":[{"index":0,"op":"key_down","ok":true,"elapsed_ms":1}]}),
+                    ))
                 }
             }),
         )
