@@ -1,5 +1,5 @@
 use super::{
-    Driver, Failure,
+    DISCONNECTED, Driver, Failure,
     device::{EvidenceFact, Region, Tree},
     storage::now,
 };
@@ -89,7 +89,7 @@ pub(super) async fn screen(
                 },
             });
         }
-        rx.changed().await.map_err(|_| "device disconnected")?;
+        rx.changed().await.map_err(|_| DISCONNECTED)?;
     }
 }
 
