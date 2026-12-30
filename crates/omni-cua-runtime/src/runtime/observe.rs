@@ -3,6 +3,7 @@ use super::{
     device::{EvidenceFact, Region, Tree},
     storage::now,
 };
+use crate::model_protocol::{Diagnostic, tagged_fields, typed};
 use crate::{DeviceNode, FrameReceiver, planner::context::Answer};
 use omni_cua_model::{ModelImage, ModelTransport};
 use omni_cua_protocol::{FramePacket, ScanRequest};
@@ -19,16 +20,24 @@ use tokio::time::timeout;
 enum Query {
     Screenshot {},
     ForegroundWindow {},
-    Accessibility {
-        scope: Region,
-        role: Option<String>,
-        name: Option<String>,
-    },
-    History {
-        task_id: String,
-        offset: Option<usize>,
-        length: Option<usize>,
-    },
+    Accessibility(#[serde(deserialize_with = "tagged_fields")] Accessibility),
+    History(#[serde(deserialize_with = "tagged_fields")] History),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Accessibility {
+    scope: Region,
+    role: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    task_id: String,
+    offset: Option<usize>,
+    length: Option<usize>,
 }
 
 pub(super) struct Frame {
@@ -161,36 +170,76 @@ enum Reading {
     History(Value),
 }
 
+fn parse_query(value: Value, index: usize) -> Result<Query, Diagnostic> {
+    let at = format!("arguments.queries[{index}]");
+    let has_tag = value.get("type").is_some_and(Value::is_string);
+    typed(value, &at, "only declared query fields").map_err(|mut error| {
+        if error.field == at
+            && (error.code == "invalid_enum" || !has_tag && error.code == "invalid_type")
+        {
+            error.field.push_str(".type");
+        }
+        // The protocol already describes all queries once in the prefix.
+        // A batch can return 32 independent diagnostics in one context.
+        error.expected = match error.field.rsplit('.').next() {
+            Some("type") => "screenshot|foreground_window|accessibility|history",
+            Some("scope") => "active_window|focused_element",
+            Some("task_id") => "historical task ID string",
+            Some("offset") => "nonnegative integer",
+            Some("length") => "integer 1..4096",
+            Some("role" | "name") => "string",
+            _ => error.expected,
+        };
+        error
+    })
+}
+
 async fn query(
-    value: Value,
+    item: (usize, Value),
     node: &dyn DeviceNode,
     frames: &FrameReceiver,
     history: &[Answer],
     model: &str,
     after: Option<u64>,
-) -> Result<Reading, &'static str> {
-    let q: Query = serde_json::from_value(value).map_err(|_| "invalid structured query")?;
+) -> Result<Reading, Diagnostic> {
+    let (index, value) = item;
+    let q = parse_query(value, index)?;
     match q {
-        Query::Screenshot {} => screen(node, frames, after).await.map(Reading::Frame),
+        Query::Screenshot {} => screen(node, frames, after)
+            .await
+            .map(Reading::Frame)
+            .map_err(Into::into),
         Query::ForegroundWindow {} => node
             .scan(ScanRequest::default())
             .await
             .map(|s| Reading::Window(s.profile.foreground))
-            .map_err(|_| "foreground unavailable"),
-        Query::Accessibility { scope, role, name } => {
+            .map_err(|_| Diagnostic::from("foreground unavailable")),
+        Query::Accessibility(Accessibility { scope, role, name }) => {
             let mut tree = tree(node, model, scope).await?;
             tree.filter(role.as_deref(), name.as_deref());
             Ok(Reading::Tree(tree))
         }
-        Query::History {
+        Query::History(History {
             task_id,
             offset,
             length,
-        } => history
-            .iter()
-            .find(|a| a.task_id == task_id)
-            .map(|a| Reading::History(a.range(offset.unwrap_or_default(), length.unwrap_or(4096))))
-            .ok_or("history unavailable"),
+        }) => {
+            let invalid =
+                |key, rule| Diagnostic::rule(format!("arguments.queries[{index}].{key}"), rule);
+            let length = length.unwrap_or(4096);
+            if !(1..=4096).contains(&length) {
+                return Err(invalid("length", "1..4096 characters"));
+            }
+            let answer = history
+                .iter()
+                .find(|a| a.task_id == task_id)
+                .ok_or_else(|| invalid("task_id", "history unavailable"))?;
+            let slice = answer.range(offset.unwrap_or_default(), length);
+            if slice.get("error").is_some() {
+                return Err(invalid("offset", "offset within history"));
+            }
+            Ok(Reading::History(slice))
+        }
     }
 }
 
@@ -242,16 +291,17 @@ impl Driver<'_> {
         let node = self.node;
         self.trace
             .mark(json!({"event":"observe_start","queries":items.len()}));
-        let readings = futures_util::future::join_all(items.into_iter().map(|v| async {
-            let result = timeout(
-                Duration::from_secs(1),
-                query(v, node, frames, &history, model, after),
-            )
-            .await
-            .unwrap_or(Err("query timeout"));
-            (now(), result)
-        }))
-        .await;
+        let readings =
+            futures_util::future::join_all(items.into_iter().enumerate().map(|item| async {
+                let result = timeout(
+                    Duration::from_secs(1),
+                    query(item, node, frames, &history, model, after),
+                )
+                .await
+                .unwrap_or_else(|_| Err("query timeout".into()));
+                (now(), result)
+            }))
+            .await;
         self.trace
             .mark(json!({"event":"observe_end","readings":readings.len()}));
         let mut results = vec![];
@@ -283,7 +333,7 @@ impl Driver<'_> {
                 }
                 Ok(Reading::Window(None)) => json!({"error":"foreground unavailable"}),
                 Ok(Reading::History(h)) => h,
-                Err(e) => json!({"error":e}),
+                Err(e) => json!({"error":e.message(),"diagnostic":e}),
             };
             result["received_ms"] = json!(ts);
             results.push(result)
@@ -403,6 +453,63 @@ impl Driver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn query_diagnostics_preserve_serde_tagged_payloads() {
+        for value in [
+            json!({"type":"accessibility","scope":{"focused_element":{}}}),
+            json!(["accessibility", "focused_element", null, null]),
+        ] {
+            assert!(matches!(
+                parse_query(value, 0),
+                Ok(Query::Accessibility(Accessibility {
+                    scope: Region::FocusedElement,
+                    role: None,
+                    name: None,
+                }))
+            ));
+        }
+        assert!(parse_query(json!(["accessibility", "active_window"]), 0).is_err());
+    }
+
+    #[test]
+    fn malformed_query_fields_retain_their_index_and_safe_path() {
+        for (v, key) in [
+            (
+                json!({"type":"history","task_id":"t","length":"PRIVATE_MARKER"}),
+                "length",
+            ),
+            (
+                json!({"type":"history","task_id":"t","offset":-1}),
+                "offset",
+            ),
+            (json!({"type":"history","task_id":false}), "task_id"),
+            (json!({"type":"history"}), "task_id"),
+            (
+                json!({"type":"accessibility","scope":"PRIVATE_MARKER"}),
+                "scope",
+            ),
+            (
+                json!({"type":"accessibility","scope":"focused_element","role":false}),
+                "role",
+            ),
+            (
+                json!({"type":"accessibility","scope":"active_window","name":[]}),
+                "name",
+            ),
+            (json!({"type":"PRIVATE_MARKER"}), "type"),
+        ] {
+            let err = parse_query(v, 7).err().unwrap();
+            assert_eq!(err.field, format!("arguments.queries[7].{key}"));
+            assert!(!err.message().contains("PRIVATE_MARKER"));
+        }
+        for bad in [
+            json!({"type":"foreground_window","PRIVATE_MARKER":1}),
+            json!({"type":"screenshot","focus":true}),
+            json!({"history":{"task_id":"t"}}),
+        ] {
+            assert!(parse_query(bad, 0).is_err());
+        }
+    }
     #[test]
     fn observe_only_batch_does_not_clear_a_warning_without_progress() {
         let mut progress = Progress::default();
