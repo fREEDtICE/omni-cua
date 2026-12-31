@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 mod guidance;
 mod keys;
 mod observations;
+mod rejections;
 
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
@@ -60,6 +61,17 @@ async fn run_script<F: Future<Output = Vec<u8>> + Send + 'static>(
     provider: &str,
     respond: impl Fn(usize) -> F + Clone + Send + Sync + 'static,
 ) -> (String, Vec<Value>) {
+    run_script_env(router, goal, stream, provider, Vec::new(), respond).await
+}
+
+async fn run_script_env<F: Future<Output = Vec<u8>> + Send + 'static>(
+    router: Router,
+    goal: &str,
+    stream: bool,
+    provider: &str,
+    env: Vec<(&'static str, String)>,
+    respond: impl Fn(usize) -> F + Clone + Send + Sync + 'static,
+) -> (String, Vec<Value>) {
     let (node, nh) = spawn_http_router(router).await;
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
@@ -74,7 +86,11 @@ async fn run_script<F: Future<Output = Vec<u8>> + Send + 'static>(
         }),
     );
     let (url, mh) = spawn_http_router(model).await;
-    let (api, _server) = spawn_omni_cua_serve(None);
+    let vars: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let (api, _server) = spawn_with_env(None, &vars);
     let client = reqwest::Client::new();
     let created:Value=client.post(format!("{api}/v1/sessions")).json(&json!({
         "remote_node_url":node,"model":{"provider":provider,"model":"vision","base_url":format!("{url}/v1"),
