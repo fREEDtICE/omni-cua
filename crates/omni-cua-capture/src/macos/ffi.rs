@@ -7,14 +7,19 @@
 //! (zero `unsafe impl Send/Sync`).
 #![allow(unsafe_code)]
 
+use super::{CaptureCommand, CaptureControl, SuppressFramesGuard};
 use crate::latest_frame::LatestFrameSlot;
-use crate::pipeline::{BgraFrameProcessor, CaptureError, FrameEncoding, compute_scaled_dimensions};
+use crate::pipeline::{
+    BgraFrameProcessor, CaptureError, FrameEncoding, resolve_capture_dimensions,
+};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_graphics::{CGMainDisplayID, CGPreflightScreenCaptureAccess};
+use objc2_core_graphics::{
+    CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
@@ -29,102 +34,11 @@ use objc2_screen_capture_kit::{
 };
 use omni_cua_protocol::StreamConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Debug)]
-struct CaptureControlState {
-    stopped: bool,
-    pending_switch: Option<(u32, mpsc::SyncSender<Result<(), CaptureError>>)>,
-}
-
-#[derive(Debug)]
-struct CaptureControl {
-    state: Mutex<CaptureControlState>,
-    cvar: Condvar,
-}
-
-impl CaptureControl {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(CaptureControlState {
-                stopped: false,
-                pending_switch: None,
-            }),
-            cvar: Condvar::new(),
-        }
-    }
-
-    fn request_stop(&self) {
-        let mut st = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        st.stopped = true;
-        // Dropping any pending reply sender immediately wakes waiting callers with Disconnected.
-        let _ = st.pending_switch.take();
-        self.cvar.notify_all();
-    }
-
-    fn request_switch(
-        &self,
-        display_id: u32,
-    ) -> Result<mpsc::Receiver<Result<(), CaptureError>>, CaptureError> {
-        let mut st = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if st.stopped {
-            return Err(CaptureError::Disconnected(
-                "capture stream is already stopped".to_string(),
-            ));
-        }
-        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), CaptureError>>(1);
-        st.pending_switch = Some((display_id, reply_tx));
-        self.cvar.notify_all();
-        Ok(reply_rx)
-    }
-
-    fn wait_next_switch(&self) -> Option<(u32, mpsc::SyncSender<Result<(), CaptureError>>)> {
-        let mut st = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        loop {
-            if st.stopped {
-                let _ = st.pending_switch.take();
-                return None;
-            }
-            if let Some(req) = st.pending_switch.take() {
-                return Some(req);
-            }
-            st = match self.cvar.wait(st) {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-        }
-    }
-}
-
-struct SuppressFramesGuard<'a> {
-    flag: &'a AtomicBool,
-}
-
-impl<'a> SuppressFramesGuard<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        Self { flag }
-    }
-}
-
-impl Drop for SuppressFramesGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
-    }
-}
 
 struct OutputIvars {
     processor: Mutex<BgraFrameProcessor>,
@@ -207,6 +121,14 @@ impl CaptureOutputDelegate {
             Err(poisoned) => poisoned.into_inner(),
         };
         proc_guard.reset_for_display_switch();
+    }
+
+    fn update_capture_config(&self, max_long_edge: u32, target_fps: u16, reset_gate: bool) {
+        let mut proc_guard = match self.ivars().processor.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        proc_guard.update_capture_config(max_long_edge, target_fps, reset_gate);
     }
 
     fn suppress_frames_guard(&self) -> SuppressFramesGuard<'_> {
@@ -345,18 +267,40 @@ impl MacosScreenCapture {
     /// `updateContentFilter` + `updateConfiguration`, resetting the L1 diff gate so the new
     /// display immediately emits a fresh keyframe without tearing down the session.
     pub fn switch_display(&self, display_id: u32) -> Result<(), CaptureError> {
-        let reply_rx = self.control.request_switch(display_id)?;
-        let switch_timeout = STARTUP_TIMEOUT
+        self.send_control_op(
+            CaptureCommand::SwitchDisplay(display_id),
+            "macOS capture stream stopped or superseded during display switch",
+            &format!("timed out hot-switching macOS capture stream to display {display_id}"),
+        )
+    }
+
+    /// Updates the active `SCStream` capture dimensions and frame interval to match `config`.
+    pub fn update_config(&self, config: StreamConfig) -> Result<(), CaptureError> {
+        self.send_control_op(
+            CaptureCommand::UpdateConfig(config),
+            "macOS capture stream stopped or superseded during stream config update",
+            "timed out updating macOS capture stream configuration",
+        )
+    }
+
+    fn send_control_op(
+        &self,
+        cmd: CaptureCommand,
+        disconnected_msg: &str,
+        timeout_msg: &str,
+    ) -> Result<(), CaptureError> {
+        let reply_rx = self.control.request_op(cmd)?;
+        let op_timeout = STARTUP_TIMEOUT
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(1));
-        match reply_rx.recv_timeout(switch_timeout) {
+        match reply_rx.recv_timeout(op_timeout) {
             Ok(res) => res,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CaptureError::Disconnected(
-                "macOS capture stream stopped or superseded during display switch".to_string(),
-            )),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(CaptureError::Unavailable(format!(
-                "timed out hot-switching macOS capture stream to display {display_id}"
-            ))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(CaptureError::Disconnected(disconnected_msg.to_string()))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(CaptureError::Unavailable(timeout_msg.to_string()))
+            }
         }
     }
 
@@ -508,18 +452,68 @@ fn fetch_shareable_display(
     })?
 }
 
-fn build_filter_and_config(
+fn build_content_filter(display: &SCDisplay) -> Retained<SCContentFilter> {
+    let empty_windows = NSArray::new();
+    // SAFETY: `display` and `empty_windows` are valid Objective-C objects for initializing a
+    // full-display `SCContentFilter`.
+    unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &empty_windows,
+        )
+    }
+}
+
+struct DisplayModeDims {
+    pixel: Option<(u32, u32)>,
+    logical: Option<(u32, u32)>,
+}
+
+fn query_display_mode_dims(display_id: u32) -> DisplayModeDims {
+    let Some(mode) = CGDisplayCopyDisplayMode(display_id) else {
+        return DisplayModeDims {
+            pixel: None,
+            logical: None,
+        };
+    };
+    let pixel = match (
+        u32::try_from(CGDisplayMode::pixel_width(Some(&mode))),
+        u32::try_from(CGDisplayMode::pixel_height(Some(&mode))),
+    ) {
+        (Ok(w), Ok(h)) if w > 0 && h > 0 => Some((w, h)),
+        _ => None,
+    };
+    let logical = match (
+        u32::try_from(CGDisplayMode::width(Some(&mode))),
+        u32::try_from(CGDisplayMode::height(Some(&mode))),
+    ) {
+        (Ok(w), Ok(h)) if w > 0 && h > 0 => Some((w, h)),
+        _ => None,
+    };
+    DisplayModeDims { pixel, logical }
+}
+
+fn build_stream_config(
     display: &SCDisplay,
     config: &StreamConfig,
-) -> (Retained<SCContentFilter>, Retained<SCStreamConfiguration>) {
+) -> (Retained<SCStreamConfiguration>, (u32, u32)) {
     // SAFETY: `display` is a valid retained `SCDisplay` returned by `SCShareableContent`.
-    let (src_w, src_h) = unsafe {
+    let (display_id, logical_w, logical_h) = unsafe {
+        let id = display.displayID();
         let w = u32::try_from(display.width()).unwrap_or(1280).max(1);
         let h = u32::try_from(display.height()).unwrap_or(800).max(1);
-        (w, h)
+        (id, w, h)
     };
-    let (cap_w, cap_h) =
-        compute_scaled_dimensions(src_w, src_h, config.max_long_edge).unwrap_or((src_w, src_h));
+    let mode_dims = query_display_mode_dims(display_id);
+    let (cap_w, cap_h) = resolve_capture_dimensions(
+        logical_w,
+        logical_h,
+        mode_dims.pixel,
+        mode_dims.logical,
+        config.max_long_edge,
+    )
+    .unwrap_or((logical_w, logical_h));
     let fps = i32::from(config.target_fps.clamp(1, 60));
 
     // SAFETY: `SCStreamConfiguration::new` allocates a default ScreenCaptureKit config object;
@@ -534,18 +528,7 @@ fn build_filter_and_config(
         cfg.setShowsCursor(true);
         cfg
     };
-
-    let empty_windows = NSArray::new();
-    // SAFETY: `display` and `empty_windows` are valid Objective-C objects for initializing a
-    // full-display `SCContentFilter`.
-    let filter = unsafe {
-        SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            display,
-            &empty_windows,
-        )
-    };
-    (filter, sc_config)
+    (sc_config, (cap_w, cap_h))
 }
 
 fn run_completion_op<F>(op_name: &str, invoke: F) -> Result<(), CaptureError>
@@ -579,15 +562,22 @@ where
     })?
 }
 
+struct ManagerStreamState {
+    display_id: Option<u32>,
+    config: StreamConfig,
+    capture_dims: (u32, u32),
+}
+
 fn apply_display_switch(
     stream: &SCStream,
     delegate: &CaptureOutputDelegate,
     queue: &DispatchQueue,
-    config: &StreamConfig,
     display_id: u32,
+    state: &mut ManagerStreamState,
 ) -> Result<(), CaptureError> {
     let display = fetch_shareable_display(Some(display_id))?;
-    let (new_filter, new_cfg) = build_filter_and_config(&display, config);
+    let new_filter = build_content_filter(&display);
+    let (new_cfg, new_dims) = build_stream_config(&display, &state.config);
     // Suppress outgoing frames across filter + config transition so neither trailing old-display
     // frames nor stretched intermediate-aspect frames leak into LatestFrameSlot.
     let _suppress = delegate.suppress_frames_guard();
@@ -614,6 +604,52 @@ fn apply_display_switch(
     // very first frame of the newly active display emits as a fresh keyframe.
     queue.exec_sync(|| {});
     delegate.reset_for_display_switch();
+    state.display_id = Some(display_id);
+    state.capture_dims = new_dims;
+    Ok(())
+}
+
+fn apply_config_update(
+    stream: &SCStream,
+    delegate: &CaptureOutputDelegate,
+    queue: &DispatchQueue,
+    new_config: StreamConfig,
+    state: &mut ManagerStreamState,
+) -> Result<(), CaptureError> {
+    let display = fetch_shareable_display(state.display_id)?;
+    let (new_sc_cfg, new_dims) = build_stream_config(&display, &new_config);
+    let target_fps = new_config.target_fps.clamp(1, 60);
+    let current_fps = state.config.target_fps.clamp(1, 60);
+    let dims_changed = new_dims != state.capture_dims;
+
+    if target_fps == current_fps && !dims_changed {
+        delegate.update_capture_config(new_config.max_long_edge, new_config.target_fps, false);
+        state.config.max_long_edge = new_config.max_long_edge;
+        state.config.target_fps = new_config.target_fps;
+        return Ok(());
+    }
+
+    let _suppress = dims_changed.then(|| delegate.suppress_frames_guard());
+    run_completion_op("updateConfiguration", |block| {
+        // SAFETY: `stream`, `new_sc_cfg`, and `block` are valid Objective-C objects.
+        unsafe {
+            stream.updateConfiguration_completionHandler(&new_sc_cfg, Some(block));
+        }
+    })?;
+    if dims_changed {
+        // Drain any queued pre-update frames on the serial GCD queue before updating hardware
+        // capture geometry on the processor and resetting the L1 reference for a fresh keyframe.
+        queue.exec_sync(|| {});
+    }
+    delegate.update_capture_config(
+        new_config.max_long_edge,
+        new_config.target_fps,
+        dims_changed,
+    );
+
+    state.config.max_long_edge = new_config.max_long_edge;
+    state.config.target_fps = new_config.target_fps;
+    state.capture_dims = new_dims;
     Ok(())
 }
 
@@ -632,7 +668,10 @@ fn run_capture_manager(
             return;
         }
     };
-    let (filter, sc_config) = build_filter_and_config(&display, &config);
+    // SAFETY: `display` is a valid retained `SCDisplay` returned by `SCShareableContent`.
+    let initial_display_id = unsafe { display.displayID() };
+    let filter = build_content_filter(&display);
+    let (sc_config, initial_capture_dims) = build_stream_config(&display, &config);
 
     let slot_arc = Arc::new(slot);
     let delegate = CaptureOutputDelegate::new(
@@ -696,8 +735,21 @@ fn run_capture_manager(
         }
     }
 
-    while let Some((display_id, reply)) = control.wait_next_switch() {
-        let res = apply_display_switch(&stream, &delegate, &queue, &config, display_id);
+    let mut state = ManagerStreamState {
+        display_id: Some(initial_display_id),
+        config,
+        capture_dims: initial_capture_dims,
+    };
+
+    while let Some((cmd, reply)) = control.wait_next_op() {
+        let res = match cmd {
+            CaptureCommand::SwitchDisplay(display_id) => {
+                apply_display_switch(&stream, &delegate, &queue, display_id, &mut state)
+            }
+            CaptureCommand::UpdateConfig(new_config) => {
+                apply_config_update(&stream, &delegate, &queue, new_config, &mut state)
+            }
+        };
         let _ = reply.send(res);
     }
     stop_stream_gracefully(&stream, output_proto, &queue);

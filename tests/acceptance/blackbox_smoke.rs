@@ -11,6 +11,7 @@ mod e2e_harness;
 mod live_macos;
 mod mcp_stdio;
 mod native_tools;
+mod node_security_e2e;
 mod number_shuffle;
 mod planner;
 mod playbook;

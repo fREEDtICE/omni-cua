@@ -168,6 +168,9 @@ pub trait LocalDisplayController: Send + Sync {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, DeviceNodeError>;
     fn active_display(&self) -> DisplayInfo;
     async fn switch_display(&self, display_id: &str) -> Result<DisplayInfo, DeviceNodeError>;
+    async fn configure_stream(&self, _cfg: &StreamConfig) -> Result<(), DeviceNodeError> {
+        Ok(())
+    }
     async fn locate_app_display(
         &self,
         app_id: Option<&str>,
@@ -261,6 +264,9 @@ impl<S: SystemScanner, D: ActionDriver + 'static> DeviceNode for LocalDeviceNode
     }
     async fn subscribe_frames(&self, cfg: StreamConfig) -> Result<FrameReceiver, DeviceNodeError> {
         validate_frame_thresholds(&cfg)?;
+        if let Some(controller) = self.current_display_controller() {
+            controller.configure_stream(&cfg).await?;
+        }
         Ok(self.subscription.subscribe(cfg, &self.frame_rx).await)
     }
 

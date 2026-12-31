@@ -511,6 +511,61 @@ impl crate::device_node::LocalDisplayController for MacosLocalDisplayController 
         Ok(target)
     }
 
+    async fn configure_stream(
+        &self,
+        cfg: &omni_cua_protocol::StreamConfig,
+    ) -> Result<(), DeviceNodeError> {
+        let _switch_guard = self.switch_lock.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: "macOS capture stream is already shut down".to_string(),
+            });
+        }
+        let capture = {
+            let guard = match self.capture.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.clone()
+        }
+        .ok_or_else(|| DeviceNodeError::Disconnected {
+            code: AtomErrorCode::DeviceDisconnected,
+            message: "macOS capture stream is already shut down".to_string(),
+        })?;
+        let cfg_cloned = cfg.clone();
+
+        tokio::task::spawn_blocking(move || capture.update_config(cfg_cloned))
+            .await
+            .map_err(|err| DeviceNodeError::Disconnected {
+                code: AtomErrorCode::InternalError,
+                message: format!("stream config update task failed: {err}"),
+            })?
+            .map_err(|err| {
+                let code = match err {
+                    omni_cua_capture::CaptureError::Disconnected(_) => {
+                        AtomErrorCode::DeviceDisconnected
+                    }
+                    omni_cua_capture::CaptureError::PermissionDenied(_) => {
+                        AtomErrorCode::PermissionDenied
+                    }
+                    _ => AtomErrorCode::InternalError,
+                };
+                DeviceNodeError::Disconnected {
+                    code,
+                    message: err.to_string(),
+                }
+            })?;
+
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DeviceNodeError::Disconnected {
+                code: AtomErrorCode::DeviceDisconnected,
+                message: "macOS capture stream shut down during stream config update".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn locate_app_display(
         &self,
         app_id: Option<&str>,
