@@ -29,6 +29,23 @@ async fn assert_failure(task: tokio::task::JoinHandle<String>, expected: &str) {
     assert!(reason.contains(expected), "{reason}");
 }
 
+async fn await_refresh(
+    session: &mut Session,
+    task: &mut tokio::task::JoinHandle<String>,
+    frame_seq: u64,
+) -> (Value, tokio::sync::oneshot::Sender<String>) {
+    let (next, reply) = tokio::select! {
+        result = &mut *task => panic!(
+            "task terminated before stale completion refreshed: {}",
+            result.unwrap()
+        ),
+        next = session.turn() => next,
+    };
+    assert_message(&next, "completion_deferred");
+    assert_message(&next, &format!(r#""frame_seq":{frame_seq}"#));
+    (next, reply)
+}
+
 fn frame(seq: u64) -> Option<String> {
     grayscale(&vec![if seq == 1 { 0 } else { 255 }; 640 * 400])
 }
@@ -625,6 +642,12 @@ async fn e2e_14_changed_final_text_batch_keeps_a_read_only_decision() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         reply.send(FINISH.to_owned()).unwrap();
+        if reverted && max_steps > 3 {
+            let (_, refreshed) = await_refresh(&mut session, &mut task, 3).await;
+            assert_eq!(dev.publish_next_frame(), 4);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            refreshed.send(FINISH.to_owned()).unwrap();
+        }
         if reverted {
             assert_failure(task, "stale").await;
             assert_eq!(session.status().await["completed_tasks"], 0);
@@ -795,7 +818,7 @@ async fn e2e_21_confirmation_must_match_the_original_batch_and_values() {
 #[tokio::test]
 async fn e2e_14_missing_initial_image_cannot_disable_observation_validation() {
     for same_turn in [true, false] {
-        let (mut session, dev, task) = launch(
+        let (mut session, dev, mut task) = launch(
             |n| {
                 if n == 1 {
                     None
@@ -824,6 +847,11 @@ async fn e2e_14_missing_initial_image_cannot_disable_observation_validation() {
         assert_eq!(dev.publish_next_frame(), 3);
         tokio::time::sleep(Duration::from_millis(100)).await;
         reply.send(FINISH.to_owned()).unwrap();
+        let (fresh, refreshed) = await_refresh(&mut session, &mut task, 3).await;
+        assert!(fresh.to_string().contains(&frame(1).unwrap()));
+        assert_eq!(dev.publish_next_frame(), 4);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        refreshed.send(FINISH.to_owned()).unwrap();
         assert_failure(task, "stale").await;
         assert_eq!(session.status().await["completed_tasks"], 0);
     }
@@ -847,7 +875,7 @@ async fn e2e_14_receipt_turn_pins_the_image_even_without_a_baseline() {
         } else {
             alternating
         };
-        let (mut session, dev, task) = launch(png, 4).await;
+        let (mut session, dev, mut task) = launch(png, 4).await;
         let ops = ["a", "b", "c"].map(|s| json!({"op":"text_input","text":s}));
         send(&mut session, json!({"atoms":ops}).to_string()).await;
         publish_after_execution(&dev).await;
@@ -877,6 +905,13 @@ async fn e2e_14_receipt_turn_pins_the_image_even_without_a_baseline() {
             decision.send(FINISH.into()).unwrap();
         }
         if revert {
+            let refresh_seq = if next.is_empty() { 3 } else { 4 };
+            let (_, refreshed) = await_refresh(&mut session, &mut task, refresh_seq).await;
+            assert_eq!(dev.publish_next_frame(), refresh_seq + 1);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            refreshed.send(FINISH.to_owned()).unwrap();
+        }
+        if revert {
             assert_failure(task, "stale").await;
         } else {
             assert_terminal(&task.await.unwrap(), "task_completed");
@@ -889,3 +924,4 @@ async fn e2e_14_receipt_turn_pins_the_image_even_without_a_baseline() {
 }
 
 mod observation;
+mod refresh;
