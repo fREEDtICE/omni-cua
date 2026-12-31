@@ -107,6 +107,25 @@ pub fn compute_modifier_flags<'a>(
     flags
 }
 
+/// Computes `CGEventFlags` for one key transition using the mapped key and currently held keys.
+/// Implicit Shift from `mapping.needs_shift` is merged only into the key-down event; key-up
+/// events clear it while preserving modifiers that are still explicitly held.
+pub fn compute_key_event_flags<'a>(
+    held_keys: impl IntoIterator<Item = &'a KeyCode>,
+    key: &KeyCode,
+    mapping: MacKeyMapping,
+    is_down: bool,
+) -> u64 {
+    let mut flags = compute_modifier_flags(
+        held_keys.into_iter().filter(|k| is_down || *k != key),
+        is_down && mapping.needs_shift,
+    );
+    if is_down {
+        flags |= modifier_flag_for_key(key);
+    }
+    flags
+}
+
 fn char_to_macos(c: char) -> Result<MacKeyMapping, ActionExecError> {
     let (keycode, needs_shift) = match c {
         'a' | 'A' => (0x00, c.is_ascii_uppercase()),
