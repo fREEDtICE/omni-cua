@@ -6,7 +6,8 @@ use omni_cua_action::macos::keymap::{
 use omni_cua_action::macos::parse::{
     ClickStateTracker, MACOS_CGEVENT_MAX_UTF16_UNITS, chunk_utf16_for_cgevent,
     filter_and_sort_apps, parse_app_info_plist, parse_lsappinfo_front, parse_lsappinfo_front_asn,
-    rotation_from_degrees, scan_app_bundles, validate_bundle_id, validate_open_url,
+    post_complete_key_pair, post_text_input_scalars, rotation_from_degrees, scan_app_bundles,
+    validate_bundle_id, validate_open_url,
 };
 use omni_cua_protocol::{AppInfo, AtomErrorCode, ForegroundInfo, KeyCode, PointerButton, Rotation};
 use proptest::prelude::*;
@@ -383,6 +384,303 @@ proptest! {
             prop_assert_eq!(reconstructed, text);
         }
     }
+}
+
+#[test]
+fn macos_text_input_posts_each_unicode_scalar_as_its_own_event_payload() {
+    let cases: &[(&str, &[&str])] = &[
+        ("", &[]),
+        ("12+34", &["1", "2", "+", "3", "4"]),
+        (
+            "AZaz09 !@#~",
+            &["A", "Z", "a", "z", "0", "9", " ", "!", "@", "#", "~"],
+        ),
+        ("你好ab🎉", &["你", "好", "a", "b", "🎉"]),
+        ("e\u{301}👍🏽", &["e", "\u{301}", "👍", "🏽"]),
+    ];
+    for (text, expected) in cases {
+        let chunks = chunk_utf16_for_cgevent(text);
+        let actual: Vec<String> = chunks
+            .iter()
+            .map(|chunk| {
+                assert!(!chunk.is_empty());
+                assert!(chunk.len() <= MACOS_CGEVENT_MAX_UTF16_UNITS);
+                String::from_utf16(chunk).expect("chunk must never split a surrogate pair")
+            })
+            .collect();
+        let actual_refs: Vec<&str> = actual.iter().map(String::as_str).collect();
+        assert_eq!(
+            actual_refs, *expected,
+            "each Unicode scalar must be its own event payload for {text:?}"
+        );
+        assert_eq!(actual.concat(), *text);
+    }
+
+    let long: String = "12+34你好🎉".repeat(40);
+    let chunks = chunk_utf16_for_cgevent(&long);
+    assert_eq!(chunks.len(), long.chars().count());
+    let mut reconstructed = String::new();
+    for chunk in &chunks {
+        assert!(!chunk.is_empty());
+        assert!(chunk.len() <= MACOS_CGEVENT_MAX_UTF16_UNITS);
+        let decoded = String::from_utf16(chunk).expect("chunk must never split a surrogate pair");
+        assert_eq!(decoded.chars().count(), 1);
+        reconstructed.push_str(&decoded);
+    }
+    assert_eq!(reconstructed, long);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn macos_utf16_event_payloads_contain_exactly_one_scalar_each(
+        scalars in prop::collection::vec(any::<char>(), 0..96)
+    ) {
+        let text: String = scalars.into_iter().collect();
+        let chunks = chunk_utf16_for_cgevent(&text);
+        prop_assert_eq!(chunks.len(), text.chars().count());
+        let mut reconstructed = String::new();
+        for chunk in &chunks {
+            prop_assert!(!chunk.is_empty());
+            prop_assert!(chunk.len() <= MACOS_CGEVENT_MAX_UTF16_UNITS);
+            let decoded = String::from_utf16(chunk)
+                .expect("chunk must never split a UTF-16 surrogate pair");
+            prop_assert_eq!(decoded.chars().count(), 1);
+            reconstructed.push_str(&decoded);
+        }
+        prop_assert_eq!(reconstructed, text);
+    }
+}
+
+#[tokio::test]
+async fn macos_text_input_posting_uses_single_scalar_payloads_and_propagates_errors() {
+    let mut payloads: Vec<Vec<u16>> = Vec::new();
+    post_text_input_scalars("12+34e\u{301}👍🏽", |utf16| {
+        payloads.push(utf16.to_vec());
+        Ok(())
+    })
+    .await
+    .expect("posting scalar payloads must succeed");
+    let decoded: Vec<String> = payloads
+        .iter()
+        .map(|payload| {
+            assert!(!payload.is_empty());
+            assert!(payload.len() <= MACOS_CGEVENT_MAX_UTF16_UNITS);
+            String::from_utf16(payload).expect("payload must never split a surrogate pair")
+        })
+        .collect();
+    assert_eq!(
+        decoded,
+        ["1", "2", "+", "3", "4", "e", "\u{301}", "👍", "🏽"]
+    );
+
+    payloads.clear();
+    post_text_input_scalars("", |utf16| {
+        payloads.push(utf16.to_vec());
+        Ok(())
+    })
+    .await
+    .expect("empty text must succeed without posting");
+    assert!(payloads.is_empty());
+
+    let mut seen = 0usize;
+    let err = post_text_input_scalars("abc", |_| {
+        seen += 1;
+        if seen == 2 {
+            Err(ActionExecError::Driver {
+                code: AtomErrorCode::InternalError,
+                message: "injected post failure".to_string(),
+            })
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .expect_err("local post failure must return immediately");
+    assert_eq!(seen, 2);
+    assert!(matches!(
+        err,
+        ActionExecError::Driver {
+            code: AtomErrorCode::InternalError,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn macos_text_input_posting_yields_between_complete_scalar_pairs_for_cancellation() {
+    let text = "a".repeat(256);
+    let notify = tokio::sync::Notify::new();
+    let mut posted = 0usize;
+    let mut payloads: Vec<Vec<u16>> = Vec::new();
+    let cancelled = {
+        let post_scalar = |utf16: &[u16]| {
+            posted += 1;
+            payloads.push(utf16.to_vec());
+            if posted == 1 {
+                notify.notify_waiters();
+            }
+            Ok(())
+        };
+        let stop = async {
+            notify.notified().await;
+        };
+        tokio::select! {
+            biased;
+            () = stop => true,
+            res = post_text_input_scalars(&text, post_scalar) => {
+                res.expect("posting must succeed");
+                false
+            }
+        }
+    };
+    assert!(
+        cancelled,
+        "outer select! must cancel after a complete scalar event pair"
+    );
+    assert_eq!(posted, 1);
+    assert_eq!(payloads.len(), 1);
+    assert!(posted < text.chars().count());
+}
+
+async fn observe_fake_text_input_pairs(
+    text: &str,
+    fail_on_creation: Option<usize>,
+) -> (Result<(), ActionExecError>, Vec<String>, Vec<String>) {
+    let creations = std::cell::Cell::new(0usize);
+    let timeline = std::cell::RefCell::new(Vec::<String>::new());
+    let posted = std::cell::RefCell::new(Vec::<String>::new());
+    let result = post_text_input_scalars(text, |payload| {
+        let decoded = String::from_utf16(payload).expect("single scalar payload");
+        let ch = decoded.chars().next().expect("non-empty scalar");
+        let build = |is_down: bool| -> Result<(char, bool), ActionExecError> {
+            let n = creations.get() + 1;
+            creations.set(n);
+            let label = format!("{ch}-{}", if is_down { "down" } else { "up" });
+            timeline.borrow_mut().push(format!("build:{label}"));
+            if fail_on_creation == Some(n) {
+                return Err(ActionExecError::Driver {
+                    code: AtomErrorCode::InternalError,
+                    message: format!("injected create failure #{n}"),
+                });
+            }
+            timeline.borrow_mut().push(format!("configure:{label}"));
+            Ok((ch, is_down))
+        };
+        post_complete_key_pair(
+            || build(true),
+            || build(false),
+            |event| {
+                let (ch, is_down) = *event;
+                let label = format!("{ch}-{}", if is_down { "down" } else { "up" });
+                timeline.borrow_mut().push(format!("post:{label}"));
+                posted.borrow_mut().push(label);
+            },
+        )
+    })
+    .await;
+    (result, timeline.into_inner(), posted.into_inner())
+}
+
+#[tokio::test]
+async fn macos_text_input_builds_both_events_before_posting_whole_pairs() {
+    let (result, timeline, posted) = observe_fake_text_input_pairs("ab", Some(4)).await;
+    assert!(result.is_err());
+    assert_eq!(
+        posted,
+        ["a-down", "a-up"],
+        "failure creating b's up event must not post b's down event"
+    );
+    assert_eq!(
+        timeline,
+        [
+            "build:a-down",
+            "configure:a-down",
+            "build:a-up",
+            "configure:a-up",
+            "post:a-down",
+            "post:a-up",
+            "build:b-down",
+            "configure:b-down",
+            "build:b-up",
+        ]
+    );
+
+    let (result, timeline, posted) = observe_fake_text_input_pairs("a🎉b", Some(4)).await;
+    assert!(result.is_err());
+    assert_eq!(
+        posted,
+        ["a-down", "a-up"],
+        "non-BMP scalar failure must not post a half or continue to later scalars"
+    );
+    assert_eq!(
+        timeline,
+        [
+            "build:a-down",
+            "configure:a-down",
+            "build:a-up",
+            "configure:a-up",
+            "post:a-down",
+            "post:a-up",
+            "build:🎉-down",
+            "configure:🎉-down",
+            "build:🎉-up",
+        ]
+    );
+
+    let (result, timeline, posted) = observe_fake_text_input_pairs("ab", None).await;
+    result.expect("successful paired posting");
+    assert_eq!(posted, ["a-down", "a-up", "b-down", "b-up"]);
+    assert_eq!(
+        timeline,
+        [
+            "build:a-down",
+            "configure:a-down",
+            "build:a-up",
+            "configure:a-up",
+            "post:a-down",
+            "post:a-up",
+            "build:b-down",
+            "configure:b-down",
+            "build:b-up",
+            "configure:b-up",
+            "post:b-down",
+            "post:b-up",
+        ]
+    );
+
+    let (result, timeline, posted) = observe_fake_text_input_pairs("ab", Some(1)).await;
+    assert!(matches!(
+        result,
+        Err(ActionExecError::Driver {
+            code: AtomErrorCode::InternalError,
+            ..
+        })
+    ));
+    assert!(posted.is_empty());
+    assert_eq!(timeline, ["build:a-down"]);
+
+    let (result, timeline, posted) = observe_fake_text_input_pairs("ab", Some(2)).await;
+    assert!(result.is_err());
+    assert!(posted.is_empty());
+    assert_eq!(timeline, ["build:a-down", "configure:a-down", "build:a-up"]);
+
+    let (result, timeline, posted) = observe_fake_text_input_pairs("ab", Some(3)).await;
+    assert!(result.is_err());
+    assert_eq!(posted, ["a-down", "a-up"]);
+    assert_eq!(
+        timeline,
+        [
+            "build:a-down",
+            "configure:a-down",
+            "build:a-up",
+            "configure:a-up",
+            "post:a-down",
+            "post:a-up",
+            "build:b-down",
+        ]
+    );
 }
 
 #[cfg(target_os = "macos")]

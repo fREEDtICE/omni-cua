@@ -3,7 +3,7 @@ use crate::coord_mapper::{CoordMapError, CoordMapper};
 use crate::macos::ffi;
 use crate::macos::keymap::{compute_modifier_flags, keycode_to_macos, modifier_flag_for_key};
 use crate::macos::parse::{
-    ClickStateTracker, chunk_utf16_for_cgevent, validate_bundle_id, validate_open_url,
+    ClickStateTracker, post_text_input_scalars, validate_bundle_id, validate_open_url,
 };
 use crate::macos::scanner::MacosSystemScanner;
 use crate::scanner::SystemScanner;
@@ -204,14 +204,12 @@ impl MacosActionDriver {
         Ok(None)
     }
 
-    fn handle_text_input(text: &str) -> Result<Option<String>, ActionExecError> {
+    async fn handle_text_input(text: &str) -> Result<Option<String>, ActionExecError> {
         if text.is_empty() {
             return Ok(None);
         }
         Self::require_accessibility()?;
-        for chunk in chunk_utf16_for_cgevent(text) {
-            ffi::post_unicode_chunk(&chunk)?;
-        }
+        post_text_input_scalars(text, ffi::post_unicode_chunk).await?;
         Ok(None)
     }
 
@@ -392,7 +390,7 @@ impl ActionDriver for MacosActionDriver {
             }
             AtomOp::KeyDown { key } => self.handle_key(key, true),
             AtomOp::KeyUp { key } => self.handle_key(key, false),
-            AtomOp::TextInput { text } => Self::handle_text_input(text),
+            AtomOp::TextInput { text } => Self::handle_text_input(text).await,
             AtomOp::ClipboardSet { text } => Self::handle_clipboard_set(text).await,
             AtomOp::ClipboardGet => Self::handle_clipboard_get().await,
             AtomOp::ScanDevice => {

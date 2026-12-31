@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use crate::active_state::ActionExecError;
-use crate::macos::parse::rotation_from_degrees;
+use crate::macos::parse::{post_complete_key_pair, rotation_from_degrees};
 use crate::scanner::ScanError;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::CFDictionary;
@@ -270,25 +270,32 @@ pub(crate) fn post_unicode_chunk(utf16: &[u16]) -> Result<(), ActionExecError> {
         return Ok(());
     }
     let source = hid_event_source()?;
-    let down = CGEvent::new_keyboard_event(source.clone(), 0, true).map_err(|()| {
-        ActionExecError::Driver {
-            code: AtomErrorCode::InternalError,
-            message: "failed creating macOS unicode keydown event".to_string(),
-        }
-    })?;
-    down.set_flags(CGEventFlags::CGEventFlagNull);
-    down.set_string_from_utf16_unchecked(utf16);
-    down.post(CGEventTapLocation::HID);
-
-    let up =
-        CGEvent::new_keyboard_event(source, 0, false).map_err(|()| ActionExecError::Driver {
-            code: AtomErrorCode::InternalError,
-            message: "failed creating macOS unicode keyup event".to_string(),
-        })?;
-    up.set_flags(CGEventFlags::CGEventFlagNull);
-    up.set_string_from_utf16_unchecked(utf16);
-    up.post(CGEventTapLocation::HID);
-    Ok(())
+    let down_source = source.clone();
+    post_complete_key_pair(
+        move || {
+            let down = CGEvent::new_keyboard_event(down_source, 0, true).map_err(|()| {
+                ActionExecError::Driver {
+                    code: AtomErrorCode::InternalError,
+                    message: "failed creating macOS unicode keydown event".to_string(),
+                }
+            })?;
+            down.set_flags(CGEventFlags::CGEventFlagNull);
+            down.set_string_from_utf16_unchecked(utf16);
+            Ok(down)
+        },
+        move || {
+            let up = CGEvent::new_keyboard_event(source, 0, false).map_err(|()| {
+                ActionExecError::Driver {
+                    code: AtomErrorCode::InternalError,
+                    message: "failed creating macOS unicode keyup event".to_string(),
+                }
+            })?;
+            up.set_flags(CGEventFlags::CGEventFlagNull);
+            up.set_string_from_utf16_unchecked(utf16);
+            Ok(up)
+        },
+        |event| event.post(CGEventTapLocation::HID),
+    )
 }
 
 /// Returns the logical bounds `(x, y, width, height)` of the topmost visible normal (`layer == 0`)
