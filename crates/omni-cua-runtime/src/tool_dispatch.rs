@@ -23,15 +23,78 @@ pub(crate) struct Limits {
 
 struct PlanError {
     message: &'static str,
+    hint: Option<String>,
+    reason: &'static str,
+    tool: &'static str,
+    index: Option<usize>,
     correctable: bool,
+}
+
+impl PlanError {
+    fn new(message: &'static str, reason: &'static str) -> Self {
+        Self {
+            message,
+            hint: None,
+            reason,
+            tool: "unknown",
+            index: None,
+            correctable: false,
+        }
+    }
+
+    fn at(mut self, index: usize, tool: &'static str) -> Self {
+        self.index = Some(index);
+        self.tool = tool;
+        self
+    }
+
+    fn with_tool(mut self, tool: &'static str) -> Self {
+        self.tool = tool;
+        self
+    }
+
+    fn with_correctable(mut self, correctable: bool) -> Self {
+        self.correctable = correctable;
+        self
+    }
+
+    fn feedback(&self) -> String {
+        match &self.hint {
+            Some(hint) => format!("{}; {hint}", self.message),
+            None => self.message.to_owned(),
+        }
+    }
 }
 
 impl From<&'static str> for PlanError {
     fn from(message: &'static str) -> Self {
+        Self::new(message, "invalid_arguments")
+    }
+}
+
+impl From<commands::CompileError> for PlanError {
+    fn from(error: commands::CompileError) -> Self {
         Self {
-            message,
+            message: error.message,
+            hint: error.hint,
+            reason: error.reason,
+            tool: "unknown",
+            index: None,
             correctable: false,
         }
+    }
+}
+
+fn tool_type(name: &str) -> &'static str {
+    match name {
+        "read_skill" => "read_skill",
+        "get_current_screen" => "get_current_screen",
+        "report_stagnation" => "report_stagnation",
+        "propose_completion" => "propose_completion",
+        _ => commands::commands()
+            .into_iter()
+            .find(|command| command.name == name)
+            .map_or("unknown", |command| command.name),
     }
 }
 
@@ -54,7 +117,10 @@ impl Group {
         let plans = self
             .calls
             .iter()
-            .map(|call| prepare(call, rt, image))
+            .enumerate()
+            .map(|(index, call)| {
+                prepare(call, rt, image).map_err(|error| error.at(index, tool_type(&call.name)))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if plans.len() > 1
             && plans.iter().any(|p| {
@@ -66,7 +132,11 @@ impl Group {
                 )
             })
         {
-            return Err("issue one action batch or one completion request per turn".into());
+            return Err(PlanError::new(
+                "issue one action batch or one completion request per turn",
+                "invalid_group",
+            )
+            .with_tool("group"));
         }
         Ok(plans)
     }
@@ -85,15 +155,27 @@ impl Group {
             error.message
         } else {
             rt.ctx.tools.invalid += 1;
-            if rt.ctx.tools.invalid <= 3 {
+            let attempt = rt.ctx.tools.invalid;
+            let terminal = attempt > 3;
+            trace_rejection(rt, error.tool, error.reason, terminal);
+            if !terminal {
                 flags.actions_executed = true;
-                self.record(
-                    rt,
-                    vec![
-                        json!({"ok":false,"executed":false,"error":error.message});
-                        self.calls.len()
-                    ],
-                );
+                let feedback = error.feedback();
+                let failed = error.index;
+                let results = self
+                    .calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| {
+                        let message = if failed.is_some_and(|failed| failed != index) {
+                            "not executed; another call in this group was rejected".to_owned()
+                        } else {
+                            feedback.clone()
+                        };
+                        json!({"ok":false,"executed":false,"error":message})
+                    })
+                    .collect();
+                self.record(rt, results);
                 return Ok(());
             }
             "invalid tool call budget exhausted"
@@ -139,6 +221,26 @@ impl Group {
             .append_turn("tool_group", json!(group).to_string());
         rt.mem.sync_status();
     }
+}
+
+fn trace_rejection(
+    rt: &TurnRuntime<'_, '_>,
+    tool: &'static str,
+    reason: &'static str,
+    terminal: bool,
+) {
+    let turn = rt.ctx.turn_count;
+    if let Some(trace) = &rt.ctx.diagnostics {
+        trace.record(
+            turn,
+            &json!({"event":"tool_rejection","tool":tool,"reason":reason,"terminal":terminal}),
+            &rt.ctx.exact_secrets,
+        );
+    }
+    rt.ctx.trace(
+        "tool_rejection",
+        json!({"turn":turn,"tool":tool,"reason":reason,"terminal":terminal}),
+    );
 }
 
 enum Operation {
@@ -206,14 +308,17 @@ fn prepare(
             }
             // Only syntax/argument errors qualify. Never convert a rejected
             // open target, missing viewport or execution safeguard into a retry.
-            let plan = commands::compile(&call.name, args)
-                .map_err(|message| PlanError {
-                    message,
-                    correctable: matches!(call.name.as_str(), "press_key" | "key_combo" | "drag"),
+            let plan = commands::compile_detailed(&call.name, args)
+                .map_err(|error| {
+                    PlanError::from(error).with_correctable(matches!(
+                        call.name.as_str(),
+                        "press_key" | "key_combo" | "drag"
+                    ))
                 })?
                 .0;
             if let Plan::Batch { atoms, scan: None } = &plan {
-                commands::validate_execution(atoms)?;
+                commands::validate_execution(atoms)
+                    .map_err(|message| PlanError::new(message, "invalid_execution"))?;
                 if image.is_none()
                     && atoms.iter().any(|op| {
                         matches!(

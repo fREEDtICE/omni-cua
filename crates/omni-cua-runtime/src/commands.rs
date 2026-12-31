@@ -173,7 +173,7 @@ fn duration(ms: u32) -> Result<u32, &'static str> {
 }
 
 // The wire protocol accepts optional fields; this new command surface rejects misspellings.
-fn parse_atom(value: Value) -> Result<AtomOp, &'static str> {
+fn parse_atom(value: &Value) -> Result<AtomOp, &'static str> {
     let atom: AtomOp =
         serde_json::from_value(value.clone()).map_err(|_| "invalid atom arguments")?;
     let canonical = serde_json::to_value(&atom).map_err(|_| "invalid atom")?;
@@ -247,7 +247,78 @@ impl std::fmt::Debug for CommandPlan {
     }
 }
 
-pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str> {
+const HINT_CLICK_COORDS: &str =
+    "click.x and click.y must be numbers in [0,1] on the full screen, not pixels";
+const HINT_PRESS_KEY: &str = "press_key.key must be a named key such as \"enter\", or {\"char\":\"a\"} for one printable character";
+
+#[derive(Clone)]
+pub(crate) struct CompileError {
+    pub(crate) message: &'static str,
+    pub(crate) hint: Option<String>,
+    pub(crate) reason: &'static str,
+}
+
+impl CompileError {
+    fn new(message: &'static str, reason: &'static str) -> Self {
+        Self {
+            message,
+            hint: None,
+            reason,
+        }
+    }
+
+    fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+impl From<&'static str> for CompileError {
+    fn from(message: &'static str) -> Self {
+        let reason = match message {
+            "invalid atom arguments"
+            | "invalid atom"
+            | "unknown atom field"
+            | "invalid open target"
+            | "invalid URL"
+            | "expected an absolute HTTP or HTTPS URL" => "invalid_atom_arguments",
+            CONTROL_CHARACTER_KEY => "invalid_key",
+            _ => "invalid_arguments",
+        };
+        Self::new(message, reason)
+    }
+}
+
+fn click_coords_invalid(args: &Value) -> bool {
+    let Some(fields) = args.as_object() else {
+        return false;
+    };
+    let valid = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+    };
+    !(valid("x") && valid("y"))
+}
+
+fn press_key_field_invalid(args: &Value) -> bool {
+    args.as_object()
+        .is_some_and(|fields| fields.keys().all(|key| key == "key"))
+}
+
+fn standalone_tool(name: &str) -> Option<&'static str> {
+    commands()
+        .into_iter()
+        .find(|command| command.name == name && command.kind == "composite")
+        .map(|command| command.name)
+}
+
+pub fn compile(name: &str, args: Value) -> Result<CommandPlan, &'static str> {
+    compile_detailed(name, args).map_err(|error| error.message)
+}
+
+pub(crate) fn compile_detailed(name: &str, mut args: Value) -> Result<CommandPlan, CompileError> {
     let obj = args.as_object_mut().ok_or("expected an argument object")?;
     if commands()
         .iter()
@@ -262,16 +333,30 @@ pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str>
     }
     // Serde structs also accept positional arrays. This tool requires named fields.
     if name == "draw_path" && obj.get("circle").is_some_and(|v| !v.is_object()) {
-        return Err("expected a circle object");
+        return Err("expected a circle object".into());
     }
     let atoms = if AtomOp::ALL_OP_NAMES.contains(&name) {
         if obj.insert("op".into(), json!(name)).is_some() {
-            return Err("op is fixed by the command");
+            return Err("op is fixed by the command".into());
         }
-        vec![parse_atom(args)?]
+        vec![parse_atom(&args)?]
     } else {
-        let command = serde_json::from_value(json!({"name":name,"args":args}))
-            .map_err(|_| "unknown command or invalid arguments")?;
+        let click_invalid = name == "click" && click_coords_invalid(&args);
+        let key_invalid = name == "press_key" && press_key_field_invalid(&args);
+        let command = serde_json::from_value(json!({"name":name,"args":args})).map_err(|_| {
+            if click_invalid {
+                CompileError::new(
+                    "unknown command or invalid arguments",
+                    "invalid_coordinates",
+                )
+                .with_hint(HINT_CLICK_COORDS)
+            } else if key_invalid {
+                CompileError::new("unknown command or invalid arguments", "invalid_key")
+                    .with_hint(HINT_PRESS_KEY)
+            } else {
+                CompileError::from("unknown command or invalid arguments")
+            }
+        })?;
         match command {
             Composite::Click { x, y } => AtomComposer::click(x, y),
             Composite::Drag {
@@ -304,14 +389,33 @@ pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str>
                 if keys.is_empty()
                     || keys.iter().collect::<std::collections::BTreeSet<_>>().len() != keys.len()
                 {
-                    return Err("expected distinct keys for key combo");
+                    return Err("expected distinct keys for key combo".into());
                 }
                 AtomComposer::key_combo(&keys)
             }
-            Composite::ExecuteAtoms { atoms } => atoms
-                .into_iter()
-                .map(parse_atom)
-                .collect::<Result<_, _>>()?,
+            Composite::ExecuteAtoms { atoms } => {
+                let mut compiled = Vec::with_capacity(atoms.len());
+                for item in &atoms {
+                    match parse_atom(item) {
+                        Ok(atom) => compiled.push(atom),
+                        Err(message) => {
+                            if let Some(tool) = item
+                                .get("op")
+                                .and_then(Value::as_str)
+                                .and_then(standalone_tool)
+                            {
+                                let hint = format!(
+                                    "execute_atoms.atoms[].op allows only primitive atoms; {tool} is a standalone tool, not an item inside execute_atoms"
+                                );
+                                return Err(CompileError::new(message, "standalone_tool_in_atoms")
+                                    .with_hint(hint));
+                            }
+                            return Err(message.into());
+                        }
+                    }
+                }
+                compiled
+            }
         }
     };
     validate_key_controls(&atoms)?;
