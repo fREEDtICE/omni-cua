@@ -1,7 +1,7 @@
 use crate::active_state::{ActionDriver, ActionExecError};
 use crate::coord_mapper::{CoordMapError, CoordMapper};
 use crate::macos::ffi;
-use crate::macos::keymap::{compute_modifier_flags, keycode_to_macos, modifier_flag_for_key};
+use crate::macos::keymap::{compute_key_event_flags, compute_modifier_flags, keycode_to_macos};
 use crate::macos::parse::{
     ClickStateTracker, post_text_input_scalars, validate_bundle_id, validate_open_url,
 };
@@ -204,13 +204,7 @@ impl MacosActionDriver {
         Self::require_accessibility()?;
 
         let mut st = self.lock_state();
-        let mut flags = compute_modifier_flags(
-            st.held_keys.iter().filter(|k| is_down || *k != key),
-            mapping.needs_shift,
-        );
-        if is_down {
-            flags |= modifier_flag_for_key(key);
-        }
+        let flags = compute_key_event_flags(st.held_keys.iter(), key, mapping, is_down);
         ffi::post_key(mapping.keycode, is_down, flags)?;
         if is_down {
             st.held_keys.insert(key.clone());

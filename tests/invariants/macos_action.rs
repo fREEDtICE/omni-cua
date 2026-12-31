@@ -13,6 +13,8 @@ use omni_cua_protocol::{AppInfo, AtomErrorCode, ForegroundInfo, KeyCode, Pointer
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
 
+mod key_event_flags;
+
 #[test]
 fn macos_plist_parser_extracts_metadata_and_detects_browsers() {
     let arc_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
