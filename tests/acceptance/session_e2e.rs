@@ -56,6 +56,13 @@ fn assert_recovery_prompt(body: &Value) {
     }
 }
 
+fn json_system_prompt(body: &Value) -> String {
+    let system = &body["messages"][0];
+    assert_eq!(system["role"], "system");
+    let prefix: Value = serde_json::from_str(system["content"].as_str().unwrap()).unwrap();
+    prefix["system_prompt"].as_str().unwrap().to_string()
+}
+
 /// User-facing black-box E2E-19 (real `omni-cua serve` binary):
 /// Interactive long-session flow — idle status -> live `running` status (redacted, zero-image) ->
 /// default `continue` follow-up preserving history & `SealedPrefix` -> explicit `fresh` reset
@@ -247,6 +254,246 @@ async fn blackbox_e2e_long_session_continue_fresh_and_live_status() {
     );
     assert_eq!(image_count(&bodies[2]), 1);
 
+    model_srv.abort();
+    node_srv.abort();
+}
+
+/// User-facing black-box E2E-11/14: JSON prompt explicitly defines current-image coordinate
+/// units, preserves the original byte budget for all three coord spaces, and guides dense input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blackbox_json_prompt_units_budget_and_input_strategy() {
+    let mut dev = MockRemoteDevice::new();
+    dev.png_frame = Some(|seq| crate::e2e_harness::grayscale(&vec![seq as u8; 640 * 400]));
+    let (node_url, node_srv) = spawn_http_router(build_external_device_router(dev.clone())).await;
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let model_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            seen_srv.lock().unwrap().push(body);
+            async move {
+                let content = json!({"done": true, "summary": "guidance-checked"}).to_string();
+                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+                for ev in openai_sse_events(&content, 1200) {
+                    let _ = tx.send(Ok(ev)).await;
+                }
+                Sse::new(ReceiverStream::new(rx))
+            }
+        }),
+    );
+    let (model_url, model_srv) = spawn_http_router(model_router).await;
+    let (api_url, _api_guard) = spawn_omni_cua_serve(None);
+    let client = reqwest::Client::new();
+    let spaces = [
+        ("normalized_1000", 3824usize, "[0, 1000]"),
+        ("normalized_1", 3826usize, "[0.0, 1.0]"),
+        (
+            "pixel_resized",
+            3836usize,
+            "current resized image width and height",
+        ),
+    ];
+    for (space, _, _) in spaces {
+        let created: Value = client
+            .post(format!("{api_url}/v1/sessions"))
+            .json(&json!({
+                "remote_node_url": node_url,
+                "model": {
+                    "provider": "openai_compatible",
+                    "model": "qwen2.5vl:7b",
+                    "base_url": format!("{model_url}/v1"),
+                    "coord_space": space,
+                    "image_max_long_edge": 1280,
+                    "stream": true,
+                    "request_timeout_secs": 30,
+                    "context_window": 16384
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = created["session_id"].as_str().unwrap();
+        submit_task(
+            &client,
+            &format!("{api_url}/v1/sessions/{sid}/tasks"),
+            json!({"goal": "act on the visible control", "max_steps": 2}),
+        )
+        .await;
+    }
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), spaces.len());
+    for ((space, budget, unit), body) in spaces.iter().zip(&bodies) {
+        assert_recovery_prompt(body);
+        let prompt = json_system_prompt(body);
+        assert!(
+            prompt.len() <= *budget,
+            "{space}: prompt {} bytes exceeds original budget {budget}",
+            prompt.len()
+        );
+        for rule in [
+            "latest full active-display image",
+            "top-left",
+            "x by width, y by height",
+            "target center",
+            "window-local",
+            "device logical/physical pixels",
+            "older images",
+            unit,
+            "printable char",
+            "no click/drag ops",
+            "initial_device_profile.installed_apps",
+            "scan_apps_result",
+            "Never guess or invent app names",
+            "avoid duplicate side effects",
+            "Judge the result after each batch",
+            "including reused images",
+            "do not repeat input",
+            "relocate on the latest image",
+            "change strategy",
+            "never replay a possibly effective action",
+            "small dense keys",
+            "confirmed focus",
+            "keyboard support",
+            "verifiable direct text/named keys",
+            "speculative repeated clicks",
+            "respect explicit click/drag requests",
+            "different control",
+            "nearby coordinates",
+            "stagnated",
+            "action_receipts",
+            "Release every key_down/pointer_down",
+        ] {
+            assert!(
+                prompt.contains(rule),
+                "{space}: missing prompt rule: {rule}"
+            );
+        }
+        assert!(
+            !prompt.contains("single char"),
+            "{space}: old char wording remains"
+        );
+        for example in ["Freeform", "calculator", "browser"] {
+            assert!(
+                !prompt.contains(example),
+                "{space}: app example remains: {example}"
+            );
+        }
+        for op in [
+            "pointer_move",
+            "pointer_down",
+            "pointer_up",
+            "wheel",
+            "key_down",
+            "key_up",
+            "text_input",
+            "clipboard_set",
+            "clipboard_get",
+            "scan_device",
+            "scan_apps",
+            "os_open",
+            "sleep",
+        ] {
+            assert!(prompt.contains(op), "{space}: schema missing {op}");
+        }
+        assert!(
+            prompt.contains("\"enter\""),
+            "{space}: enter key example missing"
+        );
+        assert!(
+            prompt.contains("type_enter"),
+            "{space}: enter idiom missing"
+        );
+    }
+    model_srv.abort();
+    node_srv.abort();
+}
+
+/// User-facing black-box E2E-17/18: JSON prompt aims ordinary clicks at target centers but
+/// keeps drag endpoints, pinch contacts, and ordered path samples off a single control center.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blackbox_json_prompt_aims_clicks_not_all_paths_at_center() {
+    let mut dev = MockRemoteDevice::new();
+    dev.png_frame = Some(|seq| crate::e2e_harness::grayscale(&vec![seq as u8; 640 * 400]));
+    let (node_url, node_srv) = spawn_http_router(build_external_device_router(dev.clone())).await;
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let model_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            seen_srv.lock().unwrap().push(body);
+            async move {
+                let content = json!({"done": true, "summary": "path-guidance-checked"}).to_string();
+                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+                for ev in openai_sse_events(&content, 1200) {
+                    let _ = tx.send(Ok(ev)).await;
+                }
+                Sse::new(ReceiverStream::new(rx))
+            }
+        }),
+    );
+    let (model_url, model_srv) = spawn_http_router(model_router).await;
+    let (api_url, _api_guard) = spawn_omni_cua_serve(None);
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("{api_url}/v1/sessions"))
+        .json(&json!({
+            "remote_node_url": node_url,
+            "model": {
+                "provider": "openai_compatible",
+                "model": "qwen2.5vl:7b",
+                "base_url": format!("{model_url}/v1"),
+                "coord_space": "normalized_1000",
+                "image_max_long_edge": 1280,
+                "stream": true,
+                "request_timeout_secs": 30,
+                "context_window": 16384
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    submit_task(
+        &client,
+        &format!("{api_url}/v1/sessions/{sid}/tasks"),
+        json!({"goal": "use the visible gesture surface", "max_steps": 2}),
+    )
+    .await;
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let prompt = json_system_prompt(&bodies[0]);
+    assert!(
+        prompt.len() <= 3824,
+        "prompt {} bytes exceeds budget",
+        prompt.len()
+    );
+    for rule in [
+        "aim clicks at target center",
+        "unless the user specifies another position",
+        "drag uses required start/end",
+        "pinch distinct contacts",
+        "pointer_move keeps ordered path points",
+        "never snapped to a control center",
+    ] {
+        assert!(
+            prompt.contains(rule),
+            "JSON prompt missing path rule: {rule}"
+        );
+    }
+    assert!(
+        !prompt.contains("at height) at target center"),
+        "JSON prompt still aims all points at target center"
+    );
     model_srv.abort();
     node_srv.abort();
 }
