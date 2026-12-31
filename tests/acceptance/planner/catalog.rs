@@ -618,3 +618,49 @@ async fn e2e_14_stage_report_field_diagnostics_stay_fixed_and_distinct() {
         f.no_write();
     }
 }
+
+#[tokio::test]
+async fn e2e_08_control_character_keys_report_validation_errors_without_input() {
+    assert_control_key_error(json!({"op":"vision.press","key":{"char":"\r"}}), "key").await;
+}
+
+#[tokio::test]
+async fn e2e_08_control_character_combo_reports_validation_error_without_input() {
+    assert_control_key_error(
+        json!({"op":"vision.key_combo","keys":["primary",{"char":"\t"}]}),
+        "keys",
+    )
+    .await;
+}
+
+async fn assert_control_key_error(bad: Value, field: &str) {
+    let mut f = Fixture::start().await;
+    let response = f.task("检查按键参数").await;
+    let (_, reply) = f.plan().await;
+    let (_, agent) = f.delegate(&reply).await;
+    piece(&agent, &format!("{bad}\n"), Value::Null).await;
+    let (ctx, next) = f.plan().await;
+    let result = &ctx["tool_result"];
+    assert_eq!(result["status"], "blocked");
+    let diagnostic = &result["diagnostic"];
+    assert_eq!(diagnostic["stage"], "validation", "{diagnostic}");
+    assert_eq!(diagnostic["code"], "invalid_value");
+    assert_eq!(diagnostic["field"], field);
+    assert!(diagnostic["expected"].as_str().unwrap().contains("enter"));
+    answer(
+        &next,
+        json!({
+            "tool": "report_task_result",
+            "progress": "受阻",
+            "arguments": {
+                "status": "blocked",
+                "summary": "无法输入",
+                "reason": "参数无效",
+                "evidence_refs": [ctx["observation"]["evidence_ref"]]
+            }
+        }),
+    )
+    .await;
+    terminal(response, "stagnated").await;
+    f.no_write();
+}

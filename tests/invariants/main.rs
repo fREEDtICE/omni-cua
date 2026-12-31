@@ -1,4 +1,5 @@
 mod capture_pipeline;
+mod key_batch;
 mod macos_action;
 mod mcp_server;
 mod model_config;

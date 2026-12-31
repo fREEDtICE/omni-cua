@@ -155,6 +155,22 @@ impl MacosActionDriver {
         Ok(())
     }
 
+    /// Pure capability check for one input atom. Returns whether input permission is required.
+    fn validate_input_op(op: &AtomOp) -> Result<bool, ActionExecError> {
+        match op {
+            AtomOp::PointerDown { button, pointer_id }
+            | AtomOp::PointerUp { button, pointer_id } => {
+                Self::validate_button(*button, *pointer_id)?;
+                Ok(true)
+            }
+            AtomOp::KeyDown { key } | AtomOp::KeyUp { key } => {
+                keycode_to_macos(key)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn handle_pointer_button(
         &self,
         button: PointerButton,
@@ -360,16 +376,22 @@ impl MacosActionDriver {
 #[async_trait]
 impl ActionDriver for MacosActionDriver {
     fn validate_down(&self, op: &AtomOp) -> Result<(), ActionExecError> {
-        match op {
-            AtomOp::PointerDown { button, pointer_id } => {
-                Self::validate_button(*button, *pointer_id)?
-            }
-            AtomOp::KeyDown { key } => {
-                keycode_to_macos(key)?;
-            }
-            _ => return Ok(()),
+        if matches!(op, AtomOp::PointerDown { .. } | AtomOp::KeyDown { .. }) {
+            Self::validate_input_op(op)?;
+            Self::require_accessibility()?;
         }
-        Self::require_accessibility()
+        Ok(())
+    }
+
+    fn validate_batch(&self, batch: &[AtomOp]) -> Result<(), ActionExecError> {
+        let mut needs_accessibility = false;
+        for op in batch {
+            needs_accessibility |= Self::validate_input_op(op)?;
+        }
+        if needs_accessibility {
+            Self::require_accessibility()?;
+        }
+        Ok(())
     }
 
     async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError> {
