@@ -4,6 +4,7 @@ use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+mod guidance;
 mod observations;
 
 fn call(id: &str, name: &str, args: Value) -> Value {

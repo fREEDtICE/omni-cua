@@ -3,7 +3,7 @@ name: pointer
 description: Point, click, scroll or draw along a sampled path on the current display.
 ---
 
-Use coordinates from the latest image on the active display, normalized to 0–1 from the top left. Choose points from the task and the image. After a dialog closes or the display changes, inspect the new image before choosing another target.
+Use coordinates from the latest full active-display image, normalized to 0–1 from the top left (x scales by image width, y by image height). Do not use window-local coordinates, device logical/physical pixels, or older images; all pointer tools stay [0,1] regardless of session coord_space. When locating a single control, aim clicks at its center and obey any position the user specifies. Keep drag start/end points, two distinct pinch contact trajectories, and requested ordered path samples; do not snap trajectory points (including pointer_move items) to a control center. Choose points from the task and the image. After a dialog closes or the display changes, inspect the new image before choosing another target. If an action misses or only partially succeeds, inspect the latest image, relocate the target, check partial success, and choose a different control or strategy instead of replaying. Never replay a possibly effective action. For small or dense controls, when the goal allows, focus is confirmed and keyboard input is supported, prefer verifiable direct text or named keys over speculative repeated clicks; respect explicit click or drag requests.
 
 - `pointer move` and `pointer click` take x and y. `pointer wheel` takes integer dx and dy.
 - `pointer drag` takes from and to pairs. `pointer pinch` takes two pairs at each end. Use duration_ms in multiples of 10 from 10 to 30000.
