@@ -98,7 +98,7 @@ async fn e2e_14_coalescing_progress_cannot_erase_the_presented_frame() {
             "goal":"Type abc then verify the screen stays white","timeout_ms":4500,"max_steps":4,
             "stream_config":{"target_fps":30,"diff_threshold":0.015625,"keyframe_ratio_threshold":0.35,"max_long_edge":1280}
         }));
-        let task = tokio::spawn(async move {
+        let mut task = tokio::spawn(async move {
             request
                 .send()
                 .await
@@ -121,6 +121,10 @@ async fn e2e_14_coalescing_progress_cannot_erase_the_presented_frame() {
         assert_eq!(dev.publish_next_frame(), 4);
         tokio::time::sleep(Duration::from_millis(140)).await;
         reply.send(FINISH.to_string()).unwrap();
+        let (_, refreshed) = await_refresh(&mut session, &mut task, 4).await;
+        assert_eq!(dev.publish_next_frame(), 5);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        refreshed.send(FINISH.to_string()).unwrap();
         assert_failure(task, "stale").await;
         assert_eq!(session.status().await["completed_tasks"], 0);
     }
@@ -176,7 +180,8 @@ async fn e2e_14_no_change_feedback_expires_while_waiting_for_done() {
             dev.png_frame = Some(|n| frame(if n == 1 { 2 } else { 1 }));
             let mut session =
                 Session::attach(build_external_device_router(dev.clone()), Fault::default()).await;
-            let task = session.task(&format!("{goal}, then verify the screen stays white"), 4500);
+            let mut task =
+                session.task(&format!("{goal}, then verify the screen stays white"), 4500);
             send(&mut session, op.to_string()).await;
             let (input, reply) = session.turn().await;
             assert_message(&input, "post_action_observation: latest_available");
@@ -189,6 +194,13 @@ async fn e2e_14_no_change_feedback_expires_while_waiting_for_done() {
                 .send(json!({"done":true,"summary":"Still white"}).to_string())
                 .unwrap();
             if changed {
+                let (fresh, refreshed) = await_refresh(&mut session, &mut task, 2).await;
+                assert!(fresh.to_string().contains(&frame(1).unwrap()));
+                assert_eq!(dev.publish_next_frame(), 3);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                refreshed
+                    .send(json!({"done":true,"summary":"Still white"}).to_string())
+                    .unwrap();
                 assert_failure(task, "stale").await;
             } else {
                 assert_terminal(&task.await.unwrap(), "task_completed");
@@ -208,7 +220,7 @@ async fn e2e_14_wait_cannot_refresh_an_expired_no_change_report() {
     dev.png_frame = Some(frame);
     let mut session =
         Session::attach(build_external_device_router(dev.clone()), Fault::default()).await;
-    let task = session.task(
+    let mut task = session.task(
         "Type a and check the screen stays black after a short wait",
         4500,
     );
@@ -230,6 +242,11 @@ async fn e2e_14_wait_cannot_refresh_an_expired_no_change_report() {
     assert_eq!(dev.publish_next_frame(), 3);
     tokio::time::sleep(Duration::from_millis(120)).await;
     done.send(FINISH.to_owned()).unwrap();
+    let (fresh, refreshed) = await_refresh(&mut session, &mut task, 3).await;
+    assert!(fresh.to_string().contains(&frame(2).unwrap()));
+    assert_eq!(dev.publish_next_frame(), 4);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    refreshed.send(FINISH.to_owned()).unwrap();
     assert_failure(task, "stale").await;
     assert_eq!(session.status().await["completed_tasks"], 0);
 }
@@ -250,7 +267,7 @@ async fn e2e_14_a_second_write_cannot_relabel_an_unseen_frame() {
         });
         let mut session =
             Session::attach(build_external_device_router(dev.clone()), Fault::default()).await;
-        let task = session.task(
+        let mut task = session.task(
             "Type a, move the pointer, then report the current screen color",
             5000,
         );
@@ -282,6 +299,15 @@ async fn e2e_14_a_second_write_cannot_relabel_an_unseen_frame() {
         }
         done.send(json!({"done":true,"summary":"white"}).to_string())
             .unwrap();
+        if revert {
+            let (fresh, refreshed) = await_refresh(&mut session, &mut task, 3).await;
+            assert!(fresh.to_string().contains(&frame(1).unwrap()));
+            assert_eq!(dev.publish_next_frame(), 4);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            refreshed
+                .send(json!({"done":true,"summary":"white"}).to_string())
+                .unwrap();
+        }
         if revert || missing {
             assert_failure(task, "stale").await;
         } else {

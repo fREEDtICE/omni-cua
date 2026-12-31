@@ -554,9 +554,18 @@ async fn finalize_turn(
         } else {
             crate::completion::readback(rt.ctx, rt.steer, rt.frame_rx).await
         };
+        // A JSON claim has no independent review. Check its current observation
+        // before the mailbox transition so a new frame can be reconsidered once.
+        let current = rt.frame_rx.borrow().as_ref().map(|frame| frame.frame_seq);
+        let verdict = verdict.and_then(|()| {
+            rt.ctx
+                .completion
+                .validate(&proposal, &rt.ctx.active_display_id, current)
+        });
         // Only a claim rejected before review may refresh. A stale review
         // must never reopen the actor without a valid verification decision.
         if verdict == Err(crate::completion::STALE_OBSERVATION)
+            && !rt.ctx.req.dry_run
             && !rt.ctx.completion.evidence.attempted
             && rt.ctx.total_steps < rt.ctx.req.max_steps.max(1)
         {
