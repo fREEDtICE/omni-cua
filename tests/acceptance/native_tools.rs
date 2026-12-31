@@ -8,6 +8,7 @@ mod guidance;
 mod keys;
 mod observations;
 mod rejections;
+mod strategy;
 
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})

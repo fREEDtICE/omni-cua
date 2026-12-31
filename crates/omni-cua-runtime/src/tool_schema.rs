@@ -33,6 +33,7 @@ Pointer and click tools take x,y in [0,1] relative to the latest full active-dis
 execute_atoms takes primitive items only (op plus that primitive's fields); click, drag, pinch, draw_path, press_key and key_combo are standalone tools, not items inside it. \
 Group inputs not requiring feedback in a single balanced batch. Use a timed gesture for a continuous motion. \
 For small or dense controls, when the goal allows, focus is confirmed and keyboard input is supported, prefer verifiable direct text or named keys over speculative repeated clicks; respect explicit click or drag requests. \
+For allowed text entry into a confirmed focused field with keyboard support, enter a whole literal string (including digits and operators such as a full expression) with text_input in one call instead of dense key clicks or per-character press_key; text_input does not auto-submit, so press named key \"enter\" separately only when safe and intended. \
 Look for a blocking dialog. If it is the user's target, follow their instruction. Otherwise use a reversible dismissal \
 only when safe, end the response after dismissal and check the next screenshot. Never grant permissions, accept terms, \
 send, pay or discard work without explicit authorization. Avoid unrelated windows. \
@@ -169,6 +170,9 @@ pub(super) fn definitions() -> Vec<Value> {
             }
             "pointer_down" | "pointer_up" | "key_down" | "key_up" => {
                 "Batch fragment only. Pair down and up inside execute_atoms."
+            }
+            "text_input" => {
+                "Enter a whole literal string (including continuous digits, operators or a full expression) in one input into the confirmed focused target when keyboard input is supported and the user permits typing. Prefer one complete text_input over clicking dense on-screen keys or per-character press_key; respect explicit click or drag requests and read-only or side-effect limits. text_input does not auto-submit (it never sends Enter/Return): only when safe and intended, submit separately with the named key \"enter\"."
             }
             "press_key" => {
                 "Press and release one key. Use the named key \"enter\" for Return; char is one printable non-control character."

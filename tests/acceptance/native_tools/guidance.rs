@@ -251,3 +251,127 @@ async fn native_guidance_keeps_drag_pinch_and_paths_off_control_center() {
         );
     }
 }
+
+#[tokio::test]
+async fn native_guidance_uses_complete_text_input_and_conditional_enter() {
+    let dev = MockRemoteDevice::new();
+    let (out, requests) = run(
+        dev.clone(),
+        "enter the requested expression using the on-screen keys",
+        vec![
+            reply(call("k", "read_skill", json!({"name": "keyboard"}))),
+            reply(call("p", "read_skill", json!({"name": "pointer"}))),
+            reply(call("type", "text_input", json!({"text": "12+34"}))),
+            reply(call("enter", "press_key", json!({"key": "enter"}))),
+            reply(call(
+                "stop",
+                "report_stagnation",
+                json!({"reason":"checked typed expression"}),
+            )),
+        ],
+        true,
+        "deepseek",
+    )
+    .await;
+    assert_terminal(&out, "task_stagnated");
+    assert_eq!(requests.len(), 5);
+
+    let prompt = requests[0]["messages"][0]["content"].as_str().unwrap();
+    for rule in [
+        "text_input",
+        "whole literal string",
+        "digits and operators",
+        "does not auto-submit",
+        "named key \"enter\"",
+    ] {
+        assert!(
+            prompt.contains(rule),
+            "native system prompt missing text_input rule: {rule}"
+        );
+    }
+
+    let tools = requests[0]["tools"].as_array().unwrap();
+    let text_input = tool_description(tools, "text_input");
+    for rule in [
+        "whole literal string",
+        "continuous digits",
+        "operators",
+        "full expression",
+        "in one input",
+        "confirmed focused target",
+        "keyboard input is supported",
+        "user permits typing",
+        "Prefer one complete text_input",
+        "dense on-screen keys",
+        "per-character press_key",
+        "explicit click or drag requests",
+        "read-only",
+        "side-effect limits",
+        "does not auto-submit",
+        "never sends Enter/Return",
+        "named key \"enter\"",
+    ] {
+        assert!(
+            text_input.contains(rule),
+            "text_input description missing: {rule}"
+        );
+    }
+
+    let keyboard_skill = last_skill(&requests[1]);
+    for rule in [
+        "whole literal string",
+        "continuous digits",
+        "operators",
+        "full expression",
+        "confirmed focused target",
+        "keyboard input is supported",
+        "user permits typing",
+        "one complete input",
+        "dense key clicks",
+        "per-character",
+        "does not auto-submit",
+        "named key `enter`",
+        "explicit click or drag requests",
+        "read-only",
+        "side-effect limits",
+    ] {
+        assert!(
+            keyboard_skill.contains(rule),
+            "keyboard skill missing text_input rule: {rule}"
+        );
+    }
+
+    let pointer_skill = last_skill(&requests[2]);
+    for rule in [
+        "receipt confirms injection only, not a hit",
+        "compare the actual change or error value",
+        "do not retry the same point",
+        "blindly append/clear",
+        "confirm focus and partial success",
+        "directly type or use named keys",
+        "explicit repeated clicks",
+    ] {
+        assert!(
+            pointer_skill.contains(rule),
+            "pointer skill missing click verification rule: {rule}"
+        );
+    }
+
+    let message = requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["ok"], true);
+    assert!(
+        !result.to_string().contains("click_check"),
+        "text_input must not receive click feedback: {result}"
+    );
+    let ops = dev.received.lock().unwrap();
+    assert_eq!(ops[0], json!({"op":"text_input","text":"12+34"}));
+    assert_eq!(ops[1], json!({"op":"key_down","key":"enter"}));
+    assert_eq!(ops.len(), 4);
+}
