@@ -63,6 +63,7 @@ impl RemoteDeviceNode {
         let seals = self.seals_on_delete;
         let allowed = crate::session_brain::direct::remote_admission();
         let client = self.client.clone();
+        let token = self.auth_token.clone();
         let url = self.session_url("/stop");
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -92,8 +93,11 @@ impl RemoteDeviceNode {
                 fence.exposed.store(true, Ordering::Release);
             }
             let mut retirement = fence.retired.subscribe();
-            let stop = || Self::stop_ack(client.post(&url), Some(serial));
-            let request = Self::read_atoms(req.header("omni-direct-input", serial));
+            let stop = || Self::stop_ack(client.post(&url), Some(serial), token.as_deref());
+            let request = Self::read_atoms_redacted(
+                req.header("omni-direct-input", serial),
+                token.as_deref(),
+            );
             tokio::pin!(request);
             // The write, not the stop RPC, owns compensation. An old node
             // can still press after the caller has received a timeout or
@@ -158,12 +162,13 @@ impl RemoteDeviceNode {
         if let Some(generation) = generation {
             req = req.header("omni-generation", generation);
         }
-        Self::stop_ack(req, retire).await
+        Self::stop_ack(req, retire, self.auth_token.as_deref()).await
     }
 
     async fn stop_ack(
         mut req: reqwest::RequestBuilder,
         retire: Option<u64>,
+        token: Option<&str>,
     ) -> Result<bool, DeviceNodeError> {
         if let Some(serial) = retire {
             req = req.header("omni-direct-retire", serial);
@@ -172,11 +177,11 @@ impl RemoteDeviceNode {
             .timeout(STOP_TIMEOUT)
             .send()
             .await
-            .map_err(|err| disconnected_err("emergency_stop", &err))?;
+            .map_err(|err| auth::disconnected_err_redacted("emergency_stop", &err, token))?;
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            return Err(auth::parse_node_error_redacted(status, resp, token).await);
         }
         let proof = retire.is_some_and(|id| {
             resp.headers()
@@ -185,10 +190,9 @@ impl RemoteDeviceNode {
                 .and_then(|n| n.parse::<u64>().ok())
                 == Some(id)
         });
-        let ack = resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|err| disconnected_err("emergency_stop acknowledgment", &err))?;
+        let ack = resp.json::<serde_json::Value>().await.map_err(|err| {
+            auth::disconnected_err_redacted("emergency_stop acknowledgment", &err, token)
+        })?;
         if ack["stopped"] != true {
             return Err(DeviceNodeError::Disconnected {
                 code: AtomErrorCode::DeviceDisconnected,
@@ -239,6 +243,7 @@ impl RemoteDeviceNode {
         let seals = self.seals_on_delete;
         let delete = self.delete_session();
         let stop = self.client.post(self.session_url("/stop"));
+        let token = self.auth_token.clone();
         async move {
             if fence.retired_session.load(Ordering::Acquire) {
                 return Ok(());
@@ -260,7 +265,7 @@ impl RemoteDeviceNode {
                 // unlink a legacy route until release has been acknowledged.
                 if fence.exposed.load(Ordering::Acquire) {
                     let serial = *fence.serial.lock().map_err(|_| uncertain())?;
-                    Self::stop_ack(stop, Some(serial)).await?;
+                    Self::stop_ack(stop, Some(serial), token.as_deref()).await?;
                 }
                 let _ = delete.await;
             }

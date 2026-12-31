@@ -3,6 +3,7 @@
 //! Hosts any `DeviceFactory` (defaulting to `NativeDesktopDeviceFactory`) behind the canonical
 //! `/node/v1` HTTP + SSE boundary consumed by `omni_cua_runtime::RemoteDeviceNode`.
 
+mod auth;
 mod managed;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -61,55 +62,85 @@ struct NodeServerState {
 
 /// Builds the Axum HTTP + SSE router exposing the `/node/v1` remote `DeviceNode` boundary.
 pub fn build_node_router(device_factory: Arc<dyn DeviceFactory>) -> Router {
-    let state = NodeServerState {
+    build_node_router_with_state(new_server_state(device_factory), None)
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_router(
+    device_factory: Arc<dyn DeviceFactory>,
+    auth_token: Option<Arc<str>>,
+) -> Router {
+    build_node_router_with_state(new_server_state(device_factory), auth_token)
+}
+
+fn new_server_state(device_factory: Arc<dyn DeviceFactory>) -> NodeServerState {
+    NodeServerState {
         devices: Default::default(),
         device_factory,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         shutting_down: Arc::new(AtomicBool::new(false)),
         next_id: Arc::new(AtomicU64::new(1)),
-    };
-    build_node_router_with_state(state)
+    }
 }
 
-fn build_node_router_with_state(state: NodeServerState) -> Router {
-    Router::new()
-        .route("/health", get(health_handler))
-        .route("/node/v1/sessions", post(create_session_handler))
-        .route("/node/v1/sessions/{id}", delete(delete_session_handler))
-        .route("/node/v1/sessions/{id}/scan", post(scan_handler))
+fn build_node_router_with_state(state: NodeServerState, auth_token: Option<Arc<str>>) -> Router {
+    let api = Router::new()
+        .route("/sessions", post(create_session_handler))
+        .route("/sessions/{id}", delete(delete_session_handler))
+        .route("/sessions/{id}/scan", post(scan_handler))
+        .route("/sessions/{id}/displays", get(list_displays_handler))
+        .route("/sessions/{id}/display", post(select_display_handler))
         .route(
-            "/node/v1/sessions/{id}/displays",
-            get(list_displays_handler),
-        )
-        .route(
-            "/node/v1/sessions/{id}/display",
-            post(select_display_handler),
-        )
-        .route(
-            "/node/v1/sessions/{id}/locate-display",
+            "/sessions/{id}/locate-display",
             post(locate_display_handler),
         )
-        .route("/node/v1/sessions/{id}/grant", post(grant))
-        .route("/node/v1/sessions/{id}/release", post(release))
-        .route("/node/v1/sessions/{id}/atoms", post(execute_atoms_handler))
-        .route("/node/v1/sessions/{id}/stop", post(emergency_stop_handler))
-        .route(
-            "/node/v1/sessions/{id}/frames",
-            post(subscribe_frames_handler),
-        )
-        .with_state(state)
+        .route("/sessions/{id}/grant", post(grant))
+        .route("/sessions/{id}/release", post(release))
+        .route("/sessions/{id}/atoms", post(execute_atoms_handler))
+        .route("/sessions/{id}/stop", post(emergency_stop_handler))
+        .route("/sessions/{id}/frames", post(subscribe_frames_handler))
+        .with_state(state);
+
+    let api = match auth_token {
+        Some(expected) => api.layer(axum::middleware::from_fn_with_state(
+            expected,
+            auth::require_bearer_auth,
+        )),
+        None => api,
+    };
+
+    Router::new()
+        .route("/health", get(health_handler))
+        .nest("/node/v1", api)
 }
 
 /// Starts the standalone `omni-cua-node-server` TCP listener with `NativeDesktopDeviceFactory`.
-pub async fn serve(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// When `token_env` is `Some(var)`, that env var is required fail-closed even on loopback binds.
+/// When `token_env` is `None`, `OMNI_CUA_NODE_TOKEN` is optional on loopback and required on any
+/// non-loopback bind.
+pub async fn serve(
+    bind_addr: &str,
+    token_env: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (env_name, required) = match token_env {
+        Some(name) => (name, true),
+        None => (auth::DEFAULT_NODE_TOKEN_ENV, false),
+    };
+    let auth_token = auth::load_auth_token_from_env(env_name, required)?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    auth::ensure_bind_auth_policy(local_addr, auth_token.as_ref(), env_name)?;
     println!("omni-cua-node-server listening on http://{local_addr}");
     let _ = std::io::stdout().flush();
 
-    serve_with_shutdown(listener, Arc::new(NativeDesktopDeviceFactory), async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    serve_inner(
+        listener,
+        Arc::new(NativeDesktopDeviceFactory),
+        auth_token,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
     .await?;
     Ok(())
 }
@@ -127,17 +158,23 @@ pub async fn serve_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let state = NodeServerState {
-        devices: Default::default(),
-        device_factory,
-        sessions: Arc::new(RwLock::new(HashMap::new())),
-        shutting_down: Arc::new(AtomicBool::new(false)),
-        next_id: Arc::new(AtomicU64::new(1)),
-    };
+    serve_inner(listener, device_factory, None, shutdown).await
+}
+
+async fn serve_inner<F>(
+    listener: TcpListener,
+    device_factory: Arc<dyn DeviceFactory>,
+    auth_token: Option<Arc<str>>,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let state = new_server_state(device_factory);
     let cleanup_sessions = Arc::clone(&state.sessions);
     let cleanup_flag = Arc::clone(&state.shutting_down);
     let (drain_done_tx, mut drain_done_rx) = watch::channel(false);
-    let app = build_node_router_with_state(state);
+    let app = build_node_router_with_state(state, auth_token);
 
     let mut serve_fut = std::pin::pin!(std::future::IntoFuture::into_future(
         axum::serve(listener, app).with_graceful_shutdown(async move {

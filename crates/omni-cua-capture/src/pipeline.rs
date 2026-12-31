@@ -145,6 +145,44 @@ pub fn compute_scaled_dimensions(
     Ok((dst_w, dst_h))
 }
 
+/// Resolves hardware capture dimensions from logical display points and optional native backing
+/// pixel mode dimensions (handling Retina HiDPI and rotated displays) before clamping to
+/// `max_long_edge`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_capture_dimensions(
+    logical_w: u32,
+    logical_h: u32,
+    mode_pixel_dims: Option<(u32, u32)>,
+    mode_logical_dims: Option<(u32, u32)>,
+    max_long_edge: u32,
+) -> Result<(u32, u32), CaptureError> {
+    if logical_w == 0 || logical_h == 0 {
+        return Err(CaptureError::InvalidFrame(
+            "logical display dimensions must be non-zero".to_string(),
+        ));
+    }
+    let (src_w, src_h) = match mode_pixel_dims {
+        Some((pw, ph)) if pw > 0 && ph > 0 => {
+            let transposed = if logical_w == logical_h {
+                false
+            } else {
+                let logical_landscape = logical_w > logical_h;
+                let mode_logical_transposed = match mode_logical_dims {
+                    Some((mw, mh)) if mw > 0 && mh > 0 && mw != mh => {
+                        (mw > mh) != logical_landscape
+                    }
+                    _ => true,
+                };
+                let pixel_transposed = pw != ph && (pw > ph) != logical_landscape;
+                mode_logical_transposed && pixel_transposed
+            };
+            if transposed { (ph, pw) } else { (pw, ph) }
+        }
+        _ => (logical_w, logical_h),
+    };
+    compute_scaled_dimensions(src_w, src_h, max_long_edge)
+}
+
 fn validate_bgra_buffer(
     bgra: &[u8],
     src_w: u32,
@@ -367,6 +405,7 @@ pub struct BgraFrameProcessor {
     gate: TileDiffGate,
     fine: FineDiff,
     last_src_dims: Option<(u32, u32)>,
+    last_max_long_edge: Option<u32>,
     next_seq: u64,
     dropped_static_since_emit: u64,
 }
@@ -400,6 +439,7 @@ impl BgraFrameProcessor {
             gate: TileDiffGate::new(diff_cfg),
             fine: FineDiff::default(),
             last_src_dims: None,
+            last_max_long_edge: None,
             next_seq: 0,
             dropped_static_since_emit: 0,
         }
@@ -432,6 +472,7 @@ impl BgraFrameProcessor {
         // Task observations only advance on changes, even at zero threshold.
         let raw = active.is_none() && self.stream_config.diff_threshold == 0.0;
         let config = active.as_ref().unwrap_or(&self.stream_config);
+        let max_long_edge = config.max_long_edge;
         self.gate.config.static_ratio_threshold = config.diff_threshold;
         self.gate.config.keyframe_ratio_threshold = config.keyframe_ratio_threshold;
         let luma = downsample_bgra_to_luma(
@@ -450,7 +491,8 @@ impl BgraFrameProcessor {
         .is_some();
 
         let dims_changed = self.last_src_dims.is_some_and(|d| d != (width, height));
-        if injected_geom_change || dims_changed {
+        let max_edge_changed = self.last_max_long_edge.is_some_and(|e| e != max_long_edge);
+        if injected_geom_change || dims_changed || max_edge_changed {
             self.reset_gate();
         }
         let mut diff = self
@@ -484,31 +526,26 @@ impl BgraFrameProcessor {
 
         let encode_start = Instant::now();
         let (enc_w, enc_h, image) = match self.encoding {
-            FrameEncoding::Png => encode_bgra_to_png(
-                bgra,
-                width,
-                height,
-                bytes_per_row,
-                self.stream_config.max_long_edge,
-            )?,
-            FrameEncoding::Jpeg { quality } => encode_bgra_to_jpeg(
-                bgra,
-                width,
-                height,
-                bytes_per_row,
-                self.stream_config.max_long_edge,
-                quality,
-            )?,
+            FrameEncoding::Png => {
+                encode_bgra_to_png(bgra, width, height, bytes_per_row, max_long_edge)?
+            }
+            FrameEncoding::Jpeg { quality } => {
+                encode_bgra_to_jpeg(bgra, width, height, bytes_per_row, max_long_edge, quality)?
+            }
         };
         let encode_us = u64::try_from(encode_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         let dropped_static_frames = std::mem::take(&mut self.dropped_static_since_emit);
+        self.last_max_long_edge = Some(max_long_edge);
         self.next_seq = self.next_seq.saturating_add(1);
         let packet = FramePacket {
             frame_seq: self.next_seq,
             ts_ms,
             width: enc_w,
             height: enc_h,
-            is_keyframe: diff.is_keyframe || injected_geom_change || dims_changed,
+            is_keyframe: diff.is_keyframe
+                || injected_geom_change
+                || dims_changed
+                || max_edge_changed,
             changed_ratio: diff.changed_ratio,
             dirty_rects: diff.dirty_rects,
         };
@@ -523,15 +560,167 @@ impl BgraFrameProcessor {
         )))
     }
 
+    /// Synchronizes hardware capture parameters (`max_long_edge`, `target_fps`) after a hardware
+    /// stream reconfiguration so frames arriving before `FrameSubscription::subscribe` completes
+    /// encode at the new geometry without mutating idle L1 fallback diff thresholds.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn update_capture_config(
+        &mut self,
+        max_long_edge: u32,
+        target_fps: u16,
+        reset_gate: bool,
+    ) {
+        self.stream_config.max_long_edge = max_long_edge;
+        self.stream_config.target_fps = target_fps;
+        if reset_gate {
+            self.reset_for_display_switch();
+        }
+    }
+
     /// Resets the L1 reference frame and tracked dimensions when hot-switching to another display,
     /// guaranteeing the very first frame from the newly active display emits as a fresh keyframe.
     pub fn reset_for_display_switch(&mut self) {
         self.last_src_dims = None;
+        self.last_max_long_edge = None;
         self.reset_gate();
     }
 
     fn reset_gate(&mut self) {
         self.gate = TileDiffGate::new(self.gate.config.clone());
         self.fine = FineDiff::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_capture_dimensions;
+
+    #[test]
+    fn retina_2x_scales_from_physical_pixels() {
+        let pixel = Some((2880, 1800));
+        let logical = Some((1440, 900));
+        assert_eq!(
+            resolve_capture_dimensions(1440, 900, pixel, logical, 1920),
+            Ok((1920, 1200))
+        );
+        assert_eq!(
+            resolve_capture_dimensions(1440, 900, pixel, logical, 0),
+            Ok((2880, 1800))
+        );
+        assert_eq!(
+            resolve_capture_dimensions(1440, 900, pixel, logical, 1280),
+            Ok((1280, 800))
+        );
+        assert_eq!(
+            resolve_capture_dimensions(1440, 900, pixel, logical, 640),
+            Ok((640, 400))
+        );
+    }
+
+    #[test]
+    fn small_logical_retina_uses_backing_pixels_instead_of_1x_cap() {
+        assert_eq!(
+            resolve_capture_dimensions(1024, 640, Some((2048, 1280)), Some((1024, 640)), 1280),
+            Ok((1280, 800))
+        );
+    }
+
+    #[test]
+    fn rotated_retina_transposes_unrotated_mode_dimensions() {
+        assert_eq!(
+            resolve_capture_dimensions(900, 1440, Some((2880, 1800)), Some((1440, 900)), 1920),
+            Ok((1200, 1920))
+        );
+        assert_eq!(
+            resolve_capture_dimensions(900, 1440, Some((2880, 1800)), Some((1440, 900)), 0),
+            Ok((1800, 2880))
+        );
+        assert_eq!(
+            resolve_capture_dimensions(900, 1440, Some((1800, 2880)), Some((900, 1440)), 1920),
+            Ok((1200, 1920))
+        );
+    }
+
+    #[test]
+    fn missing_or_zero_mode_pixels_fall_back_to_logical_dimensions() {
+        assert_eq!(
+            resolve_capture_dimensions(1440, 900, None, Some((1440, 900)), 1920),
+            Ok((1440, 900))
+        );
+        assert_eq!(
+            resolve_capture_dimensions(1440, 900, Some((0, 1800)), Some((1440, 900)), 1280),
+            Ok((1280, 800))
+        );
+        assert_eq!(
+            resolve_capture_dimensions(1440, 900, Some((2880, 0)), Some((1440, 900)), 0),
+            Ok((1440, 900))
+        );
+        assert!(resolve_capture_dimensions(0, 900, Some((2880, 1800)), None, 1280).is_err());
+        assert!(resolve_capture_dimensions(1440, 0, None, None, 1280).is_err());
+    }
+
+    #[test]
+    fn update_capture_config_applies_upscaled_max_long_edge_before_subscription_binds() {
+        let mut proc = super::BgraFrameProcessor::new(omni_cua_protocol::StreamConfig::default());
+        let bgra = vec![128u8; 1920 * 1200 * 4];
+        let initial = proc
+            .process_bgra(&bgra, 1920, 1200, 1920 * 4, 1)
+            .unwrap()
+            .expect("initial keyframe");
+        assert_eq!((initial.packet.width, initial.packet.height), (1280, 800));
+
+        proc.update_capture_config(1920, 30, true);
+        let upscaled = proc
+            .process_bgra(&bgra, 1920, 1200, 1920 * 4, 2)
+            .unwrap()
+            .expect("fresh keyframe after config update");
+        assert!(upscaled.packet.is_keyframe);
+        assert_eq!(
+            (upscaled.packet.width, upscaled.packet.height),
+            (1920, 1200)
+        );
+    }
+
+    #[test]
+    fn update_capture_config_preserves_idle_l1_suppression_and_default_thresholds() {
+        let (slot, _rx0) = crate::LatestFrameSlot::new();
+        let mut proc = super::BgraFrameProcessor::for_slot(
+            &slot,
+            omni_cua_protocol::StreamConfig::default(),
+            super::FrameEncoding::Png,
+        );
+        let mut pixels = vec![128u8; 1280 * 800 * 4];
+        assert!(
+            proc.process_bgra(&pixels, 1280, 800, 1280 * 4, 1)
+                .unwrap()
+                .is_some()
+        );
+
+        // Even after hardware reconfig for a task with diff_threshold=0.0 or 0.05, idle capture
+        // after unsubscribe keeps startup diff_threshold=0.0025 and suppresses static frames.
+        proc.update_capture_config(1280, 15, false);
+        assert!(
+            proc.process_bgra(&pixels, 1280, 800, 1280 * 4, 2)
+                .unwrap()
+                .is_none(),
+            "idle static frame must remain suppressed after update_capture_config"
+        );
+
+        // Paint a region larger than default 0.0025 (but smaller than 0.05) and confirm idle
+        // capture still detects it at the preserved default threshold.
+        for y in 0..80 {
+            for x in 0..160 {
+                let off = (y * 1280 + x) * 4;
+                pixels[off] = 0;
+                pixels[off + 1] = 0;
+                pixels[off + 2] = 0;
+            }
+        }
+        assert!(
+            proc.process_bgra(&pixels, 1280, 800, 1280 * 4, 3)
+                .unwrap()
+                .is_some(),
+            "idle visual change above default 0.0025 must still emit"
+        );
     }
 }

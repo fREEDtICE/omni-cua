@@ -33,12 +33,13 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!("omni-cua-node-server — Remote DeviceNode server boundary");
     println!(
-        "Usage: omni-cua-node-server [--version | --health-check | serve [--bind HOST:PORT] | --help]"
+        "Usage: omni-cua-node-server [--version | --health-check | serve [--bind HOST:PORT] [--auth-token-env ENV_VAR] | --help]"
     );
 }
 
 fn run_serve(args: &[String]) -> ExitCode {
     let mut bind_addr = "127.0.0.1:8788".to_string();
+    let mut token_env: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -48,6 +49,14 @@ fn run_serve(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 bind_addr = val.clone();
+                i += 2;
+            }
+            "--auth-token-env" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing env var name after --auth-token-env");
+                    return ExitCode::from(2);
+                };
+                token_env = Some(val.clone());
                 i += 2;
             }
             other => {
@@ -66,7 +75,8 @@ fn run_serve(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(serve(&bind_addr)) {
+    let result = rt.block_on(serve(&bind_addr, token_env.as_deref()));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("omni-cua-node-server serve failed: {err}");

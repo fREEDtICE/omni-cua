@@ -4,6 +4,7 @@
 //! the exact same `DeviceNode` trait as in-process `LocalDeviceNode`, transmitting atom batches
 //! in a single HTTP RTT and streaming frames + encoded PNGs over SSE (`rustls`).
 
+mod auth;
 mod direct;
 use crate::device_node::{DeviceNode, DeviceNodeError, FrameReceiver};
 use crate::http_server::DeviceFactoryError;
@@ -13,7 +14,6 @@ use futures_util::StreamExt;
 use omni_cua_action::ActionExecError;
 use omni_cua_capture::{CapturedFrame, EncodedFrameImage, LatestFrameImageReader, LatestFrameSlot};
 use omni_cua_failpoints::omni_fail_point_return;
-use omni_cua_model::redact_secrets;
 use omni_cua_protocol::{
     AtomErrorCode, AtomOp, AtomReceipt, DeviceEndpoint, DisplayInfo, FramePacket, ScanRequest,
     ScanResult, StreamConfig,
@@ -113,33 +113,10 @@ pub struct NodeErrorBody {
     pub message: String,
 }
 
-/// Validates and normalizes a `remote_node_url` (`http://` or `https://`, non-empty host,
-/// no embedded credentials or control characters).
+/// Validates and normalizes a `remote_node_url` origin (`https://` for remote hosts,
+/// or `http://`/`https://` for loopback hosts; rejects credentials, query, fragment, and paths).
 pub fn validate_remote_node_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("remote_node_url must not be empty".to_string());
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(
-            "remote_node_url must not contain whitespace or control characters".to_string(),
-        );
-    }
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| "remote_node_url must use http:// or https:// scheme".to_string())?;
-    if rest.contains('?') || rest.contains('#') {
-        return Err("remote_node_url must not contain query or fragment components".to_string());
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.starts_with(':') {
-        return Err("remote_node_url must include a valid host".to_string());
-    }
-    if authority.contains('@') {
-        return Err("remote_node_url must not embed inline credentials".to_string());
-    }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    auth::validate_remote_node_url(raw)
 }
 
 fn canonical_mime_type(mime: &str) -> Option<&'static str> {
@@ -160,6 +137,7 @@ pub struct RemoteDeviceNode {
     seals_on_delete: bool,
     direct: Arc<direct::Pending>,
     node_session_id: String,
+    auth_token: Option<String>,
     client: reqwest::Client,
     runtime_handle: Option<tokio::runtime::Handle>,
     image_reader: Mutex<Option<LatestFrameImageReader>>,
@@ -197,24 +175,38 @@ impl RemoteDeviceNode {
         base_url: &str,
         endpoint: &DeviceEndpoint,
     ) -> Result<Self, DeviceFactoryError> {
+        let auth_token = auth::load_node_token_from_env().map_err(|message| {
+            DeviceFactoryError::PermissionDenied {
+                code: AtomErrorCode::PermissionDenied,
+                message,
+            }
+        })?;
+        Self::connect_configured(base_url, endpoint, auth_token).await
+    }
+
+    async fn connect_configured(
+        base_url: &str,
+        endpoint: &DeviceEndpoint,
+        auth_token: Option<String>,
+    ) -> Result<Self, DeviceFactoryError> {
         let normalized =
             validate_remote_node_url(base_url).map_err(|msg| DeviceFactoryError::Unavailable {
                 code: AtomErrorCode::InternalError,
                 message: msg,
             })?;
+        auth::require_token_for_target(&normalized, auth_token.as_deref()).map_err(|message| {
+            DeviceFactoryError::PermissionDenied {
+                code: AtomErrorCode::PermissionDenied,
+                message,
+            }
+        })?;
         // Never set a global body timeout on `client` because SSE `/frames` is long-lived;
         // every unary control request sets its own per-request timeout instead.
-        let client = omni_cua_model::http_transport::webpki_client_builder()
-            .map_err(|err| DeviceFactoryError::Unavailable {
-                code: AtomErrorCode::InternalError,
-                message: format!("failed configuring remote node TLS: {err}"),
-            })?
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .map_err(|err| DeviceFactoryError::Unavailable {
-                code: AtomErrorCode::InternalError,
-                message: format!("failed creating remote node HTTP client: {err}"),
-            })?;
+        let client = auth::build_node_client(
+            auth_token.as_deref(),
+            auth::is_loopback_url(&normalized),
+            CONNECT_TIMEOUT,
+        )?;
 
         let url = format!("{normalized}/node/v1/sessions");
         let resp = client
@@ -227,15 +219,15 @@ impl RemoteDeviceNode {
             .await
             .map_err(|err| DeviceFactoryError::Unavailable {
                 code: AtomErrorCode::DeviceDisconnected,
-                message: redact_secrets(
+                message: auth::redact_with_token(
                     &format!("failed connecting to remote node '{normalized}': {err}"),
-                    &[],
+                    auth_token.as_deref(),
                 ),
             })?;
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_factory_error(status, resp).await);
+            return Err(auth::parse_factory_error(status, resp, auth_token.as_deref()).await);
         }
 
         // Addresses and session IDs are routing information only.
@@ -254,7 +246,10 @@ impl RemoteDeviceNode {
                 .await
                 .map_err(|err| DeviceFactoryError::Unavailable {
                     code: AtomErrorCode::DeviceDisconnected,
-                    message: format!("malformed remote node session response: {err}"),
+                    message: auth::redact_with_token(
+                        &format!("malformed remote node session response: {err}"),
+                        auth_token.as_deref(),
+                    ),
                 })?;
 
         Ok(Self {
@@ -264,6 +259,7 @@ impl RemoteDeviceNode {
             seals_on_delete,
             direct: Default::default(),
             node_session_id: created.node_session_id,
+            auth_token,
             client,
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
             image_reader: Mutex::new(None),
@@ -306,24 +302,30 @@ impl RemoteDeviceNode {
         if managed.is_none() && crate::session_brain::direct::mcp_input() {
             return self.send_direct(req, payload.atoms).await;
         }
-        Self::read_atoms(req).await
+        Self::read_atoms_redacted(req, self.auth_token.as_deref()).await
     }
 
-    async fn read_atoms(req: reqwest::RequestBuilder) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
+    async fn read_atoms_redacted(
+        req: reqwest::RequestBuilder,
+        token: Option<&str>,
+    ) -> Result<Vec<AtomReceipt>, DeviceNodeError> {
         let resp = req
             .send()
             .await
-            .map_err(|err| disconnected_err("execute_atoms", &err))?;
+            .map_err(|err| auth::disconnected_err_redacted("execute_atoms", &err, token))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            return Err(auth::parse_node_error_redacted(status, resp, token).await);
         }
         let body: NodeAtomsResponse =
             resp.json()
                 .await
                 .map_err(|err| DeviceNodeError::Disconnected {
                     code: AtomErrorCode::DeviceDisconnected,
-                    message: format!("malformed remote atoms response: {err}"),
+                    message: auth::redact_with_token(
+                        &format!("malformed remote atoms response: {err}"),
+                        token,
+                    ),
                 })?;
         Ok(body.receipts)
     }
@@ -369,11 +371,19 @@ impl DeviceNode for RemoteDeviceNode {
             .json(&cfg)
             .send()
             .await
-            .map_err(|err| disconnected_err("subscribe_frames", &err))?;
+            .map_err(|err| {
+                auth::disconnected_err_redacted(
+                    "subscribe_frames",
+                    &err,
+                    self.auth_token.as_deref(),
+                )
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            return Err(
+                auth::parse_node_error_redacted(status, resp, self.auth_token.as_deref()).await,
+            );
         }
 
         self.abort_frame_pumps();
@@ -436,15 +446,22 @@ impl DeviceNode for RemoteDeviceNode {
             .json(&req)
             .send()
             .await
-            .map_err(|err| disconnected_err("scan", &err))?;
+            .map_err(|err| {
+                auth::disconnected_err_redacted("scan", &err, self.auth_token.as_deref())
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            return Err(
+                auth::parse_node_error_redacted(status, resp, self.auth_token.as_deref()).await,
+            );
         }
-        resp.json::<ScanResult>()
-            .await
-            .map_err(|err| DeviceNodeError::ScanFailed(format!("invalid remote scan JSON: {err}")))
+        resp.json::<ScanResult>().await.map_err(|err| {
+            DeviceNodeError::ScanFailed(auth::redact_with_token(
+                &format!("invalid remote scan JSON: {err}"),
+                self.auth_token.as_deref(),
+            ))
+        })
     }
 
     fn device_identity(&self) -> &str {
@@ -465,11 +482,15 @@ impl DeviceNode for RemoteDeviceNode {
             .timeout(STOP_TIMEOUT)
             .send()
             .await
-            .map_err(|e| disconnected_err("grant", &e))?;
+            .map_err(|e| {
+                auth::disconnected_err_redacted("grant", &e, self.auth_token.as_deref())
+            })?;
         match resp.status() {
             reqwest::StatusCode::NO_CONTENT => Ok(true),
             reqwest::StatusCode::CONFLICT => Ok(false),
-            status => Err(parse_node_error(status, resp).await),
+            status => {
+                Err(auth::parse_node_error_redacted(status, resp, self.auth_token.as_deref()).await)
+            }
         }
     }
     async fn release_managed(&self, goal: &str) -> Result<(), DeviceNodeError> {
@@ -480,11 +501,16 @@ impl DeviceNode for RemoteDeviceNode {
             .timeout(STOP_TIMEOUT)
             .send()
             .await
-            .map_err(|e| disconnected_err("release", &e))?;
+            .map_err(|e| {
+                auth::disconnected_err_redacted("release", &e, self.auth_token.as_deref())
+            })?;
         if resp.status() == reqwest::StatusCode::NO_CONTENT {
             Ok(())
         } else {
-            Err(parse_node_error(resp.status(), resp).await)
+            Err(
+                auth::parse_node_error_redacted(resp.status(), resp, self.auth_token.as_deref())
+                    .await,
+            )
         }
     }
     async fn execute_managed(
@@ -515,13 +541,20 @@ impl DeviceNode for RemoteDeviceNode {
             .timeout(SCAN_TIMEOUT)
             .send()
             .await
-            .map_err(|err| disconnected_err("list_displays", &err))?;
+            .map_err(|err| {
+                auth::disconnected_err_redacted("list_displays", &err, self.auth_token.as_deref())
+            })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            return Err(
+                auth::parse_node_error_redacted(status, resp, self.auth_token.as_deref()).await,
+            );
         }
         let body: NodeDisplaysResponse = resp.json().await.map_err(|err| {
-            DeviceNodeError::ScanFailed(format!("invalid remote displays JSON: {err}"))
+            DeviceNodeError::ScanFailed(auth::redact_with_token(
+                &format!("invalid remote displays JSON: {err}"),
+                self.auth_token.as_deref(),
+            ))
         })?;
         Ok(body.displays)
     }
@@ -536,16 +569,23 @@ impl DeviceNode for RemoteDeviceNode {
             })
             .send()
             .await
-            .map_err(|err| disconnected_err("select_display", &err))?;
+            .map_err(|err| {
+                auth::disconnected_err_redacted("select_display", &err, self.auth_token.as_deref())
+            })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            return Err(
+                auth::parse_node_error_redacted(status, resp, self.auth_token.as_deref()).await,
+            );
         }
         resp.json::<DisplayInfo>()
             .await
             .map_err(|err| DeviceNodeError::Disconnected {
                 code: AtomErrorCode::DeviceDisconnected,
-                message: format!("malformed remote display response: {err}"),
+                message: auth::redact_with_token(
+                    &format!("malformed remote display response: {err}"),
+                    self.auth_token.as_deref(),
+                ),
             })
     }
 
@@ -562,13 +602,24 @@ impl DeviceNode for RemoteDeviceNode {
             })
             .send()
             .await
-            .map_err(|err| disconnected_err("locate_app_display", &err))?;
+            .map_err(|err| {
+                auth::disconnected_err_redacted(
+                    "locate_app_display",
+                    &err,
+                    self.auth_token.as_deref(),
+                )
+            })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(parse_node_error(status, resp).await);
+            return Err(
+                auth::parse_node_error_redacted(status, resp, self.auth_token.as_deref()).await,
+            );
         }
         let body: NodeLocateDisplayResponse = resp.json().await.map_err(|err| {
-            DeviceNodeError::ScanFailed(format!("invalid remote locate-display JSON: {err}"))
+            DeviceNodeError::ScanFailed(auth::redact_with_token(
+                &format!("invalid remote locate-display JSON: {err}"),
+                self.auth_token.as_deref(),
+            ))
         })?;
         Ok(body.display_id)
     }
@@ -660,81 +711,6 @@ fn publish_sse_frame_line(raw_line: &str, slot: &LatestFrameSlot) {
         None => CapturedFrame::metadata_only(envelope.packet),
     };
     let _ = slot.publish_captured(captured);
-}
-
-fn disconnected_err(op: &str, err: &reqwest::Error) -> DeviceNodeError {
-    DeviceNodeError::Disconnected {
-        code: AtomErrorCode::DeviceDisconnected,
-        message: redact_secrets(&format!("remote node {op} transport error: {err}"), &[]),
-    }
-}
-
-async fn parse_factory_error(
-    status: reqwest::StatusCode,
-    resp: reqwest::Response,
-) -> DeviceFactoryError {
-    let text = resp.text().await.unwrap_or_default();
-    if let Ok(body) = serde_json::from_str::<NodeErrorBody>(&text) {
-        let message = redact_secrets(&body.message, &[]);
-        return match body.kind {
-            NodeErrorKind::Unsupported => DeviceFactoryError::Unsupported {
-                code: body.error_code,
-                message,
-            },
-            NodeErrorKind::PermissionDenied => DeviceFactoryError::PermissionDenied {
-                code: body.error_code,
-                message,
-            },
-            _ => DeviceFactoryError::Unavailable {
-                code: body.error_code,
-                message,
-            },
-        };
-    }
-    let clean = redact_secrets(&text, &[]);
-    let snippet: String = clean.chars().take(256).collect();
-    let msg = format!("remote node returned HTTP {status}: {snippet}");
-    match status {
-        reqwest::StatusCode::NOT_IMPLEMENTED => DeviceFactoryError::Unsupported {
-            code: AtomErrorCode::UnsupportedOnPlatform,
-            message: msg,
-        },
-        reqwest::StatusCode::FORBIDDEN => DeviceFactoryError::PermissionDenied {
-            code: AtomErrorCode::PermissionDenied,
-            message: msg,
-        },
-        _ => DeviceFactoryError::Unavailable {
-            code: AtomErrorCode::DeviceDisconnected,
-            message: msg,
-        },
-    }
-}
-
-async fn parse_node_error(status: reqwest::StatusCode, resp: reqwest::Response) -> DeviceNodeError {
-    let text = resp.text().await.unwrap_or_default();
-    if let Ok(body) = serde_json::from_str::<NodeErrorBody>(&text) {
-        let message = redact_secrets(&body.message, &[]);
-        return match body.kind {
-            NodeErrorKind::Driver => DeviceNodeError::ActionFailed(ActionExecError::Driver {
-                code: body.error_code,
-                message,
-            }),
-            NodeErrorKind::EmergencyStopped => {
-                DeviceNodeError::ActionFailed(ActionExecError::EmergencyStopped)
-            }
-            NodeErrorKind::ScanFailed => DeviceNodeError::ScanFailed(message),
-            _ => DeviceNodeError::Disconnected {
-                code: body.error_code,
-                message,
-            },
-        };
-    }
-    let clean = redact_secrets(&text, &[]);
-    let snippet: String = clean.chars().take(256).collect();
-    DeviceNodeError::Disconnected {
-        code: AtomErrorCode::DeviceDisconnected,
-        message: format!("remote node returned HTTP {status}: {snippet}"),
-    }
 }
 
 fn negotiated_key(headers: &reqwest::header::HeaderMap) -> Option<String> {
