@@ -239,27 +239,74 @@ pub fn validate_bundle_id(bundle_id: &str) -> Result<&str, ActionExecError> {
     Ok(trimmed)
 }
 
-/// Splits `text` into UTF-16 chunks of at most [`MACOS_CGEVENT_MAX_UTF16_UNITS`] code units
-/// without ever splitting a UTF-16 surrogate pair across chunk boundaries.
-pub fn chunk_utf16_for_cgevent(text: &str) -> Vec<Vec<u16>> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut current: Vec<u16> = Vec::with_capacity(MACOS_CGEVENT_MAX_UTF16_UNITS);
-    let mut scratch = [0u16; 2];
+/// A single Unicode scalar encoded as UTF-16 for one `CGEventKeyboardSetUnicodeString`
+/// payload. Every payload is 1 or 2 code units, so it never splits a surrogate pair and
+/// always fits within [`MACOS_CGEVENT_MAX_UTF16_UNITS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgEventUnicodeScalar {
+    units: [u16; 2],
+    len: usize,
+}
 
-    for ch in text.chars() {
-        let encoded = ch.encode_utf16(&mut scratch);
-        if current.len() + encoded.len() > MACOS_CGEVENT_MAX_UTF16_UNITS && !current.is_empty() {
-            chunks.push(std::mem::take(&mut current));
-        }
-        current.extend_from_slice(encoded);
+impl CgEventUnicodeScalar {
+    /// Returns this scalar's UTF-16 code units.
+    pub fn as_utf16(&self) -> &[u16] {
+        &self.units[..self.len]
     }
-    if !current.is_empty() {
-        chunks.push(current);
+}
+
+/// Lazily yields one complete Unicode scalar per macOS CGEvent keyboard payload.
+pub fn unicode_scalars_for_cgevent(text: &str) -> impl Iterator<Item = CgEventUnicodeScalar> + '_ {
+    text.chars().map(|ch| {
+        let mut units = [0u16; 2];
+        let len = ch.encode_utf16(&mut units).len();
+        CgEventUnicodeScalar { units, len }
+    })
+}
+
+/// Invokes `post_scalar` once per Unicode scalar in `text` (one complete down/up event pair
+/// per call), yielding cooperatively between pairs so an outer cancellable `select!` can stop
+/// long inputs without ever splitting a down/up pair across an `.await`.
+pub async fn post_text_input_scalars<F>(
+    text: &str,
+    mut post_scalar: F,
+) -> Result<(), ActionExecError>
+where
+    F: FnMut(&[u16]) -> Result<(), ActionExecError>,
+{
+    for scalar in unicode_scalars_for_cgevent(text) {
+        post_scalar(scalar.as_utf16())?;
+        tokio::task::yield_now().await;
     }
-    chunks
+    Ok(())
+}
+
+/// Builds and configures both halves of one key event pair before synchronously posting them
+/// in `down` then `up` order. If either construction fails, neither half is posted.
+pub fn post_complete_key_pair<E, BuildDown, BuildUp, Post>(
+    build_down: BuildDown,
+    build_up: BuildUp,
+    mut post: Post,
+) -> Result<(), ActionExecError>
+where
+    BuildDown: FnOnce() -> Result<E, ActionExecError>,
+    BuildUp: FnOnce() -> Result<E, ActionExecError>,
+    Post: FnMut(&E),
+{
+    let down = build_down()?;
+    let up = build_up()?;
+    post(&down);
+    post(&up);
+    Ok(())
+}
+
+/// Splits `text` into one UTF-16 payload per Unicode scalar, never splitting surrogate pairs
+/// and always respecting [`MACOS_CGEVENT_MAX_UTF16_UNITS`]. Retained for tests; production
+/// text input reuses [`unicode_scalars_for_cgevent`] directly.
+pub fn chunk_utf16_for_cgevent(text: &str) -> Vec<Vec<u16>> {
+    unicode_scalars_for_cgevent(text)
+        .map(|scalar| scalar.as_utf16().to_vec())
+        .collect()
 }
 
 /// Parses stdout of `/usr/bin/lsappinfo front` into a valid ASN token (e.g. `ASN:0x0-0x3003:`).
