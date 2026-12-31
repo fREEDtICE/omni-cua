@@ -49,10 +49,14 @@ impl DeviceNode for StopTrackingDevice {
 }
 
 async fn spawn_done_model(summary: &'static str) -> String {
+    spawn_model_reply(json!({"done":true,"summary":summary})).await
+}
+
+async fn spawn_model_reply(reply: Value) -> String {
     let router = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(_body): Json<Value>| async move {
-            let content = format!(r#"{{"done":true,"summary":"{summary}"}}"#);
+            let content = reply.to_string();
             let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
             tokio::spawn(async move {
                 let _ = tx.send(Ok(openai_delta(&content))).await;
@@ -78,6 +82,67 @@ fn model_config(base_url: String) -> ModelConfig {
 
 fn task_request(goal: &str) -> TaskRequest {
     serde_json::from_value(json!({"goal": goal, "timeout_ms": 5000})).unwrap()
+}
+
+#[tokio::test]
+async fn sdk_cancellation_during_failed_preflight_emits_only_cancelled() {
+    use omni_cua_action::{ActionDriver, ActionExecError, macos::keymap::keycode_to_macos};
+
+    struct CancelOnInvalidKey(watch::Sender<bool>);
+
+    #[async_trait]
+    impl ActionDriver for CancelOnInvalidKey {
+        fn validate_batch(&self, batch: &[AtomOp]) -> Result<(), ActionExecError> {
+            assert!(matches!(batch.first(), Some(AtomOp::TextInput { .. })));
+            for op in batch {
+                if let AtomOp::KeyDown { key } | AtomOp::KeyUp { key } = op
+                    && let Err(err) = keycode_to_macos(key)
+                {
+                    // The SDK stop arrives while the driver's synchronous check is in flight.
+                    self.0.send(true).unwrap();
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+
+        async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError> {
+            panic!("cancelled batch reached the device: {op:?}")
+        }
+    }
+
+    let (cancel, cancel_rx) = watch::channel(false);
+    let driver = Arc::new(CancelOnInvalidKey(cancel));
+    let (node, slot) = LocalDeviceNode::new(Arc::new(TestScanner), driver.clone());
+    slot.publish(make_frame(1, true, 1.0, vec![]));
+    let url = spawn_model_reply(json!({"atoms":[
+        {"op":"text_input","text":"never"},
+        {"op":"key_down","key":{"char":"中"}},
+        {"op":"key_up","key":{"char":"中"}}
+    ]}))
+    .await;
+    let brain = SessionBrain::new(
+        "cancel_failed_preflight",
+        DeployMode::Local,
+        Arc::new(node),
+        Arc::new(OpenAiCompatibleTransport::new(model_config(url)).unwrap()),
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    brain
+        .run_task(task_request("enter text"), tx, cancel_rx)
+        .await;
+    assert!(*driver.0.borrow());
+    let mut terminals = Vec::new();
+    while let Some(event) = rx.recv().await {
+        assert!(!matches!(event, SseEvent::ActionExecuted { .. }));
+        if event.is_terminal() {
+            terminals.push(event);
+        }
+    }
+    assert!(
+        matches!(terminals.as_slice(), [SseEvent::TaskCancelled { .. }]),
+        "unexpected terminals: {terminals:?}"
+    );
 }
 
 async fn wait_channel_len(rx: &mpsc::Receiver<SseEvent>, expected: usize) {

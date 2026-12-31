@@ -200,6 +200,12 @@ pub(super) fn diagnostic(role: Agent, v: &serde_json::Value, reason: Failure) ->
     }
     let path = match (tool.handler, reason) {
         (_, "desktop pointer_id must be 0") => return Diagnostic::rule("pointer_id", reason),
+        (Physical("press_key"), commands::CONTROL_CHARACTER_KEY) => {
+            return Diagnostic::rule("key", reason);
+        }
+        (Physical("key_combo"), commands::CONTROL_CHARACTER_KEY) => {
+            return Diagnostic::rule("keys", reason);
+        }
         (Physical("key_combo"), "expected distinct keys for key combo") => "keys",
         (Physical("draw_path"), _) if v.get("points").is_none() && v.get("circle").is_none() => {
             return Diagnostic::new("required", "points", tool.rule);

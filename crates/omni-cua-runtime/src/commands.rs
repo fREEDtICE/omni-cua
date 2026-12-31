@@ -151,6 +151,20 @@ enum Composite {
     },
 }
 
+pub(crate) const CONTROL_CHARACTER_KEY: &str =
+    "control characters are not character keys; use named keys such as \"enter\"";
+
+fn validate_key_controls(atoms: &[AtomOp]) -> Result<(), &'static str> {
+    for atom in atoms {
+        if let AtomOp::KeyDown { key } | AtomOp::KeyUp { key } = atom
+            && matches!(key, KeyCode::Char(c) if c.is_control())
+        {
+            return Err(CONTROL_CHARACTER_KEY);
+        }
+    }
+    Ok(())
+}
+
 fn duration(ms: u32) -> Result<u32, &'static str> {
     if !(10..=MAX_GESTURE_DURATION_MS).contains(&ms) || ms % 10 != 0 {
         return Err("gesture duration_ms must be a multiple of 10 in 10..=30000");
@@ -300,6 +314,7 @@ pub fn compile(name: &str, mut args: Value) -> Result<CommandPlan, &'static str>
                 .collect::<Result<_, _>>()?,
         }
     };
+    validate_key_controls(&atoms)?;
     validate_atoms_batch(&atoms).map_err(|(_, msg)| msg)?;
     let scan = match (name, atoms.as_slice()) {
         ("scan_apps", [AtomOp::ScanApps { query }]) => Some(omni_cua_protocol::ScanRequest {

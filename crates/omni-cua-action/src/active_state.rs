@@ -28,6 +28,12 @@ pub trait ActionDriver: Send + Sync {
         Ok(())
     }
 
+    /// Pure, side-effect-free capability check for an entire batch before any atom is issued.
+    /// Drivers that can reject unsupported inputs must override this; the default is a no-op.
+    fn validate_batch(&self, _batch: &[AtomOp]) -> Result<(), ActionExecError> {
+        Ok(())
+    }
+
     async fn execute_atom(&self, op: &AtomOp) -> Result<Option<String>, ActionExecError>;
 }
 
@@ -301,6 +307,31 @@ impl<D: ActionDriver + 'static> BatchRunner<D> {
             armed: true,
         };
         let mut receipts = Vec::with_capacity(batch.len());
+
+        if !batch.is_empty() {
+            // Validation is synchronous. Sample both stop sources without waiting.
+            let stopped = |external: F| async move {
+                tokio::select! {
+                    biased;
+                    () = external => true,
+                    () = std::future::ready(()) => self.stop_epoch.load(Ordering::SeqCst) != my_epoch,
+                }
+            };
+            let preflight = if stopped(interrupted()).await {
+                Err(ActionExecError::EmergencyStopped)
+            } else {
+                self.driver.validate_batch(batch)
+            };
+            if let Err(err) = preflight {
+                self.handoff_and_disarm(&mut guard);
+                self.drain_pending_cleanups().await;
+                // Success rechecks at the first atom. A rejected batch never enters that loop.
+                if stopped(interrupted()).await {
+                    return Err(ActionExecError::EmergencyStopped);
+                }
+                return Err(err);
+            }
+        }
 
         for (index, op) in batch.iter().enumerate() {
             omni_fail_point!("action::batch::mid_drag_pause");
