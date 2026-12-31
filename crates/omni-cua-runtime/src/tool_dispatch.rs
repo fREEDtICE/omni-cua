@@ -9,9 +9,39 @@ use crate::turn_runner::{
     StreamHandle, TurnDecision, TurnExecFlags, TurnOutcome, TurnRuntime, handle_action_batch_event,
 };
 use omni_cua_model::{ModelEvent, ToolCall};
-use omni_cua_protocol::{AtomErrorCode, ScanRequest};
+use omni_cua_protocol::{AtomErrorCode, AtomOp, PointerButton, ScanRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+const CLICK_FEEDBACK: &str = "click_check: Injection ok is not proof of a hit (injection only). Use the returned image to compare the actual change or error value with the expected result; if it deviates, do not retry this point or blindly append/clear. Confirm focus and partial success, then switch safely to direct input or named keys when allowed. Explicit repeated clicks remain valid.";
+
+fn single_click(atoms: &[AtomOp]) -> bool {
+    matches!(
+        atoms,
+        [
+            AtomOp::PointerMove { pointer_id: 0, .. },
+            AtomOp::PointerDown {
+                button: PointerButton::Left,
+                pointer_id: 0,
+            },
+            AtomOp::PointerUp {
+                button: PointerButton::Left,
+                pointer_id: 0,
+            },
+        ] | [
+            AtomOp::PointerMove { pointer_id: 0, .. },
+            AtomOp::PointerDown {
+                button: PointerButton::Left,
+                pointer_id: 0,
+            },
+            AtomOp::Sleep { ms: 30 },
+            AtomOp::PointerUp {
+                button: PointerButton::Left,
+                pointer_id: 0,
+            },
+        ]
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct Limits {
@@ -482,31 +512,17 @@ pub(crate) async fn dispatch(
             }
             Operation::Command(Plan::Batch { atoms, scan: None }) => {
                 perf.note_action_batch();
-                rt.mem.working_mut().tool_feedback = Some(Vec::new());
-                let outcome = handle_action_batch_event(
+                let click = single_click(&atoms);
+                let feedback = execute_action_batch(
                     atoms,
-                    Some(group.calls[0].name.clone()),
+                    group.calls[0].name.clone(),
                     max_steps,
                     flags,
                     rt,
                     stream,
                 )
-                .await;
-                let feedback = rt
-                    .mem
-                    .working_mut()
-                    .tool_feedback
-                    .take()
-                    .unwrap_or_default();
-                if let Some(outcome) = outcome {
-                    return Err(outcome);
-                }
-                let ok = !feedback.iter().any(|s| s.starts_with("action_error"));
-                if playbook && ok && !rt.ctx.req.dry_run {
-                    flags.playbook_executed += 1;
-                }
-                flags.observe = playbook && (!ok || flags.has_os_open);
-                results.push(json!({"ok":ok,"step":rt.ctx.total_steps,"dry_run":rt.ctx.req.dry_run,"feedback":feedback}));
+                .await?;
+                results.push(batch_result(feedback, click, playbook, flags, rt));
             }
             query => {
                 flags.observe = playbook;
@@ -549,6 +565,46 @@ pub(crate) async fn dispatch(
         rt.deliver_screen(screen).await?;
     }
     Ok(())
+}
+
+async fn execute_action_batch(
+    atoms: Vec<AtomOp>,
+    name: String,
+    max_steps: u32,
+    flags: &mut TurnExecFlags,
+    rt: &mut TurnRuntime<'_, '_>,
+    stream: &mut StreamHandle,
+) -> Result<Vec<String>, TurnOutcome> {
+    rt.mem.working_mut().tool_feedback = Some(Vec::new());
+    let outcome = handle_action_batch_event(atoms, Some(name), max_steps, flags, rt, stream).await;
+    let feedback = rt
+        .mem
+        .working_mut()
+        .tool_feedback
+        .take()
+        .unwrap_or_default();
+    if let Some(outcome) = outcome {
+        return Err(outcome);
+    }
+    Ok(feedback)
+}
+
+fn batch_result(
+    mut feedback: Vec<String>,
+    click: bool,
+    playbook: bool,
+    flags: &mut TurnExecFlags,
+    rt: &TurnRuntime<'_, '_>,
+) -> Value {
+    let ok = !feedback.iter().any(|s| s.starts_with("action_error"));
+    if ok && click && !playbook && !rt.ctx.req.dry_run {
+        feedback.push(CLICK_FEEDBACK.to_owned());
+    }
+    if playbook && ok && !rt.ctx.req.dry_run {
+        flags.playbook_executed += 1;
+    }
+    flags.observe = playbook && (!ok || flags.has_os_open);
+    json!({"ok":ok,"step":rt.ctx.total_steps,"dry_run":rt.ctx.req.dry_run,"feedback":feedback})
 }
 
 async fn recall(
